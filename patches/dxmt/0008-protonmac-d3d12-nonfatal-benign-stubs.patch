@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac d3d12 helper <noreply@anthropic.com>
+Date: Sun, 27 Sep 2026 09:07:58 +0100
+Subject: [PATCH 1/2] d3d12: make benign command-list and swap-chain stubs
+ non-fatal
+
+IMPLEMENT_ME is abort().  Several of its call sites in src/d3d12 are calls
+whose correct implementation is "do nothing" or "answer the obvious value",
+and titles make them unconditionally:
+
+  - ID3D12GraphicsCommandList::BeginEvent/SetMarker/EndEvent are PIX
+    annotations with no rendering semantics.  ID3D12CommandQueue already
+    accepts the same three as no-ops; any title built against
+    WinPixEventRuntime reaches the command-list versions on its first frame.
+  - SetPredication(NULL, ...) disables predication, the only state this
+    implementation has.  A real predicate is now ignored with one warning,
+    the same way the D3D11 context ignores ID3D11Predicate: every predicated
+    command executes, which costs work but never drops a draw.
+  - SOSetTargets with no views, or only null views, unbinds stream output.
+    Binding a real target still aborts.
+  - SetViewInstanceMask(0 or 1): ViewInstancingTier is NOT_SUPPORTED, so
+    only view 0 exists.  Other masks still abort.
+  - IDXGISwapChain GetRestrictToOutput / SetBackgroundColor /
+    GetBackgroundColor / SetRotation / GetRotation / SetSourceSize /
+    GetSourceSize now answer like DXMT's own D3D11 swap chain
+    (src/d3d11/d3d11_swapchain.cpp) instead of aborting.
+
+Measured with Support/Repro/core0226/d3d12/d3d12probe.exe on an ARM64EC/FEX
+scratch clone of 0.0.1-steam-games-v1+core0226: without this patch step 20
+dies with "d3d12_command_list.cpp:BeginEvent(1449) is not implemented." and
+no RESULT line (pinned d3d12.dll and a scratch rebuild of the same source);
+with it, RESULT pass=19 fail=0 skip=1 in 3/3 runs.
+---
+ src/d3d12/d3d12_command_list.cpp | 38 ++++++++++++++++++++++++++++----
+ src/d3d12/d3d12_swapchain.cpp    | 33 ++++++++++++++++++++-------
+ 2 files changed, 59 insertions(+), 12 deletions(-)
+
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 6e82349..e38b8d2 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1209,6 +1209,16 @@ public:
+   };
+ 
+   void STDMETHODCALLTYPE SOSetTargets(UINT StartSlot, UINT Count, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *Views) {
++    /*
++     * Unbinding stream-output targets (no views, or only null views) is what
++     * engines' state caches do on every reset; there is nothing to undo, so it
++     * must not abort.  Binding a real target still has no implementation.
++     */
++    bool binds_anything = false;
++    for (UINT i = 0; Views && i < Count; i++)
++      binds_anything |= Views[i].BufferLocation != 0 && Views[i].SizeInBytes != 0;
++    if (!binds_anything)
++      return;
+     IMPLEMENT_ME
+   };
+ 
+@@ -1441,14 +1451,31 @@ public:
+   };
+ 
+   void STDMETHODCALLTYPE SetPredication(ID3D12Resource *pBuffer, UINT64 AlignedBufferOffset, D3D12_PREDICATION_OP Op) {
+-    IMPLEMENT_ME
++    /*
++     * A null buffer disables predication, which is the state this command list
++     * is always in.  A real predicate is ignored the way the D3D11 context
++     * ignores ID3D11Predicate: every predicated command executes, which costs
++     * work but never drops a draw the title expected to see.
++     */
++    if (!pBuffer)
++      return;
++    static bool warned = false;
++    if (!warned) {
++      warned = true;
++      WARN("SetPredication: predication is not implemented, commands execute unconditionally");
++    }
+   };
+ 
+-  void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *data, UINT size) { IMPLEMENT_ME };
++  /*
++   * PIX annotations carry no rendering semantics.  ID3D12CommandQueue already
++   * accepts them as no-ops; the command-list versions aborted the process, which
++   * any title built with PIX markers (WinPixEventRuntime) hits on its first frame.
++   */
++  void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *data, UINT size) {};
+ 
+-  void STDMETHODCALLTYPE BeginEvent(UINT Metadata, const void *data, UINT size) { IMPLEMENT_ME };
++  void STDMETHODCALLTYPE BeginEvent(UINT Metadata, const void *data, UINT size) {};
+ 
+-  void STDMETHODCALLTYPE EndEvent() { IMPLEMENT_ME };
++  void STDMETHODCALLTYPE EndEvent() {};
+ 
+   void STDMETHODCALLTYPE ExecuteIndirect(
+       ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount, ID3D12Resource *pArgBuffer,
+@@ -1549,6 +1576,9 @@ public:
+ 
+   void STDMETHODCALLTYPE
+   SetViewInstanceMask(UINT Mask) {
++    /* ViewInstancingTier is reported NOT_SUPPORTED, so only view 0 exists. */
++    if (Mask <= 1)
++      return;
+     IMPLEMENT_ME
+   }
+ 
+diff --git a/src/d3d12/d3d12_swapchain.cpp b/src/d3d12/d3d12_swapchain.cpp
+index 080fff1..2c903ca 100644
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -730,42 +730,59 @@ public:
+   HRESULT
+   STDMETHODCALLTYPE
+   GetRestrictToOutput(IDXGIOutput **ppRestrictToOutput) final {
+-    IMPLEMENT_ME;
++    /* Mirrors DXMT's D3D11 swap chain: answer instead of aborting the process. */
++    if (ppRestrictToOutput)
++      *ppRestrictToOutput = nullptr;
++    WARN("DXGISwapChain1::GetRestrictToOutput: not implemented");
++    return E_NOTIMPL;
+   };
+ 
+   HRESULT
+   STDMETHODCALLTYPE
+   SetBackgroundColor(const DXGI_RGBA *pColor) final {
+-    IMPLEMENT_ME;
++    WARN("DXGISwapChain1::SetBackgroundColor: not implemented");
++    return E_NOTIMPL;
+   };
+ 
+   HRESULT
+   STDMETHODCALLTYPE
+   GetBackgroundColor(DXGI_RGBA *pColor) final {
+-    IMPLEMENT_ME;
++    if (!pColor)
++      return E_INVALIDARG;
++    *pColor = {0, 0, 0, 0};
++    return S_OK;
+   };
+ 
+   HRESULT
+   STDMETHODCALLTYPE
+   SetRotation(DXGI_MODE_ROTATION Rotation) final {
+-    IMPLEMENT_ME;
++    if (Rotation == DXGI_MODE_ROTATION_IDENTITY || Rotation == DXGI_MODE_ROTATION_UNSPECIFIED)
++      return S_OK;
++    WARN("DXGISwapChain1::SetRotation: only identity rotation is supported");
++    return E_NOTIMPL;
+   };
+ 
+   HRESULT
+   STDMETHODCALLTYPE
+   GetRotation(DXGI_MODE_ROTATION *pRotation) final {
+-    IMPLEMENT_ME;
++    if (!pRotation)
++      return E_INVALIDARG;
++    *pRotation = DXGI_MODE_ROTATION_IDENTITY;
++    return S_OK;
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+   SetSourceSize(UINT width, UINT height) override {
+-    IMPLEMENT_ME
+-    return S_OK;
++    WARN("DXGISwapChain2::SetSourceSize: not implemented");
++    return E_NOTIMPL;
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+   GetSourceSize(UINT *width, UINT *height) override {
+-    IMPLEMENT_ME
++    if (width)
++      *width = desc_.Width;
++    if (height)
++      *height = desc_.Height;
+     return S_OK;
+   };
+ 
+-- 
+2.50.1 (Apple Git-155)
+

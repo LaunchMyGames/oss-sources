@@ -1,0 +1,195 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] loader, ntdll: let a stable capability main serve a named runtime
+
+  macOS keys a process's compiled Metal shaders on the file identity
+  (inode) of the loader app bundle's files, not on its path and not on
+  its contents.  Measured on a Mac mini M1 with Cyberpunk 2077's built-in
+  benchmark, launch to result:
+  - a fresh identical copy of the whole runtime: cold, 284 s (about
+    150 s of Apple MSL-to-library compiles for about 4100 shaders);
+  - that copy renamed: warm, 133 s;
+  - another fresh copy whose four loader-bundle files (Info.plist, the
+    main executable, CodeResources, the provisioning profile) are hard
+    links to the warm copy's files: warm, 133 s;
+  - the warm copy's main executable overwritten in place with another
+    build's validly signed one (same inode, other bytes): warm, 133 s.
+  Every runtime install and every app update creates new loader files,
+  so after every update every game compiled all of its shaders again.
+
+  The capability main is path-bound: loader/main.c loads the ntdll.so
+  next to it, and ntdll's init_paths() refuses any main other than
+  <ntdll dir>/ProtonMacWine.app/Contents/MacOS/wine, which is also the
+  path every child process is started with.  This patch lets the
+  launcher keep one copy of the capability app outside the versioned
+  runtimes, in its loader store, one directory per code directory hash:
+    <store>/Loader/<bundle id>/<40 hex cdhash>/lib/wine/aarch64-unix/
+      ProtonMacWine.app/Contents/MacOS/wine
+  A main whose own canonical path has exactly that shape takes the
+  runtime it serves from PROTONMAC_LOADER_RUNTIME_ROOT and loads that
+  runtime's ntdll.so.  ntdll then checks that the ntdll.so it was loaded
+  from is the one the variable names and makes this same main the loader
+  of every child (the Unix environment carries the variable on), so the
+  whole session runs on the stable bundle.  The Native4K 4K-page re-exec
+  already execs the main's own path.
+
+  The variable is read only by a main of the store shape.  A main inside
+  a runtime never reads it and behaves exactly as before.  The named
+  root must be an absolute path that is already canonical (realpath of
+  it is itself: no symlink, "." or ".."), must not itself be a loader
+  store, and must contain its own capability main and ntdll.so at the
+  fixed relative paths, both regular files not reached through a
+  symlink.  A stable main without the variable, or with a root that
+  fails any check, refuses to start, as a misplaced main always did.
+  Neither the loader nor ntdll verifies signatures, before or after this
+  patch: the main is signed with the hardened runtime and without
+  disable-library-validation, so dyld only maps an ntdll.so signed by
+  the same team.  The variable therefore gives the environment nothing a
+  copy of the signed bundle next to a signed ntdll.so did not already
+  give.
+
+  Checked with a scratch loader and ntdll.so built from this tree in
+  clones of core0309.  MacBook: a store-shaped main refuses with no
+  variable, a symlinked, relative, trailing-slash or non-runtime root,
+  the store as root, and from a directory that is not a cdhash; with the
+  runtime named it runs wineboot, and all 47 process samples of the
+  session, including an x86_64 and an i386 child under FEX, were the
+  stable main.  A main inside the runtime ignores a bogus variable.  Mac
+  mini M1, Cyberpunk 2077 benchmark through one persistent loader and
+  two fresh copies of core0309 named by the variable (the prototype of
+  this change, the same mechanism before the store shape was required):
+  first copy 284 s launch to result (cold, as any fresh copy), second
+  copy 133 s (warm), 13.67 and 13.69 fps.  Not yet run in a pipeline
+  build.
+
+---
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -437,6 +437,18 @@
+         capability_main = protonmac_capability_main_path( ntdll_dir );
+         canonical_ntdll = realpath( info.dli_fname, NULL );
+         expected_ntdll = build_path( ntdll_dir, PROTONMAC_CAPABILITY_NTDLL_RELATIVE );
++        if (capability_main && protonmac_is_stable_capability_main( canonical_main ))
++        {
++            /* ProtonMac: the main is the launcher's stable copy outside the runtime.  It must have loaded
++             * exactly the ntdll.so of the runtime it was told to serve, and every child must exec this same
++             * main (the Unix environment carries the variable on), never the runtime's own copy. */
++            char *declared_ntdll = protonmac_stable_loader_runtime_ntdll( getenv( PROTONMAC_LOADER_RUNTIME_ROOT_ENV ) );
++            if (!declared_ntdll || !canonical_ntdll || strcmp( declared_ntdll, canonical_ntdll ))
++                fatal_error( "stable capability main does not match " PROTONMAC_LOADER_RUNTIME_ROOT_ENV "\n" );
++            free( declared_ntdll );
++            free( capability_main );
++            capability_main = strdup( canonical_main );
++        }
+         if (!capability_main || !canonical_ntdll || !expected_ntdll ||
+             strcmp( canonical_main, capability_main ) ||
+             strcmp( canonical_ntdll, expected_ntdll ))
+--- a/include/wine/protonmac_capability_loader.h
++++ b/include/wine/protonmac_capability_loader.h
+@@ -4,6 +4,7 @@
+ 
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
+ 
+ #define PROTONMAC_CAPABILITY_MAIN_SUFFIX "/lib/wine/aarch64-unix/ProtonMacWine.app/Contents/MacOS/wine"
+ #define PROTONMAC_CAPABILITY_MAIN_RELATIVE "ProtonMacWine.app/Contents/MacOS/wine"
+@@ -63,4 +64,72 @@
+     return ret;
+ }
+ 
++/* Stable loader identity.  macOS keys a process's compiled Metal shaders on the file identity of the
++ * loader bundle, so a loader that lives outside the versioned runtimes keeps every game's shaders across
++ * runtime updates.  The launcher keeps one copy of the capability app per code directory hash at
++ *   <store>/Loader/<bundle id>/<40 hex cdhash>/lib/wine/aarch64-unix/ProtonMacWine.app/Contents/MacOS/wine
++ * and names the runtime it serves in PROTONMAC_LOADER_RUNTIME_ROOT.  Only a main of exactly that shape
++ * reads the variable; a main inside a runtime keeps loading its sibling ntdll.so and ignores it. */
++#define PROTONMAC_LOADER_RUNTIME_ROOT_ENV "PROTONMAC_LOADER_RUNTIME_ROOT"
++#define PROTONMAC_STABLE_LOADER_STORE "/Loader/"
++#define PROTONMAC_STABLE_LOADER_HASH_LEN 40
++
++static inline int protonmac_is_stable_capability_main( const char *canonical_main )
++{
++    size_t suffix_len = sizeof(PROTONMAC_CAPABILITY_MAIN_SUFFIX) - 1;
++    size_t store_len = sizeof(PROTONMAC_STABLE_LOADER_STORE) - 1;
++    size_t root_len, i;
++    const char *hash, *id;
++
++    if (!protonmac_is_capability_main( canonical_main )) return 0;
++    root_len = strlen( canonical_main ) - suffix_len;
++    if (root_len < store_len + 1 + 1 + PROTONMAC_STABLE_LOADER_HASH_LEN) return 0;
++    hash = canonical_main + root_len - PROTONMAC_STABLE_LOADER_HASH_LEN;
++    if (hash[-1] != '/') return 0;
++    for (i = 0; i < PROTONMAC_STABLE_LOADER_HASH_LEN; i++)
++        if (!((hash[i] >= '0' && hash[i] <= '9') || (hash[i] >= 'a' && hash[i] <= 'f'))) return 0;
++    id = hash - 1;                                   /* the '/' that ends the bundle id */
++    while (id > canonical_main && id[-1] != '/') id--;
++    if (id == hash - 1) return 0;                    /* empty bundle id */
++    if ((size_t)(id - canonical_main) < store_len) return 0;
++    return !memcmp( id - store_len, PROTONMAC_STABLE_LOADER_STORE, store_len );
++}
++
++/* The ntdll.so of the runtime a stable main was told to serve, or NULL.  The root must be an absolute
++ * path that is already canonical (no symlink, "." or ".." anywhere in it), must not itself be a loader
++ * store, and must have the layout of a Native4K runtime: its own capability main and ntdll.so, both
++ * regular files that are not reached through a symlink.  The caller frees the result. */
++static inline char *protonmac_stable_loader_runtime_ntdll( const char *runtime_root )
++{
++    static const char ntdll_suffix[] = "/lib/wine/aarch64-unix/ntdll.so";
++    char *canonical_root = NULL, *ntdll = NULL, *main_path = NULL, *canonical = NULL, *ret = NULL;
++    struct stat st;
++    size_t len;
++
++    if (!runtime_root || runtime_root[0] != '/' || !runtime_root[1]) return NULL;
++    len = strlen( runtime_root );
++    if (!(canonical_root = realpath( runtime_root, NULL )) || strcmp( canonical_root, runtime_root )) goto done;
++    if (!(ntdll = malloc( len + sizeof(ntdll_suffix) ))) goto done;
++    memcpy( ntdll, runtime_root, len );
++    memcpy( ntdll + len, ntdll_suffix, sizeof(ntdll_suffix) );
++    if (!(main_path = malloc( len + sizeof(PROTONMAC_CAPABILITY_MAIN_SUFFIX) ))) goto done;
++    memcpy( main_path, runtime_root, len );
++    memcpy( main_path + len, PROTONMAC_CAPABILITY_MAIN_SUFFIX, sizeof(PROTONMAC_CAPABILITY_MAIN_SUFFIX) );
++    if (protonmac_is_stable_capability_main( main_path )) goto done;
++    if (lstat( main_path, &st ) || !S_ISREG( st.st_mode )) goto done;
++    if (!(canonical = realpath( main_path, NULL )) || strcmp( canonical, main_path )) goto done;
++    free( canonical );
++    canonical = NULL;
++    if (lstat( ntdll, &st ) || !S_ISREG( st.st_mode )) goto done;
++    if (!(canonical = realpath( ntdll, NULL )) || strcmp( canonical, ntdll )) goto done;
++    ret = canonical;
++    canonical = NULL;
++done:
++    free( canonical );
++    free( main_path );
++    free( ntdll );
++    free( canonical_root );
++    return ret;
++}
++
+ #endif /* __WINE_PROTONMAC_CAPABILITY_LOADER_H */
+--- a/loader/main.c
++++ b/loader/main.c
+@@ -327,10 +327,20 @@
+     *is_capability = protonmac_is_capability_main( canonical_main );
+     if (*is_capability)
+     {
+-        ntdll_path = protonmac_capability_ntdll_path( canonical_main );
+-        if (ntdll_path && (canonical_ntdll = realpath( ntdll_path, NULL )) &&
+-            protonmac_capability_ntdll_matches( canonical_main, canonical_ntdll ))
+-            handle = dlopen( canonical_ntdll, RTLD_NOW );
++        if (protonmac_is_stable_capability_main( canonical_main ))
++        {
++            /* ProtonMac: a main in the launcher's loader store serves the runtime the launcher names. */
++            ntdll_path = NULL;
++            if ((canonical_ntdll = protonmac_stable_loader_runtime_ntdll( getenv( PROTONMAC_LOADER_RUNTIME_ROOT_ENV ) )))
++                handle = dlopen( canonical_ntdll, RTLD_NOW );
++        }
++        else
++        {
++            ntdll_path = protonmac_capability_ntdll_path( canonical_main );
++            if (ntdll_path && (canonical_ntdll = realpath( ntdll_path, NULL )) &&
++                protonmac_capability_ntdll_matches( canonical_main, canonical_ntdll ))
++                handle = dlopen( canonical_ntdll, RTLD_NOW );
++        }
+         free( canonical_ntdll );
+         free( ntdll_path );
+     }

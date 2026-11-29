@@ -1,0 +1,64 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: verify out-of-stack exception frame is writable on Darwin
+
+  When a thread faults while running on an alternate stack outside its Wine TEB
+  stack limits (such as FEX's 256 KiB emulator stack or a custom coroutine/fiber
+  stack), virtual_setup_exception() previously returned `stack - size` blindly
+  without checking whether that target memory range was mapped and writable.
+
+  If the alternate stack is exhausted (for example, FEX's emulator stack hitting
+  an unmapped page below its base), setup_raise_exception() then writes the
+  exception frame to `stack - size` while executing inside segv_handler with
+  SIGSEGV masked.  On macOS, a synchronous fault with SIGSEGV masked re-executes
+  the faulting store forever at 100% CPU per thread instead of terminating.
+
+  On Darwin, verify via lock-free mach_vm_region() (without acquiring
+  virtual_mutex inside the signal handler) that every page in [stack - size,
+  stack) is mapped with VM_PROT_WRITE before returning `stack - size`.  If not,
+  log the unwritable stack range and abort the thread cleanly instead of
+  livelocking.
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -14739,6 +14739,40 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
+         WARN( "exception outside of stack limits addr %p stack %p (%p-%p-%p)\n",
+               rec->ExceptionAddress, stack, data->teb->DeallocationStack,
+               data->teb->Tib.StackLimit, data->teb->Tib.StackBase );
++#ifdef __APPLE__
++        if ((ULONG_PTR)stack < size)
++        {
++            ERR( "invalid out-of-stack exception frame stack %p size %lx addr %p\n",
++                 stack, (unsigned long)size, rec->ExceptionAddress );
++            abort_thread(1);
++        }
++        {
++            mach_vm_address_t addr = (mach_vm_address_t)(stack - size);
++            mach_vm_address_t end = (mach_vm_address_t)stack;
++            while (addr < end)
++            {
++                mach_vm_address_t region = addr;
++                mach_vm_size_t region_size = 0;
++                vm_region_basic_info_data_64_t info;
++                mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
++                mach_port_t object = MACH_PORT_NULL;
++                kern_return_t kr = mach_vm_region( mach_task_self(), &region, &region_size,
++                                                   VM_REGION_BASIC_INFO_64,
++                                                   (vm_region_info_t)&info, &count, &object );
++                if (object != MACH_PORT_NULL) mach_port_deallocate( mach_task_self(), object );
++                if (kr != KERN_SUCCESS || region > addr || !region_size ||
++                    !(info.protection & VM_PROT_WRITE))
++                {
++                    ERR( "unwritable out-of-stack exception frame %p-%p (at %p prot %#x) addr %p\n",
++                         stack - size, stack, (void *)(ULONG_PTR)addr,
++                         kr == KERN_SUCCESS ? info.protection : 0, rec->ExceptionAddress );
++                    abort_thread(1);
++                }
++                if (region + region_size <= addr) break;
++                addr = region + region_size;
++            }
++        }
++#endif
+         return stack - size;
+     }
+ 

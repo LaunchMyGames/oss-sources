@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac d3d12 helper <noreply@anthropic.com>
+Date: Sun, 15 Nov 2026 10:00:00 +0000
+Subject: [PATCH] d3d12: grow the command allocator's GPU upload heap instead
+ of overrunning it
+
+Each command allocator had one fixed 4 MiB GPU upload heap (root
+arguments, vertex-buffer tables, static samplers, indirect-command data).
+AllocateGPUHeap bumped an offset and only checked the bound with an
+assert, which release builds compile out. A recording that needed more
+than 4 MiB wrote past the end of the block:
+- an access violation in memcpy (from PreDraw's root-argument upload)
+  when the page after the block was unmapped;
+- silent corruption of whatever lived there when it was mapped, e.g.
+  another allocator's encoder list, which then crashed in Reset.
+Cyberpunk 2077's benchmark hits this about every other run on an M1.
+
+The heap is now a pool of blocks. When the current block cannot fit an
+allocation, the allocator moves on to the next pooled block or creates a
+new one (at least 4 MiB, large enough for the request). Every block stays
+alive until the allocator is reset or destroyed; Reset keeps as many
+blocks as the last recording used and frees the rest. Blocks join the
+device residency set, because indirect-command data and root arguments
+are also read by GPU address, not only through a binding. Callers keep
+pairing an offset with gpu_heap_buffer_/gpu_heap_buffer_address_ read
+right after their own allocation, which now name the current block.
+The Metal buffer of a block is created once instead of on every Reset.
+---
+ src/d3d12/d3d12_command_allocator.cpp |  87 ++++++++++++++++++++++++++++++++++++++++----------------
+ src/d3d12/d3d12_command_allocator.hpp |  40 ++++++++++++++++++++++++++++++++++------
+ 2 files changed
+
+diff --git a/src/d3d12/d3d12_command_allocator.cpp b/src/d3d12/d3d12_command_allocator.cpp
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "d3d12_command_allocator.hpp"
++#include <atomic>
+ #include "com/com_pointer.hpp"
+ 
+ namespace dxmt {
+@@ -58,24 +59,10 @@
+     return E_OUTOFMEMORY;
+   cpu_heap_offset_ = 0;
+ 
+-  if (!gpu_heap_)
+-    gpu_heap_ = malloc(kGPUHeapSize);
+-  if (!gpu_heap_)
++  if (gpu_heap_blocks_.empty() && !CreateGPUHeapBlock(kGPUHeapSize))
+     return E_OUTOFMEMORY;
+-  gpu_heap_offset_ = 0;
++  UseGPUHeapBlock(0);
+ 
+-  WMTBufferInfo buffer_info;
+-  buffer_info.memory.set(gpu_heap_);
+-  buffer_info.length = kGPUHeapSize;
+-  buffer_info.options = WMTResourceHazardTrackingModeUntracked;
+-  gpu_heap_buffer_ = device_->GetMTLDevice().newBuffer(buffer_info);
+-
+-  if (!gpu_heap_buffer_) {
+-    ERR("CommandAllocator: failed to allocate gpu buffer");
+-    return E_FAIL;
+-  }
+-  gpu_heap_buffer_address_ = buffer_info.gpu_address;
+-
+   encoder_current = nullptr;
+   encoder_last = nullptr;
+   encoder_count_ = 0;
+@@ -144,9 +131,77 @@
+     free(ptr);
+   spilled_cpu_heap_.clear();
+ 
++  /* keep as many GPU heap blocks as this recording cycle used, for the next one; free the rest */
++  ReleaseGPUHeapBlocks(gpu_heap_block_index_ + 1);
++
+   return Initialize();
+ };
+ 
++bool
++MTLD3D12CommandAllocatorImpl::CreateGPUHeapBlock(size_t Size) {
++  GPUHeapBlock block;
++  block.size = Size;
++  block.memory = malloc(Size);
++  if (!block.memory)
++    return false;
++  WMTBufferInfo buffer_info;
++  buffer_info.memory.set(block.memory);
++  buffer_info.length = Size;
++  buffer_info.options = WMTResourceHazardTrackingModeUntracked;
++  block.buffer = device_->GetMTLDevice().newBuffer(buffer_info);
++  if (!block.buffer) {
++    ERR("CommandAllocator: failed to allocate a ", Size, " byte gpu heap block");
++    free(block.memory);
++    return false;
++  }
++  block.gpu_address = buffer_info.gpu_address;
++  /* indirect-command data and root arguments are also read by GPU address, not only through a binding */
++  device_->RegisterResidency(block.buffer);
++  gpu_heap_blocks_.push_back(std::move(block));
++  return true;
++}
++
++void
++MTLD3D12CommandAllocatorImpl::UseGPUHeapBlock(size_t Index) {
++  auto &block = gpu_heap_blocks_[Index];
++  gpu_heap_block_index_ = Index;
++  gpu_heap_ = block.memory;
++  gpu_heap_size_ = block.size;
++  gpu_heap_buffer_ = block.buffer;
++  gpu_heap_buffer_address_ = block.gpu_address;
++  gpu_heap_offset_ = 0;
++}
++
++void
++MTLD3D12CommandAllocatorImpl::NextGPUHeapBlock(size_t MinSize) {
++  size_t index = gpu_heap_block_index_ + 1;
++  while (index < gpu_heap_blocks_.size() && gpu_heap_blocks_[index].size < MinSize)
++    index++;
++  if (index == gpu_heap_blocks_.size()) {
++    static std::atomic<bool> reported = false;
++    if (!reported.exchange(true))
++      WARN("CommandAllocator: a recording outgrew the ", kGPUHeapSize, " byte gpu upload heap, adding blocks");
++    size_t size = std::max<size_t>(kGPUHeapSize, align(MinSize, size_t(0x10000)));
++    if (!CreateGPUHeapBlock(size)) {
++      ERR("CommandAllocator: out of memory for the gpu upload heap (", MinSize, " bytes)");
++      std::abort();
++    }
++    index = gpu_heap_blocks_.size() - 1;
++  }
++  UseGPUHeapBlock(index);
++}
++
++void
++MTLD3D12CommandAllocatorImpl::ReleaseGPUHeapBlocks(size_t Keep) {
++  while (gpu_heap_blocks_.size() > Keep) {
++    auto &block = gpu_heap_blocks_.back();
++    device_->UnregisterResidency(block.buffer);
++    block.buffer = {};
++    free(block.memory);
++    gpu_heap_blocks_.pop_back();
++  }
++}
++
+ IndirectComputeCommandData *
+ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount) {
+   WMTIndirectCommandBufferInfo info;
+diff --git a/src/d3d12/d3d12_command_allocator.hpp b/src/d3d12/d3d12_command_allocator.hpp
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -82,10 +82,34 @@
+   void *cpu_heap_ = nullptr;
+   size_t cpu_heap_offset_;
+ 
++  /*
++   * ProtonMac: the GPU upload heap (root arguments, vertex-buffer tables, static samplers, indirect-command
++   * data) is a pool of blocks. A recording that outgrows the current block moves on to the next one; every
++   * block stays alive and resident until the allocator is reset or destroyed. It used to be one fixed 4 MiB
++   * block whose overflow check was a release-compiled-out assert, so a heavy frame (Cyberpunk 2077's
++   * benchmark) wrote past its end: an access violation in memcpy when the next page was unmapped, silent
++   * corruption of whatever lived there (another allocator's encoder list) when it was not.
++   */
++  struct GPUHeapBlock {
++    void *memory;
++    size_t size;
++    WMT::Reference<WMT::Buffer> buffer;
++    uint64_t gpu_address;
++  };
++  std::vector<GPUHeapBlock> gpu_heap_blocks_;
++  size_t gpu_heap_block_index_ = 0;
++  size_t gpu_heap_size_ = 0;
++
++  /* the current block: callers pair an AllocateGPUHeap offset with these, read right after allocating */
+   WMT::Reference<WMT::Buffer> gpu_heap_buffer_;
+   void *gpu_heap_ = nullptr;
+   size_t gpu_heap_offset_;
+   uint64_t gpu_heap_buffer_address_;
++
++  bool CreateGPUHeapBlock(size_t Size);
++  void UseGPUHeapBlock(size_t Index);
++  void NextGPUHeapBlock(size_t MinSize);
++  void ReleaseGPUHeapBlocks(size_t Keep);
+ 
+   EncoderData *encoder_last;
+   EncoderData *encoder_current;
+@@ -108,8 +132,8 @@
+     free(cpu_heap_);
+     cpu_heap_ = nullptr;
+     gpu_heap_buffer_ = {};
+-    free(gpu_heap_);
+     gpu_heap_ = nullptr;
++    ReleaseGPUHeapBlocks(0);
+   }
+ 
+   HRESULT
+@@ -228,11 +252,15 @@
+   AllocateGPUHeap(size_t Length, size_t Alignment) {
+     if (!Length)
+       return {nullptr, 0};
+-    std::size_t adjustment = align_forward_adjustment((void *)gpu_heap_offset_, Alignment);
+-    auto aligned = gpu_heap_offset_ + adjustment;
+-    gpu_heap_offset_ = aligned + Length;
+-    assert(gpu_heap_offset_ < kGPUHeapSize);
+-    return {ptr_add(gpu_heap_, aligned), aligned};
++    for (;;) {
++      std::size_t adjustment = align_forward_adjustment((void *)gpu_heap_offset_, Alignment);
++      auto aligned = gpu_heap_offset_ + adjustment;
++      if (likely(aligned + Length <= gpu_heap_size_)) {
++        gpu_heap_offset_ = aligned + Length;
++        return {ptr_add(gpu_heap_, aligned), aligned};
++      }
++      NextGPUHeapBlock(Length + Alignment);
++    }
+   }
+ 
+   std::tuple<WMT::Buffer, uint64_t>

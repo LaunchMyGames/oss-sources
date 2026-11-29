@@ -1,0 +1,294 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] wow64: stage guest out-parameters and publish them only on
+ success
+
+ Every wow64 thunk that takes a scalar out-parameter so far hands the guest
+ cell straight to the native syscall.  That is wrong twice over under the
+ shadow-address model: the translated aperture address is only borrowed for
+ the duration of the call, and a syscall that fails must not have already
+ rewritten the caller's variable.
+
+ Add protonmac_wow64_begin_output32()/protonmac_wow64_end_output32(): the
+ thunk preflights the guest cell for WRITE, passes a native local to the
+ syscall instead, and copies into the guest cell only when the NTSTATUS is
+ success.  A nil out-parameter still passes through as nil, and a shadow-
+ inactive prefix keeps writing the guest cell directly.
+
+ Applies to the twelve scalar out-parameter thunks that had no bridge yet:
+ NtAlertResumeThread and NtSuspendThread (both measured to return
+ STATUS_SUCCESS with the caller's count left at zero, which is what holds
+ Portal 2 and its launcher peers at 0xC0000184), NtSetThreadExecutionState,
+ NtCancelTimer, NtPulseEvent, NtQueryTimerResolution, NtReleaseMutant,
+ NtReleaseSemaphore, NtResetEvent, NtSetEvent, NtSetTimer (which also gains
+ the READ translation for its `when` input) and NtSetTimerResolution.
+
+
+diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
+index 5d7bba4..819eb54 100644
+--- a/dlls/wow64/process.c
++++ b/dlls/wow64/process.c
+@@ -476,7 +476,14 @@
+     HANDLE handle = get_handle( &args );
+     ULONG *count = get_ptr( &args );
+ 
+-    return NtAlertResumeThread( handle, count );
++    struct protonmac_wow64_output32 output;
++    ULONG owned;
++    NTSTATUS status;
++
++    if ((status = protonmac_wow64_begin_output32( &output, count, &owned, sizeof(*count) )) < 0)
++        return status;
++    status = NtAlertResumeThread( handle, output.native );
++    return protonmac_wow64_end_output32( &output, status );
+ }
+ 
+ 
+@@ -1570,7 +1577,14 @@
+     EXECUTION_STATE new_state = get_ulong( &args );
+     EXECUTION_STATE *old_state = get_ptr( &args );
+ 
+-    return NtSetThreadExecutionState( new_state, old_state );
++    struct protonmac_wow64_output32 output;
++    EXECUTION_STATE owned = 0;
++    NTSTATUS status;
++
++    if ((status = protonmac_wow64_begin_output32( &output, old_state, &owned, sizeof(*old_state) )) < 0)
++        return status;
++    status = NtSetThreadExecutionState( new_state, output.native );
++    return protonmac_wow64_end_output32( &output, status );
+ }
+ 
+ 
+@@ -1593,7 +1607,14 @@
+     HANDLE handle = get_handle( &args );
+     ULONG *count = get_ptr( &args );
+ 
+-    return NtSuspendThread( handle, count );
++    struct protonmac_wow64_output32 output;
++    ULONG owned;
++    NTSTATUS status;
++
++    if ((status = protonmac_wow64_begin_output32( &output, count, &owned, sizeof(*count) )) < 0)
++        return status;
++    status = NtSuspendThread( handle, output.native );
++    return protonmac_wow64_end_output32( &output, status );
+ }
+ 
+ 
+diff --git a/dlls/wow64/sync.c b/dlls/wow64/sync.c
+index ee8daad..6aef4d2 100644
+--- a/dlls/wow64/sync.c
++++ b/dlls/wow64/sync.c
+@@ -153,7 +153,14 @@
+     HANDLE handle = get_handle( &args );
+     BOOLEAN *state = get_ptr( &args );
+ 
+-    return NtCancelTimer( handle, state );
++    struct protonmac_wow64_output32 output;
++    BOOLEAN owned;
++    NTSTATUS status;
++
++    if ((status = protonmac_wow64_begin_output32( &output, state, &owned, sizeof(*state) )) < 0)
++        return status;
++    status = NtCancelTimer( handle, output.native );
++    return protonmac_wow64_end_output32( &output, status );
+ }
+ 
+ 
+@@ -958,7 +965,14 @@
+     HANDLE handle = get_handle( &args );
+     LONG *prev_state = get_ptr( &args );
+ 
+-    return NtPulseEvent( handle, prev_state );
++    struct protonmac_wow64_output32 output;
++    LONG owned;
++    NTSTATUS status;
++
++    if ((status = protonmac_wow64_begin_output32( &output, prev_state, &owned, sizeof(*prev_state) )) < 0)
++        return status;
++    status = NtPulseEvent( handle, output.native );
++    return protonmac_wow64_end_output32( &output, status );
+ }
+ 
+ 
+@@ -1432,7 +1446,24 @@
+     ULONG *max_res = get_ptr( &args );
+     ULONG *current_res = get_ptr( &args );
+ 
+-    return NtQueryTimerResolution( min_res, max_res, current_res );
++    struct protonmac_wow64_output32 min_output, max_output, current_output;
++    ULONG min_owned, max_owned, current_owned;
++    NTSTATUS status;
++
++    if ((status = protonmac_wow64_begin_output32( &min_output, min_res, &min_owned, sizeof(*min_res) )) < 0)
++        return status;
++
++    if ((status = protonmac_wow64_begin_output32( &max_output, max_res, &max_owned, sizeof(*max_res) )) < 0)
++        return status;
++
++    if ((status = protonmac_wow64_begin_output32( &current_output, current_res, &current_owned, sizeof(*current_res) )) < 0)
++        return status;
++
++    status = NtQueryTimerResolution( min_output.native, max_output.native,
++                                     current_output.native );
++    status = protonmac_wow64_end_output32( &min_output, status );
++    status = protonmac_wow64_end_output32( &max_output, status );
++    return protonmac_wow64_end_output32( &current_output, status );
+ }
+ 
+ 
+@@ -1472,7 +1503,14 @@
+     HANDLE handle = get_handle( &args );
+     LONG *prev_count = get_ptr( &args );
+ 
+-    return NtReleaseMutant( handle, prev_count );
++    struct protonmac_wow64_output32 output;
++    LONG owned;
++    NTSTATUS status;
++
++    if ((status = protonmac_wow64_begin_output32( &output, prev_count, &owned, sizeof(*prev_count) )) < 0)
++        return status;
++    status = NtReleaseMutant( handle, output.native );
++    return protonmac_wow64_end_output32( &output, status );
+ }
+ 
+ 
+@@ -1485,7 +1523,14 @@
+     ULONG count = get_ulong( &args );
+     ULONG *previous = get_ptr( &args );
+ 
+-    return NtReleaseSemaphore( handle, count, previous );
++    struct protonmac_wow64_output32 output;
++    ULONG owned;
++    NTSTATUS status;
++
++    if ((status = protonmac_wow64_begin_output32( &output, previous, &owned, sizeof(*previous) )) < 0)
++        return status;
++    status = NtReleaseSemaphore( handle, count, output.native );
++    return protonmac_wow64_end_output32( &output, status );
+ }
+ 
+ 
+@@ -1572,7 +1617,14 @@
+     HANDLE handle = get_handle( &args );
+     LONG *prev_state = get_ptr( &args );
+ 
+-    return NtResetEvent( handle, prev_state );
++    struct protonmac_wow64_output32 output;
++    LONG owned;
++    NTSTATUS status;
++
++    if ((status = protonmac_wow64_begin_output32( &output, prev_state, &owned, sizeof(*prev_state) )) < 0)
++        return status;
++    status = NtResetEvent( handle, output.native );
++    return protonmac_wow64_end_output32( &output, status );
+ }
+ 
+ 
+@@ -1605,7 +1657,14 @@
+     HANDLE handle = get_handle( &args );
+     LONG *prev_state = get_ptr( &args );
+ 
+-    return NtSetEvent( handle, prev_state );
++    struct protonmac_wow64_output32 output;
++    LONG owned;
++    NTSTATUS status;
++
++    if ((status = protonmac_wow64_begin_output32( &output, prev_state, &owned, sizeof(*prev_state) )) < 0)
++        return status;
++    status = NtSetEvent( handle, output.native );
++    return protonmac_wow64_end_output32( &output, status );
+ }
+ 
+ 
+@@ -1765,8 +1824,19 @@
+     ULONG period = get_ulong( &args );
+     BOOLEAN *state = get_ptr( &args );
+ 
+-    return NtSetTimer( handle, when, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
+-                       resume, period, state );
++    struct protonmac_wow64_output32 output;
++    const LARGE_INTEGER *due;
++    BOOLEAN owned;
++    NTSTATUS status;
++
++    due = protonmac_wow64_guest_ptr_optional( when, sizeof(*when),
++                                              PROTONMAC_WOW64_GUEST_ACCESS_READ );
++    if (when && !due) return STATUS_ACCESS_VIOLATION;
++    if ((status = protonmac_wow64_begin_output32( &output, state, &owned, sizeof(*state) )) < 0)
++        return status;
++    status = NtSetTimer( handle, due, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
++                         resume, period, output.native );
++    return protonmac_wow64_end_output32( &output, status );
+ }
+ 
+ 
+@@ -1779,7 +1849,14 @@
+     BOOLEAN set = get_ulong( &args );
+     ULONG *current_res = get_ptr( &args );
+ 
+-    return NtSetTimerResolution( res, set, current_res );
++    struct protonmac_wow64_output32 output;
++    ULONG owned;
++    NTSTATUS status;
++
++    if ((status = protonmac_wow64_begin_output32( &output, current_res, &owned, sizeof(*current_res) )) < 0)
++        return status;
++    status = NtSetTimerResolution( res, set, output.native );
++    return protonmac_wow64_end_output32( &output, status );
+ }
+ 
+ 
+diff --git a/dlls/wow64/wow64_private.h b/dlls/wow64/wow64_private.h
+index 7656d92..676c359 100644
+--- a/dlls/wow64/wow64_private.h
++++ b/dlls/wow64/wow64_private.h
+@@ -230,6 +230,48 @@
+     return protonmac_wow64_guest_ptr( ptr, size, access );
+ }
+ 
++/* A guest out-parameter cannot be written through its translated address
++ * while the syscall is in flight: the aperture mapping is borrowed only for
++ * the duration of the call, and a failed syscall must leave the guest cell
++ * untouched.  Stage the native result in a caller-owned local instead, and
++ * publish it once the syscall has succeeded.
++ */
++struct protonmac_wow64_output32
++{
++    void *logical;  /* guest cell to publish into, NULL when nothing is owed */
++    void *native;   /* address actually passed to the native syscall */
++    SIZE_T size;
++};
++
++static inline NTSTATUS protonmac_wow64_begin_output32( struct protonmac_wow64_output32 *output,
++                                                       const void *guest, void *storage,
++                                                       SIZE_T size )
++{
++    output->logical = NULL;
++    output->native = NULL;
++    output->size = size;
++
++    /* A nil out-parameter is a documented input, not an error. */
++    if (!guest) return STATUS_SUCCESS;
++    if (!protonmac_shadow_required)
++    {
++        output->native = (void *)guest;
++        return STATUS_SUCCESS;
++    }
++    output->logical = protonmac_wow64_guest_ptr( guest, size,
++                                                 PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++    if (!output->logical) return STATUS_ACCESS_VIOLATION;
++    output->native = storage;
++    return STATUS_SUCCESS;
++}
++
++static inline NTSTATUS protonmac_wow64_end_output32( const struct protonmac_wow64_output32 *output,
++                                                     NTSTATUS status )
++{
++    if (!status && output->logical) memcpy( output->logical, output->native, output->size );
++    return status;
++}
++
+ static inline ULONG64 get_ulong64( UINT **args )
+ {
+     ULONG64 ret;

@@ -1,0 +1,70 @@
+diff --git a/dlls/wow64/registry.c b/dlls/wow64/registry.c
+--- a/dlls/wow64/registry.c
++++ b/dlls/wow64/registry.c
+@@ -131,6 +131,33 @@ NTSTATUS WINAPI wow64_NtEnumerateKey( UINT *args )
+     void *ptr = get_ptr( &args );
+     ULONG len = get_ulong( &args );
+     ULONG *retlen = get_ptr( &args );
++    void *logical_ptr = ptr;
++    ULONG *logical_retlen = retlen;
++
++    if (protonmac_shadow_required)
++    {
++        if (index == (ULONG)-1) return STATUS_NO_MORE_ENTRIES;
++        switch (class)
++        {
++        case KeyBasicInformation:
++        case KeyFullInformation:
++        case KeyNodeInformation:
++        case KeyNameInformation:
++        case KeyCachedInformation:
++            break;
++        default:
++            return STATUS_INVALID_PARAMETER;
++        }
++
++        /* These two outputs are flat.  Translate exactly their logical
++         * guest spans before the native registry service writes them. */
++        ptr = len ? protonmac_wow64_guest_ptr(
++            ptr, len, PROTONMAC_WOW64_GUEST_ACCESS_WRITE ) : NULL;
++        retlen = protonmac_wow64_guest_ptr_optional(
++            retlen, sizeof(*retlen), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if ((len && (!logical_ptr || !ptr)) || (logical_retlen && !retlen))
++            return STATUS_ACCESS_VIOLATION;
++    }
+ 
+     return NtEnumerateKey( handle, index, class, ptr, len, retlen );
+ }
+@@ -380,6 +407,32 @@ NTSTATUS WINAPI wow64_NtQueryKey( UINT *args )
+     void *info = get_ptr( &args );
+     ULONG len = get_ulong( &args );
+     ULONG *retlen = get_ptr( &args );
++    void *logical_info = info;
++    ULONG *logical_retlen = retlen;
++
++    if (protonmac_shadow_required)
++    {
++        switch (class)
++        {
++        case KeyBasicInformation:
++        case KeyFullInformation:
++        case KeyNodeInformation:
++        case KeyNameInformation:
++        case KeyCachedInformation:
++            break;
++        default:
++            return STATUS_INVALID_PARAMETER;
++        }
++
++        /* These two outputs are flat.  Translate exactly their logical
++         * guest spans before the native registry service writes them. */
++        info = len ? protonmac_wow64_guest_ptr(
++            info, len, PROTONMAC_WOW64_GUEST_ACCESS_WRITE ) : NULL;
++        retlen = protonmac_wow64_guest_ptr_optional(
++            retlen, sizeof(*retlen), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if ((len && (!logical_info || !info)) || (logical_retlen && !retlen))
++            return STATUS_ACCESS_VIOLATION;
++    }
+ 
+     return NtQueryKey( handle, class, info, len, retlen );
+ }

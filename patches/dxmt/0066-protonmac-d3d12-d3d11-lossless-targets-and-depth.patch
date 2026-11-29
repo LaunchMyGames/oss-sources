@@ -1,0 +1,179 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [PATCH] d3d12/d3d11: omit PixelFormatView on lossless-compressible targets and depth
+
+D3D12 previously attached WMTTextureUsagePixelFormatView unconditionally to every
+texture, which disables Apple GPU lossless framebuffer and depth compression on
+Apple5+ GPUs (M1/M2/M3). On Apple Silicon microbenchmarks, removing PixelFormatView
+improves 4-MRT RGBA16F write+sample by 5.8x, RGBA8 by 3.1x, and Depth32Float by
+23.7%.
+
+Omit PixelFormatView for D3D12 non-UAV non-stencil textures that are non-typeless,
+pure depth (Depth32Float/Depth16Unorm), or typeless RGBA8/BGRA8 render targets
+(controlled by DXMT_D3D12_LOSSLESS_RT and DXMT_D3D12_LOSSLESS_TYPELESS, default on),
+and for D3D11 typeless pure depth textures (DXMT_D3D11_LOSSLESS_DEPTH, default on),
+while keeping PROTONMAC_DXMT_LOSSLESS_RT=1 opt-in for D3D11 color typeless targets.
+Generalize the one-time view-format mismatch diagnostic in Texture::createView.
+
+Measured on M1: +4.14% on Cyberpunk 2077 (alone), and part of +12.5% on Shadow of
+the Tomb Raider and +5.7% HUD / +3.4% CDPR on Cyberpunk 2077 with zero view warnings.
+
+---
+diff --git a/src/d3d11/d3d11_resource_helper.cpp b/src/d3d11/d3d11_resource_helper.cpp
+index d56b898..3f2a572 100644
+--- a/src/d3d11/d3d11_resource_helper.cpp
++++ b/src/d3d11/d3d11_resource_helper.cpp
+@@ -369,11 +369,18 @@ CreateMTLTextureDescriptorInternal(
+ 
+   if (metal_format.Flag & MTL_DXGI_FORMAT_TYPELESS) {
+     // well this is necessary for passing validation layer
++    // ProtonMac: pure depth textures (Depth32Float/Depth16Unorm) never view as another Metal format,
++    // and omitting PixelFormatView preserves Apple GPU lossless depth compression (~24-30% faster).
++    const bool lossless_depth = ProtonMacD3D11LosslessDepthEnabled() &&
++        !(BindFlags & D3D11_BIND_UNORDERED_ACCESS) &&
++        !(metal_format.Flag & MTL_DXGI_FORMAT_STENCIL_PLANER) &&
++        ProtonMacLosslessDepthFormat(metal_format.PixelFormat);
+     // ProtonMac (opt-in): except where it would only cost lossless compression
+-    if (!(ProtonMacLosslessRenderTargetsEnabled() && (BindFlags & D3D11_BIND_RENDER_TARGET) &&
+-          !(BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_DEPTH_STENCIL)) &&
+-          !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)) &&
+-          ProtonMacLosslessRenderTargetFormat(metal_format.PixelFormat)))
++    const bool lossless_rt = ProtonMacLosslessRenderTargetsEnabled() && (BindFlags & D3D11_BIND_RENDER_TARGET) &&
++        !(BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_DEPTH_STENCIL)) &&
++        !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)) &&
++        ProtonMacLosslessRenderTargetFormat(metal_format.PixelFormat);
++    if (!lossless_depth && !lossless_rt)
+       metal_usage |= WMTTextureUsagePixelFormatView;
+   }
+ 
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index 7936031..4afd2a3 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -19,6 +19,7 @@
+ #include "d3d12_device.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "dxmt_format.hpp"
++#include "dxmt_protonmac_lossless.hpp"
+ #include "com/com_pointer.hpp"
+ 
+ namespace dxmt {
+@@ -113,7 +114,32 @@ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_
+   if (Desc.MipLevels)
+     InfoOut.mipmap_level_count = std::min<uint32_t>(InfoOut.mipmap_level_count, Desc.MipLevels);
+ 
+-  WMTTextureUsage Usage = WMTTextureUsagePixelFormatView;
++  WMTTextureUsage Usage = (WMTTextureUsage)0;
++  const bool is_typeless = (Format.Flag & MTL_DXGI_FORMAT_TYPELESS) != 0;
++  const bool is_stencil = (Format.Flag & MTL_DXGI_FORMAT_STENCIL_PLANER) != 0;
++  const bool is_uav = (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
++  const bool is_rt = (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0;
++  const bool is_dsv = (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
++  bool need_pfv = true;
++  if (ProtonMacD3D12LosslessTargetsEnabled() && !is_uav && !is_stencil) {
++    if (!is_typeless) {
++      need_pfv = false;
++    } else if (ProtonMacLosslessDepthFormat(InfoOut.pixel_format)) {
++      need_pfv = false;
++    } else if (ProtonMacD3D12LosslessTypelessEnabled() && is_rt && !is_dsv &&
++               ProtonMacLosslessRenderTargetFormat(InfoOut.pixel_format)) {
++      need_pfv = false;
++    }
++  }
++  if (need_pfv)
++    Usage |= WMTTextureUsagePixelFormatView;
++  if (ProtonMacD3D12StatsEnabled() && (is_rt || is_dsv) && Desc.Width >= 256 && Desc.Height >= 256) {
++    Logger::info(str::format(
++        "D3D12-TEX: ", Desc.Width, "x", Desc.Height, " dxgi=", (unsigned)Desc.Format,
++        " mtl=", (unsigned)InfoOut.pixel_format, " flags=0x", std::hex, (unsigned)Desc.Flags, std::dec,
++        " typeless=", is_typeless ? 1 : 0, " pfv=", need_pfv ? 1 : 0
++    ));
++  }
+   if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+     Usage |= WMTTextureUsageRenderTarget;
+   if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+diff --git a/src/dxmt/dxmt_protonmac_lossless.hpp b/src/dxmt/dxmt_protonmac_lossless.hpp
+index 6351f4e..abffd19 100644
+--- a/src/dxmt/dxmt_protonmac_lossless.hpp
++++ b/src/dxmt/dxmt_protonmac_lossless.hpp
+@@ -18,6 +18,57 @@ ProtonMacLosslessRenderTargetsEnabled() {
+   return enabled;
+ }
+ 
++// ProtonMac: D3D12 omits MTLTextureUsagePixelFormatView on non-typeless non-UAV non-stencil textures
++// (where D3D12 forbids incompatible format casts) and RGBA8/BGRA8 TYPELESS color render targets without UAV/DSV
++// (where Metal allows UNORM <-> UNORM_SRGB views without PixelFormatView), restoring Apple GPU lossless
++// framebuffer compression. DXMT_D3D12_LOSSLESS_RT=0 restores unconditional PixelFormatView.
++inline bool
++ProtonMacD3D12LosslessTargetsEnabled() {
++  static const bool enabled = env::getEnvVar("DXMT_D3D12_LOSSLESS_RT") != "0";
++  return enabled;
++}
++
++inline bool
++ProtonMacD3D12LosslessTypelessEnabled() {
++  static const bool enabled = env::getEnvVar("DXMT_D3D12_LOSSLESS_TYPELESS") != "0";
++  return enabled;
++}
++
++inline bool
++ProtonMacD3D11LosslessDepthEnabled() {
++  static const bool enabled = env::getEnvVar("DXMT_D3D11_LOSSLESS_DEPTH") != "0";
++  return enabled;
++}
++
++inline bool
++ProtonMacD3D12PrivateDefaultEnabled() {
++  static const bool enabled = env::getEnvVar("DXMT_D3D12_PRIVATE_DEFAULT") != "0";
++  return enabled;
++}
++
++inline bool
++ProtonMacD3D12ConcurrentComputeEnabled() {
++  static const bool enabled = env::getEnvVar("DXMT_D3D12_CONCURRENT_COMPUTE") != "0";
++  return enabled;
++}
++
++inline bool
++ProtonMacD3D12StatsEnabled() {
++  static const bool enabled = env::getEnvVar("PROTONMAC_DXMT_D3D12_STATS") == "1";
++  return enabled;
++}
++
++inline bool
++ProtonMacLosslessDepthFormat(WMTPixelFormat format) {
++  switch (ORIGINAL_FORMAT(format)) {
++  case WMTPixelFormatDepth32Float:
++  case WMTPixelFormatDepth16Unorm:
++    return true;
++  default:
++    return false;
++  }
++}
++
+ inline bool
+ ProtonMacLosslessRenderTargetFormat(WMTPixelFormat format) {
+   switch (ORIGINAL_FORMAT(format)) {
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index e8028e5..a150559 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -132,15 +132,15 @@ Texture::createView(TextureViewDescriptor const &descriptor) {
+     return TextureViewKey(descriptor, i, info_.mipmap_level_count);
+   }
+   if (unlikely(
+-          !(info_.usage & WMTTextureUsagePixelFormatView) && (info_.usage & WMTTextureUsageRenderTarget) &&
+-          ProtonMacLosslessRenderTargetsEnabled() && ProtonMacLosslessRenderTargetFormat(info_.pixel_format) &&
++          !(info_.usage & WMTTextureUsagePixelFormatView) &&
+           Forget_sRGB(ORIGINAL_FORMAT(descriptor.format)) != Forget_sRGB(ORIGINAL_FORMAT(info_.pixel_format)) &&
+           !protonmac_reported_view_
+       )) {
+     protonmac_reported_view_ = true;
+     WARN(
+-        "PROTONMAC_DXMT_LOSSLESS_RT: view format ", descriptor.format, " of a render target of format ",
+-        info_.pixel_format, " created without PixelFormatView; this title needs the opt-in off"
++        "PROTONMAC_DXMT_LOSSLESS_RT: view format ", descriptor.format, " of texture format ",
++        info_.pixel_format, " (usage=0x", std::hex, (unsigned)info_.usage, std::dec,
++        ") created without PixelFormatView"
+     );
+   }
+   viewDescriptors_.push_back(descriptor);

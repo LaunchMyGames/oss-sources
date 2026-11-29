@@ -1,0 +1,389 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac contributors <noreply@users.noreply.github.com>
+Subject: [PATCH] d3d12: scale XeSS image regions at their declared origins
+
+Normalize cropped input and output images to their logical extent. Preserve
+adjacent atlas regions and the zero-copy route for full-frame games.
+Keep the previous command-list interfaces usable across module versions.
+Keep cropped texture storage alive with each recorded pass.
+
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index dbd0c79..705fdd1 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -21,6 +21,7 @@
+ #include "dxmt_texture.hpp"
+ #include "dxmt_scaler.hpp"
+ #include <cstdint>
++#include <optional>
+ 
+ namespace dxmt {
+ 
+@@ -121,6 +122,17 @@ struct ResolveEncoderData : EncoderData {
+   TextureViewRef dst;
+ };
+ 
++/* A texture-to-texture rectangle copy retained by a temporal pass.  The queue
++ * records pre_copies before MetalFX and post_copy after it; views keep scratch
++ * allocations alive without a CPU wait. */
++struct TemporalUpscaleCopy {
++  TextureViewRef src;
++  TextureViewRef dst;
++  WMTOrigin src_origin;
++  WMTOrigin dst_origin;
++  WMTSize size;
++};
++
+ /* ProtonMac: MetalFX temporal upscale (DLSS through nvngx) */
+ struct TemporalUpscaleEncoderData : EncoderData {
+   TextureViewRef color;
+@@ -129,6 +141,9 @@ struct TemporalUpscaleEncoderData : EncoderData {
+   TextureViewRef motion_vector;
+   TextureViewRef exposure;
+   TextureViewRef reactive_mask;
++  small_vector<Rc<Texture>, 5> storage;
++  small_vector<TemporalUpscaleCopy, 4> pre_copies;
++  std::optional<TemporalUpscaleCopy> post_copy;
+   Rc<TemporalScaler> scaler;
+   WMTFXTemporalScalerProps props;
+ };
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 9d3871c..2f66a7d 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -195,6 +195,67 @@ to_metal_primitive_type(D3D12_PRIMITIVE_TOPOLOGY topo, WMTPrimitiveType &primiti
+ /* ProtonMac: MetalFX temporal scalers for DLSS (nvngx), shared by all command lists (a scaler carries the
+    frame history, and games record each frame on a different list).  V2 contexts release their own entries. */
+ namespace {
++enum TemporalImage { ColorImage, DepthImage, MotionImage, MaskImage, OutputImage, ImageCount };
++
++struct TemporalImageRegion {
++  Texture *image;
++  WMTPixelFormat format;
++  WMTOrigin origin;
++  UINT width, height;
++
++  bool fits() const {
++    return !image || (width && height && width <= image->width() && height <= image->height() &&
++        origin.x <= image->width() - width && origin.y <= image->height() - height);
++  }
++
++  bool needsCopy() const {
++    return image && (width != image->width() || height != image->height() || origin.x || origin.y);
++  }
++};
++
++struct TemporalRegionPlan {
++  std::array<TemporalImageRegion, ImageCount> regions{};
++  std::array<TextureViewRef, ImageCount> normalized{};
++  small_vector<Rc<Texture>, 5> storage;
++  small_vector<TemporalUpscaleCopy, 4> reads;
++  std::optional<TemporalUpscaleCopy> write;
++
++  // Retain a separate Metal texture per recorded copy. Another command list
++  // may still be consuming the previous set of cropped inputs.
++  HRESULT prepare(WMT::Device device) {
++    for (unsigned i = 0; i < ImageCount; ++i) {
++      const auto &region = regions[i];
++      if (!region.needsCopy())
++        continue;
++      WMTTextureInfo info{};
++      info.type = WMTTextureType2D;
++      info.pixel_format = region.format;
++      info.width = region.width;
++      info.height = region.height;
++      info.depth = info.array_length = info.mipmap_level_count = info.sample_count = 1;
++      info.usage = i == OutputImage ? (WMTTextureUsage)(WMTTextureUsageShaderWrite | WMTTextureUsageShaderRead)
++                                    : WMTTextureUsageShaderRead;
++      Rc<Texture> image = new Texture(info, device);
++      auto allocation = image->allocate(TextureAllocationFlag::CpuInvisible);
++      if (!allocation || !allocation->texture())
++        return E_OUTOFMEMORY;
++      image->rename(std::move(allocation));
++      auto view_key = region.image->checkViewUseFormat(region.image->fullView, region.format);
++      TextureViewRef source = &region.image->view(view_key);
++      if (!source.texture())
++        return E_FAIL;
++      normalized[i] = image->view(image->fullView);
++      storage.push_back(std::move(image));
++      WMTSize size = {region.width, region.height, 1};
++      if (i == OutputImage)
++        write = TemporalUpscaleCopy{normalized[i], source, {}, region.origin, size};
++      else
++        reads.push_back(TemporalUpscaleCopy{source, normalized[i], region.origin, {}, size});
++    }
++    return S_OK;
++  }
++};
++
+ struct CachedD3D12TemporalScaler {
+   MTLD3D12Device *device;
+   uint32_t input_width, input_height, output_width, output_height;
+@@ -267,6 +328,16 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+     BOOL STDMETHODCALLTYPE SupportsTemporalUpscale() final { return owner->device_->GetMTLDevice().supportsFXTemporalScaler(); }
+   } ext2_{this};
+ 
++  struct Ext3Impl final : public IMTLD3D12GraphicsCommandListExt3 {
++    explicit Ext3Impl(MTLD3D12GraphicsCommandListImpl *list) : owner(list) {}
++    MTLD3D12GraphicsCommandListImpl *const owner;
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) final { return owner->QueryInterface(riid, ppvObject); }
++    ULONG STDMETHODCALLTYPE AddRef() final { return owner->AddRef(); }
++    ULONG STDMETHODCALLTYPE Release() final { return owner->Release(); }
++    HRESULT STDMETHODCALLTYPE TemporalUpscaleV3(const MTL_TEMPORAL_UPSCALE_D3D12_DESC_V3 *pDesc) final { return owner->TemporalUpscaleV3(pDesc); }
++    BOOL STDMETHODCALLTYPE SupportsTemporalUpscale() final { return owner->device_->GetMTLDevice().supportsFXTemporalScaler(); }
++  } ext3_{this};
++
+   Com<MTLD3D12CommandAllocatorImpl, false> allocator_;
+ 
+   /* state */
+@@ -415,6 +486,11 @@ public:
+       *ppvObject = static_cast<IMTLD3D12GraphicsCommandListExt2 *>(&ext2_);
+       return S_OK;
+     }
++    if (riid == __uuidof(IMTLD3D12GraphicsCommandListExt3)) {
++      AddRef();
++      *ppvObject = static_cast<IMTLD3D12GraphicsCommandListExt3 *>(&ext3_);
++      return S_OK;
++    }
+ 
+     if (logQueryInterfaceError(__uuidof(ID3D12GraphicsCommandList), riid)) {
+       WARN("D3D12GraphicsCommandList: Unknown interface query ", str::format(riid));
+@@ -1603,7 +1679,15 @@ public:
+   }
+ 
+   HRESULT
+-  TemporalUpscaleImpl(const MTL_TEMPORAL_UPSCALE_D3D12_DESC *pDesc, ID3D12Resource *reactive_mask_resource, uint64_t history_owner) {
++  TemporalUpscaleV3(const MTL_TEMPORAL_UPSCALE_D3D12_DESC_V3 *pDesc) {
++    if (!pDesc)
++      return E_INVALIDARG;
++    return TemporalUpscaleImpl(&pDesc->Base.Base, pDesc->Base.ReactiveMask, pDesc->Base.HistoryOwner, pDesc);
++  }
++
++  HRESULT
++  TemporalUpscaleImpl(const MTL_TEMPORAL_UPSCALE_D3D12_DESC *pDesc, ID3D12Resource *reactive_mask_resource,
++                      uint64_t history_owner, const MTL_TEMPORAL_UPSCALE_D3D12_DESC_V3 *rect = nullptr) {
+     if (!pDesc || !pDesc->Color || !pDesc->Output || !pDesc->Depth || !pDesc->MotionVector)
+       return E_INVALIDARG;
+     auto &color = static_cast<MTLD3D12Resource *>(pDesc->Color)->texture;
+@@ -1627,6 +1711,48 @@ public:
+       ERR("D3D12 TemporalUpscale: unsupported motion vector format ", motion->pixelFormat());
+       return E_FAIL;
+     }
++    UINT in_width = color->width(), in_height = color->height();
++    UINT out_width = output->width(), out_height = output->height();
++    std::optional<TemporalRegionPlan> plan;
++    if (rect) {
++      if ((rect->OutputX || rect->OutputY || rect->LogicalOutputWidth != out_width ||
++           rect->LogicalOutputHeight != out_height) && !rect->Base.HistoryOwner)
++        return E_INVALIDARG;
++      const UINT w = pDesc->InputContentWidth ? pDesc->InputContentWidth : in_width;
++      const UINT h = pDesc->InputContentHeight ? pDesc->InputContentHeight : in_height;
++      out_width = rect->LogicalOutputWidth;
++      out_height = rect->LogicalOutputHeight;
++      const std::array<TemporalImageRegion, ImageCount> regions = {{
++        {color.ptr(), color->pixelFormat(), {rect->ColorX, rect->ColorY, 0}, w, h},
++        {depth.ptr(), depth->pixelFormat(), {rect->DepthX, rect->DepthY, 0}, w, h},
++        {motion.ptr(), motion_format, {rect->MotionX, rect->MotionY, 0}, w, h},
++        {reactive_mask.ptr(), reactive_mask ? reactive_mask->pixelFormat() : WMTPixelFormatInvalid,
++         {rect->ReactiveMaskX, rect->ReactiveMaskY, 0}, w, h},
++        {output.ptr(), output->pixelFormat(), {rect->OutputX, rect->OutputY, 0}, out_width, out_height}
++      }};
++      if (!std::all_of(regions.begin(), regions.end(), [](auto &r) { return r.fits(); }))
++        return E_INVALIDARG;
++      // MetalFX already accepts a smaller active input at origin zero when
++      // all input allocations agree. Keep that dynamic-resolution fast path.
++      bool stage = regions[OutputImage].needsCopy() || in_width > out_width || in_height > out_height;
++      for (unsigned i = 0; i < OutputImage; ++i) {
++        const auto &r = regions[i];
++        if (r.image && (r.origin.x || r.origin.y || r.image->width() != in_width || r.image->height() != in_height))
++          stage = true;
++      }
++      if (stage) {
++        if (pDesc->MotionVectorInDisplayRes && (out_width != w || out_height != h))
++          return DXGI_ERROR_UNSUPPORTED;
++        for (const auto &r : regions) {
++          if (r.image && (r.image->textureType() != WMTTextureType2D || r.image->sampleCount() != 1 ||
++                          r.image->arrayLength() != 1))
++            return DXGI_ERROR_UNSUPPORTED;
++        }
++        in_width = w;
++        in_height = h;
++        plan.emplace().regions = regions;
++      }
++    }
+     if (pDesc->MotionVectorInDisplayRes &&
+         (motion->width() != color->width() || motion->height() != color->height())) {
+       ERR("D3D12 TemporalUpscale: display-resolution motion vectors (", motion->width(), "x", motion->height(),
+@@ -1636,7 +1762,7 @@ public:
+ 
+     WMTPixelFormat reactive_mask_format = WMTPixelFormatInvalid;
+     if (reactive_mask) {
+-      if (reactive_mask->width() != color->width() || reactive_mask->height() != color->height()) {
++      if (!plan && (reactive_mask->width() != color->width() || reactive_mask->height() != color->height())) {
+         ERR("D3D12 TemporalUpscale: responsive mask dimensions do not match color allocation");
+         return E_FAIL;
+       }
+@@ -1656,8 +1782,8 @@ public:
+     {
+       std::lock_guard<dxmt::mutex> lock(g_temporal_scaler_mutex);
+       auto matches = [&](const CachedD3D12TemporalScaler &entry) {
+-        return entry.input_width == color->width() && entry.input_height == color->height() &&
+-               entry.output_width == output->width() && entry.output_height == output->height() &&
++        return entry.input_width == in_width && entry.input_height == in_height &&
++               entry.output_width == out_width && entry.output_height == out_height &&
+                entry.color_format == color->pixelFormat() && entry.output_format == output->pixelFormat() &&
+                entry.depth_format == depth->pixelFormat() && entry.motion_format == motion_format &&
+                entry.auto_exposure == (bool)pDesc->AutoExposure &&
+@@ -1667,13 +1793,14 @@ public:
+       auto found = FindTemporalScalerHistory(g_temporal_scalers, device_, history_owner, matches);
+       if (found != g_temporal_scalers.end())
+         scaler = found->scaler;
++      CachedD3D12TemporalScaler fresh{};
+       if (!scaler) {
+-        CachedD3D12TemporalScaler entry;
++        auto &entry = fresh;
+         entry.device = device_;
+-        entry.input_width = color->width();
+-        entry.input_height = color->height();
+-        entry.output_width = output->width();
+-        entry.output_height = output->height();
++        entry.input_width = in_width;
++        entry.input_height = in_height;
++        entry.output_width = out_width;
++        entry.output_height = out_height;
+         entry.color_format = color->pixelFormat();
+         entry.output_format = output->pixelFormat();
+         entry.depth_format = depth->pixelFormat();
+@@ -1717,12 +1844,19 @@ public:
+              entry.reactive_mask_enabled ? "enabled " : "disabled ", entry.reactive_mask_format,
+              " history-owner ", entry.history_owner);
+         scaler = entry.scaler;
++      }
++      if (plan) {
++        HRESULT hr = plan->prepare(mtl_device);
++        if (FAILED(hr))
++          return hr;
++      }
++      if (found == g_temporal_scalers.end()) {
+         /* Commit a V2 replacement only after its scaler is valid: an allocation
+          * failure must leave the last usable history intact.  V1 (owner zero)
+          * retains its exact-dimension cache behaviour. */
+         if (history_owner)
+           ReleaseTemporalScalerHistory(g_temporal_scalers, device_, history_owner);
+-        g_temporal_scalers.push_back(std::move(entry));
++        g_temporal_scalers.push_back(std::move(fresh));
+       }
+     }
+ 
+@@ -1746,6 +1880,17 @@ public:
+       pass->exposure = exposure->view(exposure->fullView);
+     if (reactive_mask)
+       pass->reactive_mask = reactive_mask->view(reactive_mask->fullView);
++    if (plan) {
++      auto &views = plan->normalized;
++      if (views[ColorImage]) pass->color = views[ColorImage];
++      if (views[OutputImage]) pass->output = views[OutputImage];
++      if (views[DepthImage]) pass->depth = views[DepthImage];
++      if (views[MotionImage]) pass->motion_vector = views[MotionImage];
++      if (views[MaskImage]) pass->reactive_mask = views[MaskImage];
++      pass->storage = std::move(plan->storage);
++      pass->pre_copies = std::move(plan->reads);
++      pass->post_copy = std::move(plan->write);
++    }
+     pass->scaler = std::move(scaler);
+     pass->props = WMTFXTemporalScalerProps{
+         pDesc->InputContentWidth, pDesc->InputContentHeight, (bool)pDesc->InReset, (bool)pDesc->DepthReversed,
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 5a4d1b3..d833182 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -37,6 +37,27 @@ const GUID kD3D12CommandQueueDownlevelUUID = {
+     0x38a8c5ef, 0x7ccb, 0x4e81, {0x91, 0x4f, 0xa6, 0xe9, 0xd0, 0x72, 0xc4, 0x94}
+ };
+ 
++/* The temporal scaler reads tight origin-zero images. Batch the cropped
++ * copies into the fence encoders already bracketing the upscale. */
++static void
++EncodeTemporalRegionCopies(WMT::BlitCommandEncoder encoder, const TemporalUpscaleCopy *copies, size_t count) {
++  if (!count)
++    return;
++  small_vector<wmtcmd_blit_copy_from_texture_to_texture, 4> commands(count);
++  for (size_t i = 0; i < count; ++i) {
++    auto &command = commands[i];
++    const auto &copy = copies[i];
++    command.type = WMTBlitCommandCopyFromTextureToTexture;
++    command.next.set(i + 1 < count ? &commands[i + 1] : nullptr);
++    command.src = copy.src.texture().handle;
++    command.src_origin = copy.src_origin;
++    command.src_size = copy.size;
++    command.dst = copy.dst.texture().handle;
++    command.dst_origin = copy.dst_origin;
++  }
++  MTLBlitCommandEncoder_encodeCommands(encoder.handle, reinterpret_cast<const wmtcmd_base *>(commands.data()));
++}
++
+ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, IMTLSwapChainFactory> {
+ 
+   D3D12_COMMAND_QUEUE_DESC desc_;
+@@ -498,6 +519,7 @@ public:
+           auto begin_scaler = cmdbuf.blitCommandEncoder();
+           begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
+           begin_scaler.waitForFence(fence_);
++          EncodeTemporalRegionCopies(begin_scaler, data->pre_copies.data(), data->pre_copies.size());
+           begin_scaler.updateFence(data->scaler->fence());
+           begin_scaler.endEncoding();
+ 
+@@ -516,12 +538,16 @@ public:
+           auto end_scaler = cmdbuf.blitCommandEncoder();
+           end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
+           end_scaler.waitForFence(data->scaler->fence());
++          if (data->post_copy)
++            EncodeTemporalRegionCopies(end_scaler, &*data->post_copy, 1);
+           end_scaler.updateFence(fence_);
+           end_scaler.endEncoding();
+           if (FrameGenerator::enabled()) {
+             /* ProtonMac: keep this frame's depth and motion vectors for frame interpolation at Present */
+-            framegen_inputs_.depth = data->depth;
+-            framegen_inputs_.motion = data->motion_vector;
++            // A cropped atlas output supplies motion for just one viewport.
++            // The frame interpolator needs matching motion for the whole frame.
++            framegen_inputs_.depth = data->post_copy ? TextureViewRef{} : data->depth;
++            framegen_inputs_.motion = data->post_copy ? TextureViewRef{} : data->motion_vector;
+             framegen_inputs_.props = data->props;
+             framegen_inputs_.serial++;
+           }
+diff --git a/src/d3d12/d3d12_interfaces.hpp b/src/d3d12/d3d12_interfaces.hpp
+index 039bf48..af811a0 100644
+--- a/src/d3d12/d3d12_interfaces.hpp
++++ b/src/d3d12/d3d12_interfaces.hpp
+@@ -29,6 +29,18 @@ struct MTL_TEMPORAL_UPSCALE_D3D12_DESC_V2 {
+   UINT64 HistoryOwner;
+ };
+ 
++/* V3 is private to DXMT's XeSS bridge. Origins describe the active mip-0
++ * rectangles; logical output dimensions come from XeSS initialization. */
++struct MTL_TEMPORAL_UPSCALE_D3D12_DESC_V3 {
++  MTL_TEMPORAL_UPSCALE_D3D12_DESC_V2 Base;
++  UINT ColorX, ColorY;
++  UINT DepthX, DepthY;
++  UINT MotionX, MotionY;
++  UINT ReactiveMaskX, ReactiveMaskY;
++  UINT OutputX, OutputY;
++  UINT LogicalOutputWidth, LogicalOutputHeight;
++};
++
+ DEFINE_COM_INTERFACE("6f2a9c1e-5b0d-4f38-9a7e-2c4d81b3e7a5", IMTLD3D12GraphicsCommandListExt) : public IUnknown {
+   /* S_OK when the upscale was recorded; E_FAIL (nothing recorded) when it cannot be done */
+   virtual HRESULT STDMETHODCALLTYPE TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D12_DESC *pDesc) = 0;
+@@ -40,6 +52,11 @@ DEFINE_COM_INTERFACE("c614bc52-bd22-46c2-a5a1-5ff5a81c765d", IMTLD3D12GraphicsCo
+   virtual BOOL STDMETHODCALLTYPE SupportsTemporalUpscale() = 0;
+ };
+ 
++DEFINE_COM_INTERFACE("a8bd892d-a2e1-4c89-a9cc-7fd1c46955ca", IMTLD3D12GraphicsCommandListExt3) : public IUnknown {
++  virtual HRESULT STDMETHODCALLTYPE TemporalUpscaleV3(const MTL_TEMPORAL_UPSCALE_D3D12_DESC_V3 *pDesc) = 0;
++  virtual BOOL STDMETHODCALLTYPE SupportsTemporalUpscale() = 0;
++};
++
+ DEFINE_COM_INTERFACE("018ce219-8afe-4b3a-8fa5-cfc4cde84fc6", IMTLD3D12DeviceTemporalScaler) : public IUnknown {
+   virtual BOOL STDMETHODCALLTYPE SupportsReactiveMask() = 0;
+   virtual HRESULT STDMETHODCALLTYPE ReleaseTemporalScalerHistory(UINT64 HistoryOwner) = 0;

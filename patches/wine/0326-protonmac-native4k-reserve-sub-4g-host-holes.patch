@@ -1,0 +1,61 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: reserve sub-4 GiB address holes in Native4K mmap_init
+
+  Under ProtonMac's Native4K arm64 layout, ProtonMacWine.app is linked with a
+  64 KiB __PAGEZERO and a ~1.9 GiB WINE_RESERVE zero-fill segment covering
+  0x1c000-0x79f1c000 (Wine 0634), leaving 0x79f1c000-0x7f000000 and
+  0x7fff0000-0x100000000 unreserved.  In contrast, standard 64-bit arm64 macOS
+  processes (and Wine's 16 KiB arm64 loader) have a 4 GiB __PAGEZERO, and
+  Wine's x86_64 macOS loader reserves the entire low 8 GiB via WINE_RESERVE.
+
+  Because 2 GiB-4 GiB was left unreserved in Native4K, macOS dyld mapped
+  unixlibs (win32u.so, winemac.so, winemetal.so, libMTLHud.dylib, CoreAudio)
+  into 0x87400000-0xa2000000 and libsystem_malloc allocated secondary
+  MALLOC_TINY magazines at 0xe6c00000-0xfa400000 (< 4 GiB).  On macOS 27.2.1,
+  allocations from these sub-4 GiB MALLOC_TINY magazines reproducibly crashed
+  Unity titles (PlateUp! 12/12 runs within 7-20s, TUNIC, Inscryption) either
+  in libswiftCore _swift_release_dealloc (x0 in 0xe6c0..0xfa40 with [x0+0]==0,
+  [x0+8]==0x200000000, far=0xfffffffffffffff0 during Foundation URLComponents
+  teardown in libFontRegistry/CoreText) or in libsystem_malloc
+  tiny_malloc_from_free_list / tiny_malloc_should_clear ("Corruption of tiny
+  freelist 0xebfe5fe0 / 0xef1c1030: size too small"), even with
+  MallocScribble=1, MallocZeroOnFree=0, MallocNanoZone=0, and 2,400 passing
+  MallocCheckHeap checks immediately preceding the fault.
+
+  In mmap_init(), when running under Native4K (!protonmac_shadow_enabled &&
+  host_page_size == 4096), reserve the remaining free holes below 4 GiB
+  (0x79f1c000-0x7f000000 and 0x7fff0000-0x100000000) via reserve_area().
+  reserve_area() walks around any already-mapped host regions (such as
+  ntdll.so and libarm64ecfex.so), maps free holes PROT_NONE (VM_PROT_ALL max)
+  so host dyld and libsystem_malloc stay >= 4 GiB, and registers them in
+  Wine's reserved_areas list so 32-bit LAA WoW64 guests and explicit sub-4 GiB
+  requests continue to allocate and free cleanly inside 2 GiB-4 GiB (with
+  unmap_area() restoring PROT_NONE instead of munmap).  Unbounded 64-bit
+  non-image allocations already start at >= 4 GiB (Wine 0633), and
+  alloc_virtual_heap() skips everything <= PROTONMAC_HOST_ALLOCATION_FLOOR.
+  The 16 KiB and shadow layouts are unchanged.
+
+  Verified on PlateUp! (x64 Unity Mono + MTL_HUD_ENABLED=1): 12/12 crashes
+  before -> 8/8 clean passes after (5/5 raw probe + 3/3 reserve_area).
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4363,6 +4363,17 @@ static void mmap_init( const struct preload_info *preload_info )
+     reserve_area( (void *)0x000000010000, (void *)0x000068000000 );
+     reserve_area( (void *)0x00007f000000, (void *)0x00007fff0000 );
+     reserve_area( (void *)0x7ffffe000000, (void *)0x7fffffff0000 );
++#if defined(__APPLE__) && defined(__aarch64__)
++    /* ProtonMac (Wine 0693): Native4K has a 64 KiB __PAGEZERO and a 1.9 GiB
++     * WINE_RESERVE ending at 0x79f1c000.  Reserve the remaining free holes
++     * below 4 GiB so macOS dyld and libsystem_malloc stay >= 4 GiB while
++     * keeping 2 GiB-4 GiB in reserved_areas for 32-bit LAA WoW64 guests. */
++    if (!protonmac_shadow_enabled && host_page_size == 4096)
++    {
++        reserve_area( (void *)0x000079f1c000, (void *)0x00007f000000 );
++        reserve_area( (void *)0x00007fff0000, (void *)0x000100000000 );
++    }
++#endif
+ 
+ #endif
+ }

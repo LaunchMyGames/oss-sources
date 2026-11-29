@@ -1,0 +1,79 @@
+From 5d955db8ebca0c9da0d4ddebd198349f2ee37ec0 Mon Sep 17 00:00:00 2001
+From: ProtonMac <protonmac@local>
+Date: Fri, 28 Aug 2026 12:00:00 +0000
+Subject: [PATCH] ntdll: Avoid duplicate vprot transaction validation
+
+set_vprot() used to make a full preflight_set_vprot() pass before invoking
+mprotect_range_transaction().  The latter derives the same prospective
+per-guest-page host union for MPROTECT_TARGET_VPROT and validates every target
+host granule before its first mprotect call.  Keeping both passes therefore
+made large PE32 commits scan the same range twice before any state changed.
+
+Remove the redundant preflight helper and retain the transaction as the sole
+validator.  Metadata remains updated only after transaction success; rollback,
+shadow-provider behavior, and all transaction modes are unchanged.
+---
+ dlls/ntdll/unix/virtual.c | 40 +---------------------------------------
+ 1 file changed, 1 insertion(+), 39 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 37dac2c03d96..b16c42c99728 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -7617,44 +7617,6 @@ static BYTE prospective_page_vprot( const struct file_view *view, const void *p
+ 
+ 
+ /***********************************************************************
+- *           preflight_set_vprot
+- *
+- * Validate the final four-guest-pages-per-host-page protection matrix before
+- * changing Wine metadata.  This is essential for 4 KiB-aligned ARM64EC PE
+- * sections that share a 16 KiB Darwin host page.
+- */
+-static BOOL preflight_set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
+-{
+-    char *page_start = ROUND_ADDR( base, page_mask );
+-    char *page_end = page_start + ROUND_SIZE( base, size, page_mask );
+-    char *host = ROUND_ADDR( base, host_page_mask );
+-    char *host_end = host + ROUND_SIZE( base, size, host_page_mask );
+-
+-    if (!protonmac_shadow_enabled) return TRUE;
+-    for (; host < host_end; host += host_page_size)
+-    {
+-        char *page;
+-        BYTE combined = 0;
+-        BOOL invalid;
+-
+-        for (page = host; page < host + host_page_size; page += page_size)
+-        {
+-            BYTE page_vprot = (page >= page_start && page < page_end)
+-                              ? prospective_page_vprot( view, page, vprot )
+-                              : get_page_vprot( page );
+-
+-            if (protonmac_is_shadow_view( view ))
+-                page_vprot = protonmac_shadow_host_contribution( page_vprot );
+-            combined |= page_vprot;
+-        }
+-        get_view_unix_prot( view, host, combined, &invalid );
+-        if (invalid) return FALSE;
+-    }
+-    return TRUE;
+-}
+-
+-
+-/***********************************************************************
+  *           set_vprot_metadata
+  *
+  * Install logical Windows protection metadata without changing host pages.
+@@ -7690,7 +7652,8 @@ static void set_vprot_metadata( struct file_view *view, void *base, size_t size
+ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
+ {
+     vprot = normalize_vprot( view, vprot );
+-    if (!preflight_set_vprot( view, base, size, vprot )) return FALSE;
++    /* mprotect_range_transaction validates every final host granule before
++       any host mprotect or Wine metadata update. */
+     if (mprotect_range_transaction( view, base, size, 0, 0,
+                                     MPROTECT_TARGET_VPROT, vprot )) return FALSE;
+     set_vprot_metadata( view, base, size, vprot );
+-- 
+2.47.3

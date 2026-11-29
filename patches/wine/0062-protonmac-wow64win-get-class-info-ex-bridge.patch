@@ -1,0 +1,208 @@
+diff --git a/dlls/wow64/protonmac_guest_pointer_v1.h b/dlls/wow64/protonmac_guest_pointer_v1.h
+new file mode 100644
+index 0000000..e1fdd8d
+--- /dev/null
++++ b/dlls/wow64/protonmac_guest_pointer_v1.h
+@@ -0,0 +1,21 @@
++/*
++ * ProtonMac WoW64 guest pointer bridge
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#ifndef __PROTONMAC_GUEST_POINTER_V1_H
++#define __PROTONMAC_GUEST_POINTER_V1_H
++
++#define PROTONMAC_WOW64_GUEST_ACCESS_READ  0x01
++#define PROTONMAC_WOW64_GUEST_ACCESS_WRITE 0x02
++
++NTSTATUS WINAPI ProtonMacWow64TranslateGuestPointerV1( ULONG guest_address,
++                                                        ULONG size,
++                                                        ULONG required_access,
++                                                        void **native_address );
++
++#endif /* __PROTONMAC_GUEST_POINTER_V1_H */
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+index c9e9eb1..0cd9a4e 100644
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -54,6 +54,28 @@ ULONG_PTR protonmac_shadow_identity_floor;
+ const PMShadowLogicalProtectionBitsV1 *protonmac_shadow_logical_table;
+ SIZE_T protonmac_shadow_logical_table_size;
+ 
++NTSTATUS WINAPI ProtonMacWow64TranslateGuestPointerV1( ULONG guest_address,
++                                                        ULONG size,
++                                                        ULONG required_access,
++                                                        void **native_address )
++{
++    void *ptr;
++
++    if (!native_address) return STATUS_INVALID_PARAMETER;
++    *native_address = NULL;
++    if (!guest_address || !size ||
++        !required_access ||
++        (required_access & ~(PROTONMAC_WOW64_GUEST_ACCESS_READ |
++                             PROTONMAC_WOW64_GUEST_ACCESS_WRITE)))
++        return STATUS_INVALID_PARAMETER;
++
++    ptr = protonmac_wow64_guest_ptr( ULongToPtr( guest_address ), size,
++                                     required_access );
++    if (!ptr) return STATUS_ACCESS_VIOLATION;
++    *native_address = ptr;
++    return STATUS_SUCCESS;
++}
++
+ typedef NTSTATUS (WINAPI *syscall_thunk)( UINT *args );
+ 
+ static const syscall_thunk syscall_thunks[] =
+diff --git a/dlls/wow64/wow64.spec b/dlls/wow64/wow64.spec
+index 86e45b8..e3a9814 100644
+--- a/dlls/wow64/wow64.spec
++++ b/dlls/wow64/wow64.spec
+@@ -26,5 +26,6 @@
+ @ stdcall -norelay Wow64SystemServiceEx(long ptr)
+ @ stdcall ProtonMacWow64SystemServiceArgumentsSize(long ptr)
+ @ stdcall ProtonMacWow64BorrowedContinuePolicyV1(long ptr)
++@ stdcall ProtonMacWow64TranslateGuestPointerV1(long long long ptr)
+ @ stub Wow64ValidateUserCallTarget
+ @ stub Wow64ValidateUserCallTargetFilter
+diff --git a/dlls/wow64/wow64_private.h b/dlls/wow64/wow64_private.h
+index b165e1b..5f2305d 100644
+--- a/dlls/wow64/wow64_private.h
++++ b/dlls/wow64/wow64_private.h
+@@ -30,6 +30,7 @@
+ #include "wine/protonmac_wow64_internal_mutation_v1.h"
+ #include "wine/protonmac_wow64_async_io_v1.h"
+ #include "wine/protonmac_remote_vm_transaction_v1.h"
++#include "protonmac_guest_pointer_v1.h"
+ 
+ #define SYSCALL_ENTRY(id,name,_args) extern NTSTATUS WINAPI wow64_ ## name( UINT *args );
+ ALL_SYSCALLS32
+@@ -154,9 +155,6 @@ static inline void *get_ptr( UINT **args ) { return ULongToPtr( *(*args)++ ); }
+ 
+ /* Syscall argument words deliberately retain their guest-visible logical
+  * values.  Thunks must opt in at the actual native dereference boundary. */
+-#define PROTONMAC_WOW64_GUEST_ACCESS_READ  0x01
+-#define PROTONMAC_WOW64_GUEST_ACCESS_WRITE 0x02
+-
+ static inline void *protonmac_wow64_guest_ptr( const void *guest, SIZE_T size,
+                                                unsigned int access )
+ {
+diff --git a/dlls/wow64win/user.c b/dlls/wow64win/user.c
+index 61c2da3..36fe5d7 100644
+--- a/dlls/wow64win/user.c
++++ b/dlls/wow64win/user.c
+@@ -338,6 +338,8 @@ typedef struct
+     ULONG  hIconSm;
+ } WNDCLASSEXW32;
+ 
++C_ASSERT( sizeof(WNDCLASSEXW32) == 48 );
++
+ struct win_proc_params32
+ {
+     ULONG func;
+@@ -2338,33 +2340,71 @@ NTSTATUS WINAPI wow64_NtUserGetCaretPos( UINT *args )
+ NTSTATUS WINAPI wow64_NtUserGetClassInfoEx( UINT *args )
+ {
+     HINSTANCE instance = get_ptr( &args );
+-    UNICODE_STRING32 *name32 = get_ptr( &args );
+-    WNDCLASSEXW32 *wc32 = get_ptr( &args );
+-    ULONG *menu_name32 = get_ptr( &args );
++    ULONG name32_address = get_ulong( &args );
++    ULONG wc32_address = get_ulong( &args );
++    ULONG menu_name32_address = get_ulong( &args );
+     BOOL ansi = get_ulong( &args );
+ 
++    UNICODE_STRING32 name32;
+     struct client_menu_name *menu_name;
+     UNICODE_STRING name;
+     WNDCLASSEXW wc;
+     ATOM ret;
++    void *name32_native, *name_buffer, *wc32_native, *menu_name32_native;
++
++    if (ProtonMacWow64TranslateGuestPointerV1( name32_address, sizeof(name32),
++                                                PROTONMAC_WOW64_GUEST_ACCESS_READ,
++                                                &name32_native ))
++    {
++        set_last_error32( ERROR_NOACCESS );
++        return 0;
++    }
++    memcpy( &name32, name32_native, sizeof(name32) );
++    if (name32.Length > name32.MaximumLength || (name32.Length & 1) ||
++        (name32.MaximumLength & 1))
++    {
++        set_last_error32( ERROR_INVALID_PARAMETER );
++        return 0;
++    }
++    if (ProtonMacWow64TranslateGuestPointerV1( name32.Buffer,
++                                                name32.Length ? name32.Length : sizeof(WCHAR),
++                                                PROTONMAC_WOW64_GUEST_ACCESS_READ,
++                                                &name_buffer ))
++    {
++        set_last_error32( ERROR_NOACCESS );
++        return 0;
++    }
++    name.Length = name32.Length;
++    name.MaximumLength = name32.MaximumLength;
++    name.Buffer = name_buffer;
+ 
+     wc.cbSize = sizeof(wc);
+-    if (!(ret = NtUserGetClassInfoEx( instance, unicode_str_32to64( &name, name32 ), &wc,
+-                                      &menu_name, ansi )))
++    if (!(ret = NtUserGetClassInfoEx( instance, &name, &wc, &menu_name, ansi )))
+         return 0;
+ 
+-    wc32->style = wc.style;
+-    wc32->lpfnWndProc = PtrToUlong( wc.lpfnWndProc );
+-    wc32->cbClsExtra = wc.cbClsExtra;
+-    wc32->cbWndExtra = wc.cbWndExtra;
+-    wc32->hInstance = PtrToUlong( wc.hInstance );
+-    wc32->hIcon = HandleToUlong( wc.hIcon );
+-    wc32->hCursor = HandleToUlong( wc.hCursor );
+-    wc32->hbrBackground = HandleToUlong( wc.hbrBackground );
+-    wc32->lpszMenuName = PtrToUlong( wc.lpszMenuName );
+-    wc32->lpszClassName = PtrToUlong( wc.lpszClassName );
+-    wc32->hIconSm = HandleToUlong( wc.hIconSm );
+-    *menu_name32 = PtrToUlong( menu_name );
++    if (ProtonMacWow64TranslateGuestPointerV1( wc32_address, sizeof(WNDCLASSEXW32),
++                                                PROTONMAC_WOW64_GUEST_ACCESS_WRITE,
++                                                &wc32_native ) ||
++        ProtonMacWow64TranslateGuestPointerV1( menu_name32_address, sizeof(ULONG),
++                                                PROTONMAC_WOW64_GUEST_ACCESS_WRITE,
++                                                &menu_name32_native ))
++    {
++        set_last_error32( ERROR_NOACCESS );
++        return 0;
++    }
++
++    ((WNDCLASSEXW32 *)wc32_native)->style = wc.style;
++    ((WNDCLASSEXW32 *)wc32_native)->lpfnWndProc = PtrToUlong( wc.lpfnWndProc );
++    ((WNDCLASSEXW32 *)wc32_native)->cbClsExtra = wc.cbClsExtra;
++    ((WNDCLASSEXW32 *)wc32_native)->cbWndExtra = wc.cbWndExtra;
++    ((WNDCLASSEXW32 *)wc32_native)->hInstance = PtrToUlong( wc.hInstance );
++    ((WNDCLASSEXW32 *)wc32_native)->hIcon = HandleToUlong( wc.hIcon );
++    ((WNDCLASSEXW32 *)wc32_native)->hCursor = HandleToUlong( wc.hCursor );
++    ((WNDCLASSEXW32 *)wc32_native)->hbrBackground = HandleToUlong( wc.hbrBackground );
++    ((WNDCLASSEXW32 *)wc32_native)->lpszMenuName = PtrToUlong( wc.lpszMenuName );
++    ((WNDCLASSEXW32 *)wc32_native)->lpszClassName = name32.Buffer;
++    ((WNDCLASSEXW32 *)wc32_native)->hIconSm = HandleToUlong( wc.hIconSm );
++    *(ULONG *)menu_name32_native = PtrToUlong( menu_name );
+     return ret;
+ }
+ 
+diff --git a/dlls/wow64win/wow64win_private.h b/dlls/wow64win/wow64win_private.h
+index 956e386..b22221a 100644
+--- a/dlls/wow64win/wow64win_private.h
++++ b/dlls/wow64win/wow64win_private.h
+@@ -22,6 +22,7 @@
+ #define __WOW64WIN_PRIVATE_H
+ 
+ #include "../win32u/win32syscalls.h"
++#include "../wow64/protonmac_guest_pointer_v1.h"
+ #include "ntuser.h"
+ 
+ #define SYSCALL_ENTRY(id,name,_args) extern NTSTATUS WINAPI wow64_ ## name( UINT *args );
+

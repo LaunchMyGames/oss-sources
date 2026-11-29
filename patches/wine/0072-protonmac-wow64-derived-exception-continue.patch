@@ -1,0 +1,41 @@
+diff --git a/dlls/ntdll/signal_i386.c b/dlls/ntdll/signal_i386.c
+index 8a9a775..29ea501 100644
+--- a/dlls/ntdll/signal_i386.c
++++ b/dlls/ntdll/signal_i386.c
+@@ -296,6 +296,15 @@ void CDECL RtlRestoreContext( CONTEXT *context, EXCEPTION_RECORD *rec )
+     NtContinue( context, FALSE );
+ }
+ 
++/* Fixed-shape provenance marker for the bounded WoW64 RtlUnwind path.
++ * NtContinue is required not to return. */
++void DECLSPEC_NORETURN WINAPI __wine_protonmac_wow64_unwind_continue_v1( CONTEXT *context );
++__ASM_STDCALL_FUNC( __wine_protonmac_wow64_unwind_continue_v1, 4,
++                    "pushl $0\n\t"
++                    "pushl 8(%esp)\n\t"
++                    "call " __ASM_STDCALL("NtContinue",8) "\n\t"
++                    "ud2\n\t" )
++
+ /*******************************************************************
+  *		RtlUnwind (NTDLL.@)
+  */
+@@ -353,7 +362,7 @@ void WINAPI __regs_RtlUnwind( EXCEPTION_REGISTRATION_RECORD* pEndFrame, PVOID ta
+         }
+         frame = __wine_pop_frame( frame );
+     }
+-    NtContinue( context, FALSE );
++    __wine_protonmac_wow64_unwind_continue_v1( context );
+ }
+ __ASM_STDCALL_FUNC( RtlUnwind, 16,
+                     "pushl %ebp\n\t"
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index 5e8ae85..7d09042 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1793,6 +1793,7 @@
+ @ stdcall -private __wine_protonmac_wow64_async_io_create_v1(ptr)
+ @ stdcall -private __wine_protonmac_wow64_async_io_finish_v1(ptr)
+ @ stdcall -private __wine_protonmac_wow64_async_io_consume_apc_v1(ptr)
++@ stdcall -private -norelay -arch=i386 __wine_protonmac_wow64_unwind_continue_v1(ptr)
+ @ extern -private __wine_protonmac_shadow_required_v1
+ 
+ # Debugging

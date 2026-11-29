@@ -1,0 +1,27 @@
+--- a/src/d3d11/d3d11_resource_helper.cpp
++++ b/src/d3d11/d3d11_resource_helper.cpp
+@@ -384,6 +384,13 @@
+       metal_usage |= WMTTextureUsagePixelFormatView;
+   }
+ 
++  // ProtonMac: Metal requires MTLTextureUsagePixelFormatView whenever a view applies a
++  // non-identity swizzle (e.g. DXGI_FORMAT_B4G4R4A4_UNORM or DXGI_FORMAT_B8G8R8X8_UNORM),
++  // because pDescOut->pixel_format strips WMTPixelFormatCustomSwizzle via ORIGINAL_FORMAT().
++  if ((metal_format.PixelFormat & WMTPixelFormatCustomSwizzle) != 0) {
++    metal_usage |= WMTTextureUsagePixelFormatView;
++  }
++
+   if (metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)) {
+     metal_usage |= WMTTextureUsageRenderTarget;
+   }
+--- a/src/dxmt/dxmt_protonmac_lossless.hpp
++++ b/src/dxmt/dxmt_protonmac_lossless.hpp
+@@ -14,7 +14,7 @@
+ 
+ inline bool
+ ProtonMacLosslessRenderTargetsEnabled() {
+-  static const bool enabled = env::getEnvVar("PROTONMAC_DXMT_LOSSLESS_RT") != "0";
++  static const bool enabled = env::getEnvVar("PROTONMAC_DXMT_LOSSLESS_RT") == "1";
+   return enabled;
+ }
+ 

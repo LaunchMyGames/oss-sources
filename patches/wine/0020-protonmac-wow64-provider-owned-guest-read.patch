@@ -1,0 +1,410 @@
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 993ff4866ed1b9b2da951a2f7e69bf923ce5208a..3556d629c60dd2662bddeae4aadf450a956aeca1 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -80,6 +80,7 @@ void *__wine_syscall_dispatcher = NULL;
+ unixlib_handle_t __wine_unixlib_handle = 0;
+ void *__wine_protonmac_shadow_address_provider_v1 = NULL;
+ void *__wine_protonmac_wow64_shadow_address_provider_v1 = NULL;
++void *__wine_protonmac_wow64_shadow_copy_extension_v2 = NULL;
+ void *__wine_protonmac_wow64_bootstrap_descriptor_v1 = NULL;
+ BOOL __wine_protonmac_shadow_required_v1 = FALSE;
+ 
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index 6e08b7b6d531fba38f414f865f07bada6b02974b..c692b5b51c50328bc286534745a1ec6facbdc6b3 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1771,6 +1771,7 @@
+ @ extern __wine_protonmac_kuser_shared_data_v1 user_shared_data
+ @ extern -private -arch=arm64ec __wine_protonmac_shadow_address_provider_v1
+ @ extern -private __wine_protonmac_wow64_shadow_address_provider_v1
++@ extern -private __wine_protonmac_wow64_shadow_copy_extension_v2
+ @ extern -private __wine_protonmac_wow64_bootstrap_descriptor_v1
+ @ extern -private __wine_protonmac_shadow_required_v1
+ 
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+index 38de0d32b9e5e081e8548d567bd1368e592a03b1..e65825dd3f52e61528ba3f19fee78bc3f520ced6 100644
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -163,6 +163,7 @@ extern void heap_thread_detach(void);
+ #ifdef __arm64ec__
+ 
+ extern void *__wine_protonmac_shadow_address_provider_v1;
++extern void *__wine_protonmac_wow64_shadow_copy_extension_v2;
+ extern void *__wine_protonmac_wow64_bootstrap_descriptor_v1;
+ extern NTSTATUS arm64ec_process_init( HMODULE module );
+ extern NTSTATUS arm64ec_thread_init(void);
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index eb7c6233f9c9e45485d899736e2b5c0b30b8899a..6bdfdf13f307dadfa0cc88b23e1377cca361fb1d 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1605,18 +1605,22 @@ static void load_ntdll_functions( HMODULE module )
+             module, exports, "__wine_protonmac_shadow_required_v1" );
+         void **wow64_provider = (void *)find_named_export(
+             module, exports, "__wine_protonmac_wow64_shadow_address_provider_v1" );
++        void **wow64_copy = (void *)find_named_export(
++            module, exports, "__wine_protonmac_wow64_shadow_copy_extension_v2" );
+         void **wow64_bootstrap = (void *)find_named_export(
+             module, exports, "__wine_protonmac_wow64_bootstrap_descriptor_v1" );
+         void **kuser = (void *)find_named_export( module, exports,
+                                                   "__wine_protonmac_kuser_shared_data_v1" );
+ 
+-        if (!kuser || !shadow_required || !wow64_provider || !wow64_bootstrap)
++        if (!kuser || !shadow_required || !wow64_provider || !wow64_copy ||
++            !wow64_bootstrap)
+             fatal_error( "ntdll is missing a ProtonMac shadow bootstrap export\n" );
+         *kuser = user_shared_data;
+         *shadow_required = TRUE;
+         *wow64_provider = (void *)protonmac_get_wow64_shadow_address_provider_v1();
++        *wow64_copy = (void *)protonmac_get_wow64_shadow_copy_extension_v2();
+         *wow64_bootstrap = (void *)protonmac_get_wow64_bootstrap_descriptor_v1();
+-        if (!*wow64_provider || !*wow64_bootstrap)
++        if (!*wow64_provider || !*wow64_copy || !*wow64_bootstrap)
+             fatal_error( "ProtonMac WoW64 bootstrap storage is unavailable\n" );
+         if (is_arm64ec())
+         {
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index b60b279310c949e96b4ffe4b02421fc7a2652865..a67d0803e10b7dd864d151639857c32a9bf14470 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -225,6 +225,7 @@ extern ULONG process_cookie;
+ 
+ extern const void *protonmac_get_shadow_address_provider_v1(void);
+ extern const void *protonmac_get_wow64_shadow_address_provider_v1(void);
++extern const void *protonmac_get_wow64_shadow_copy_extension_v2(void);
+ extern const void *protonmac_get_wow64_bootstrap_descriptor_v1(void);
+ extern NTSTATUS virtual_protonmac_alloc_low_shadow( SIZE_T *size, ULONG protect,
+                                                     ULONG_PTR limit_high, ULONG_PTR *guest_base );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 963aff7187ea7ddf48a385a699ee9ec5b8b2bd89..1c03f67cbe28470a16d49f007d005206f58a7c7c 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -88,6 +88,7 @@
+ #include "ddk/wdm.h"
+ #include "wine/list.h"
+ #include "wine/protonmac_shadow_address_v1.h"
++#include "wine/protonmac_shadow_copy_v2.h"
+ #include "wine/protonmac_wow64_bootstrap_v1.h"
+ #include "wine/rbtree.h"
+ #include "unix_private.h"
+@@ -249,6 +250,7 @@ static uintptr_t protonmac_shadow_aperture_base;
+ static uintptr_t protonmac_shadow_kuser_host;
+ static PMShadowProviderV1 protonmac_shadow_provider;
+ static PMShadowProviderV1 protonmac_wow64_shadow_provider;
++static PMShadowCopyExtensionV2 protonmac_wow64_shadow_copy_extension;
+ static PMWOW64BootstrapDescriptorV1 protonmac_wow64_bootstrap_descriptor;
+ /* Read-only cache for the pre-existing low NtQueryVirtualMemory shim.  The
+  * guest-keyed object catalog remains the ownership and provider authority. */
+@@ -319,6 +321,9 @@ static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_reverse_host(
+     uint32_t fault_access, PMShadowFaultV1 *fault );
+ static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_validate_native_pointer(
+     void *opaque, uintptr_t pointer, uint64_t size, uint32_t boundary );
++static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_copy_guest_to_native(
++    void *opaque, uint64_t expected_generation, uint64_t guest_address,
++    uintptr_t native_destination, uint64_t size, uint64_t *bytes_copied );
+ static uint64_t PM_SHADOW_CALL_V1 protonmac_wow64_shadow_generation( void *opaque );
+ static BOOL protonmac_wow64_shadow_catalog_ready_locked(void);
+ static NTSTATUS protonmac_wow64_prepare_bootstrap_descriptor_locked( TEB *teb );
+@@ -1056,6 +1061,24 @@ static void protonmac_shadow_init(void)
+         protonmac_wow64_shadow_validate_native_pointer;
+     protonmac_wow64_shadow_provider.invalidate = protonmac_shadow_invalidate;
+     protonmac_wow64_shadow_provider.generation = protonmac_wow64_shadow_generation;
++
++    /* Keep the complete guest read under Wine's virtual_mutex instead of
++       returning a borrowed aperture span to PE code.  This extension remains
++       read-only and does not make the frozen bootstrap provider activatable. */
++    protonmac_wow64_shadow_copy_extension.struct_size =
++        sizeof(protonmac_wow64_shadow_copy_extension);
++    protonmac_wow64_shadow_copy_extension.abi_version =
++        PM_SHADOW_COPY_ABI_VERSION_V2;
++    protonmac_wow64_shadow_copy_extension.flags =
++        PM_SHADOW_COPY_EXTENSION_FLAGS_REQUIRED_V2;
++    protonmac_wow64_shadow_copy_extension.provider_v1 =
++        (uintptr_t)&protonmac_wow64_shadow_provider;
++    protonmac_wow64_shadow_copy_extension.opaque =
++        &protonmac_wow64_shadow_copy_extension;
++    protonmac_wow64_shadow_copy_extension.max_copy_size =
++        PM_SHADOW_COPY_MAX_BYTES_V2;
++    protonmac_wow64_shadow_copy_extension.copy_guest_to_native =
++        protonmac_wow64_shadow_copy_guest_to_native;
+     TRACE( "reserved ProtonMac shadow aperture %p-%p, KUSER host alias %p\n",
+            (void *)protonmac_shadow_aperture_base,
+            (void *)(protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1),
+@@ -1085,6 +1108,12 @@ const void *protonmac_get_wow64_shadow_address_provider_v1(void)
+     return &protonmac_wow64_shadow_provider;
+ }
+ 
++const void *protonmac_get_wow64_shadow_copy_extension_v2(void)
++{
++    if (!protonmac_shadow_enabled || !protonmac_shadow_published) return NULL;
++    return &protonmac_wow64_shadow_copy_extension;
++}
++
+ /* The pointer itself is stable from ntdll load onward.  struct_size remains
+  * zero until the canonical catalog, dual views and all descriptor invariants
+  * have been published atomically under virtual_mutex. */
+@@ -4443,6 +4472,143 @@ static PMShadowStatusV1 protonmac_wow64_shadow_lookup_guest_locked(
+     return PM_SHADOW_STATUS_OK_V1;
+ }
+ 
++static BOOL protonmac_wow64_native_destination_is_writable_locked(
++    uintptr_t destination, SIZE_T size )
++{
++    struct file_view *view;
++    uintptr_t end = destination + size, view_end, page;
++
++    if (!(view = find_view( (const void *)destination, size )) ||
++        (uintptr_t)view->base > UINTPTR_MAX - view->size)
++        return FALSE;
++    view_end = (uintptr_t)view->base + view->size;
++    if (destination < (uintptr_t)view->base || destination > view_end ||
++        size > view_end - destination ||
++        (view->protect & (VPROT_WRITEWATCH | VPROT_JIT)))
++        return FALSE;
++
++    /* Check each Wine page for the requested logical range, then the complete
++       host pages that Darwin may protect as one 16 KiB unit.  Rejecting
++       write-watch avoids a deliberate first-write fault inside memcpy. */
++    for (page = destination & ~page_mask; ; page += page_size)
++    {
++        const BYTE vprot = get_page_vprot( (const void *)page );
++
++        if (!(vprot & VPROT_COMMITTED) ||
++            !(vprot & (VPROT_WRITE | VPROT_WRITECOPY)) ||
++            (vprot & (VPROT_GUARD | VPROT_WRITEWATCH)))
++            return FALSE;
++        if (end - page <= page_size) break;
++    }
++    for (page = destination & ~host_page_mask; ; page += host_page_size)
++    {
++        const BYTE vprot = get_host_page_vprot( (const void *)page );
++
++        if (!(get_unix_prot( vprot ) & PROT_WRITE) ||
++            (vprot & (VPROT_GUARD | VPROT_WRITEWATCH)))
++            return FALSE;
++        if (end - page <= host_page_size) break;
++    }
++    return TRUE;
++}
++
++static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_copy_guest_to_native(
++    void *opaque, uint64_t expected_generation, uint64_t guest_address,
++    uintptr_t native_destination, uint64_t size, uint64_t *bytes_copied )
++{
++    struct protonmac_wow64_copy_span
++    {
++        const void *source;
++        SIZE_T size;
++    } spans[PM_SHADOW_COPY_MAX_BYTES_V2 / PM_SHADOW_GUEST_PAGE_SIZE_V1 + 1];
++    uintptr_t destination_end, copied_end;
++    uint64_t current = guest_address, remaining = size;
++    PMShadowStatusV1 status = PM_SHADOW_STATUS_OK_V1;
++    unsigned int span_count = 0, i;
++    sigset_t sigset;
++
++    /* Arithmetic validation rejects low/aperture pointers without touching
++       them.  Mapping, protection and the required zero value are checked only
++       after virtual_mutex has made the Wine view metadata stable. */
++    if (opaque != &protonmac_wow64_shadow_copy_extension || !bytes_copied ||
++        !protonmac_shadow_range_end( (uintptr_t)bytes_copied,
++                                     sizeof(*bytes_copied), &copied_end ) ||
++        (uintptr_t)bytes_copied < PM_SHADOW_IDENTITY_FLOOR_V1 ||
++        protonmac_shadow_overlaps_aperture( (uintptr_t)bytes_copied, copied_end ) ||
++        !size || size > PM_SHADOW_COPY_MAX_BYTES_V2 ||
++        !expected_generation || (expected_generation & 1) ||
++        guest_address >= PM_SHADOW_IDENTITY_FLOOR_V1 ||
++        size > PM_SHADOW_IDENTITY_FLOOR_V1 - guest_address ||
++        !protonmac_shadow_range_end( native_destination, size,
++                                     &destination_end ) ||
++        native_destination < PM_SHADOW_IDENTITY_FLOOR_V1 ||
++        protonmac_shadow_overlaps_aperture( native_destination,
++                                            destination_end ) ||
++        protonmac_wow64_ranges_overlap( native_destination, size,
++                                        (uintptr_t)bytes_copied,
++                                        sizeof(*bytes_copied) ))
++        return PM_SHADOW_STATUS_INVALID_ARGUMENT_V1;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (!protonmac_wow64_native_destination_is_writable_locked(
++             (uintptr_t)bytes_copied, sizeof(*bytes_copied) ))
++        status = PM_SHADOW_STATUS_ACCESS_DENIED_V1;
++    else if (*bytes_copied)
++        status = PM_SHADOW_STATUS_INVALID_ARGUMENT_V1;
++    else if (!protonmac_wow64_shadow_catalog_ready_locked() ||
++        expected_generation != protonmac_wow64_bootstrap_generation)
++        status = PM_SHADOW_STATUS_STALE_GENERATION_V1;
++    else if (!protonmac_wow64_native_destination_is_writable_locked(
++                 native_destination, size ))
++        status = PM_SHADOW_STATUS_ACCESS_DENIED_V1;
++
++    /* Validate and retain every page-local source while virtual_mutex keeps
++       this frozen catalog unchanged.  Do not touch the destination until the
++       complete logical range and every page permission have passed. */
++    while (!status && remaining)
++    {
++        const uint64_t page_offset = current &
++                                     (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1);
++        const uint64_t chunk = min( remaining,
++                                    PM_SHADOW_GUEST_PAGE_SIZE_V1 - page_offset );
++        uintptr_t host_address;
++        uint64_t available;
++        uint32_t protection;
++
++        status = protonmac_wow64_shadow_lookup_guest_locked(
++            current, &host_address, &available, &protection );
++        if (!status && available < chunk)
++            status = PM_SHADOW_STATUS_UNMAPPED_V1;
++        else if (!status && !(protection & PM_SHADOW_PROTECTION_READ_V1))
++            status = PM_SHADOW_STATUS_ACCESS_DENIED_V1;
++        if (status) break;
++        if (span_count == ARRAY_SIZE(spans))
++        {
++            status = PM_SHADOW_STATUS_INTERNAL_ERROR_V1;
++            break;
++        }
++        spans[span_count].source = (const void *)host_address;
++        spans[span_count].size = chunk;
++        ++span_count;
++        current += chunk;
++        remaining -= chunk;
++    }
++
++    if (!status)
++    {
++        BYTE *destination = (BYTE *)native_destination;
++
++        for (i = 0; i < span_count; ++i)
++        {
++            memcpy( destination, spans[i].source, spans[i].size );
++            destination += spans[i].size;
++        }
++        *bytes_copied = size;
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return status;
++}
++
+ static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_translate_guest(
+     void *opaque, uint64_t guest_address, uint64_t requested_size,
+     uint32_t required_access, PMShadowSpanV1 *span )
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+index 5ffcdf80ba41be0994960cb31aef671502a042f4..bb5b36252a7729569e9c98ca7c00c2a9d5e2a786 100644
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -100,6 +100,7 @@ static void *   (WINAPI *pBTCpuGetBopCode)(void);
+ static NTSTATUS (WINAPI *pBTCpuGetContext)(HANDLE,HANDLE,void *,void *);
+ static BOOLEAN  (WINAPI *pBTCpuIsProcessorFeaturePresent)(UINT);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacConfigureShadowAddressProviderV1)(const void *);
++static NTSTATUS (WINAPI *pBTCpuProtonMacConfigureShadowCopyExtensionV2)(const void *);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacConfigureWOW64BootstrapDescriptorV1)(const void *);
+ static void     (WINAPI *pBTCpuProcessInit)(void);
+ static NTSTATUS (WINAPI *pBTCpuSetContext)(HANDLE,HANDLE,void *,void *);
+@@ -1015,6 +1016,37 @@ static BOOL validate_protonmac_wow64_bootstrap_descriptor(
+     return TRUE;
+ }
+ 
++static BOOL validate_protonmac_shadow_copy_extension_v2(
++    const PMShadowCopyExtensionV2 *extension,
++    const PMShadowProviderV1 *provider )
++{
++    uintptr_t extension_address, extension_end, aperture_end;
++
++    if (!extension || !provider) return FALSE;
++    extension_address = (uintptr_t)extension;
++    if (extension_address < PM_SHADOW_IDENTITY_FLOOR_V1 ||
++        extension_address > UINTPTR_MAX - sizeof(*extension))
++        return FALSE;
++    extension_end = extension_address + sizeof(*extension);
++    if (provider->shadow_aperture_base >
++        UINTPTR_MAX - provider->shadow_aperture_size)
++        return FALSE;
++    aperture_end = provider->shadow_aperture_base +
++                   provider->shadow_aperture_size;
++    if (extension_address < aperture_end &&
++        extension_end > provider->shadow_aperture_base)
++        return FALSE;
++
++    return extension->struct_size == sizeof(*extension) &&
++           extension->abi_version == PM_SHADOW_COPY_ABI_VERSION_V2 &&
++           extension->flags == PM_SHADOW_COPY_EXTENSION_FLAGS_REQUIRED_V2 &&
++           !extension->reserved &&
++           extension->provider_v1 == (uintptr_t)provider &&
++           extension->opaque == extension &&
++           extension->max_copy_size == PM_SHADOW_COPY_MAX_BYTES_V2 &&
++           extension->copy_guest_to_native != NULL;
++}
++
+ 
+ /**********************************************************************
+  *           process_init
+@@ -1027,6 +1059,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     SYSTEM_BASIC_INFORMATION info;
+     BOOL *p__wine_protonmac_shadow_required_v1;
+     void **p__wine_protonmac_wow64_shadow_address_provider_v1;
++    void **p__wine_protonmac_wow64_shadow_copy_extension_v2;
+     void **p__wine_protonmac_wow64_bootstrap_descriptor_v1;
+     ULONG *p__wine_syscall_dispatcher, *p__wine_unix_call_dispatcher;
+     const SYSTEM_SERVICE_TABLE *psdwhwin32;
+@@ -1051,6 +1084,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     GET_PTR( LdrSystemDllInitBlock );
+     GET_PTR( __wine_protonmac_shadow_required_v1 );
+     GET_PTR( __wine_protonmac_wow64_shadow_address_provider_v1 );
++    GET_PTR( __wine_protonmac_wow64_shadow_copy_extension_v2 );
+     GET_PTR( __wine_protonmac_wow64_bootstrap_descriptor_v1 );
+ 
+     module = load_64bit_module( get_cpu_dll_name() );
+@@ -1058,6 +1092,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     GET_PTR( BTCpuGetContext );
+     GET_PTR( BTCpuIsProcessorFeaturePresent );
+     GET_PTR( BTCpuProtonMacConfigureShadowAddressProviderV1 );
++    GET_PTR( BTCpuProtonMacConfigureShadowCopyExtensionV2 );
+     GET_PTR( BTCpuProtonMacConfigureWOW64BootstrapDescriptorV1 );
+     GET_PTR( BTCpuProcessInit );
+     GET_PTR( BTCpuThreadInit );
+@@ -1087,6 +1122,12 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+         if (!p__wine_protonmac_wow64_shadow_address_provider_v1 ||
+             !*p__wine_protonmac_wow64_shadow_address_provider_v1 ||
+             !pBTCpuProtonMacConfigureShadowAddressProviderV1 ||
++            !p__wine_protonmac_wow64_shadow_copy_extension_v2 ||
++            !*p__wine_protonmac_wow64_shadow_copy_extension_v2 ||
++            !validate_protonmac_shadow_copy_extension_v2(
++                *p__wine_protonmac_wow64_shadow_copy_extension_v2,
++                *p__wine_protonmac_wow64_shadow_address_provider_v1 ) ||
++            !pBTCpuProtonMacConfigureShadowCopyExtensionV2 ||
+             !p__wine_protonmac_wow64_bootstrap_descriptor_v1 ||
+             !validate_protonmac_wow64_bootstrap_descriptor(
+                 *p__wine_protonmac_wow64_bootstrap_descriptor_v1 ) ||
+@@ -1096,6 +1137,9 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+         {
+             status = pBTCpuProtonMacConfigureShadowAddressProviderV1(
+                 *p__wine_protonmac_wow64_shadow_address_provider_v1 );
++            if (!status)
++                status = pBTCpuProtonMacConfigureShadowCopyExtensionV2(
++                    *p__wine_protonmac_wow64_shadow_copy_extension_v2 );
+             if (!status)
+                 status = pBTCpuProtonMacConfigureWOW64BootstrapDescriptorV1(
+                     *p__wine_protonmac_wow64_bootstrap_descriptor_v1 );
+diff --git a/dlls/wow64/wow64_private.h b/dlls/wow64/wow64_private.h
+index e215c381b26ce1957fef772bfb945cde26a0ee94..849c4f05569681db28d3be63dd03024977c9f2d5 100644
+--- a/dlls/wow64/wow64_private.h
++++ b/dlls/wow64/wow64_private.h
+@@ -23,6 +23,7 @@
+ 
+ #include "../ntdll/ntsyscalls.h"
+ #include "struct32.h"
++#include "wine/protonmac_shadow_copy_v2.h"
+ #include "wine/protonmac_wow64_bootstrap_v1.h"
+ 
+ #define SYSCALL_ENTRY(id,name,_args) extern NTSTATUS WINAPI wow64_ ## name( UINT *args );
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 501a27fd1f8a2d5b978f2f243a10f470d2fc9bc3..78645d511ae1cd2f001a8a40dd3e2b1c572c8b36 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1136,6 +1136,7 @@ SOURCES = \
+ 	wine/orpc.idl \
+ 	wine/plugplay.idl \
+ 	wine/protonmac_shadow_address_v1.h \
++	wine/protonmac_shadow_copy_v2.h \
+ 	wine/protonmac_wow64_bootstrap_v1.h \
+ 	wine/rbtree.h \
+ 	wine/schrpc.idl \

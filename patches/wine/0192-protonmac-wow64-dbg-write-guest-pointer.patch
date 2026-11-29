@@ -1,0 +1,138 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: give 32-bit (WoW64) code its debug channels and output
+
+  Under the shadow address model no i386 Wine debug output ever reached a
+  log, whatever WINEDEBUG said, so PE32 titles could not be diagnosed.  Two
+  independent causes, both fixed here:
+
+  1. The 32-bit ntdll reads its channel table one guest page past its PEB32
+     (dlls/ntdll/thread.c:init_options).  dbg_init publishes it past the
+     native PEB, but the guest runs on the canonical aperture snapshot of the
+     PEB32 block, which copied only the PEB32 structure, so the 32-bit side
+     found no channels and printed nothing.  The bootstrap now copies the
+     published table (dbg_published_options) into the snapshot, clipped to
+     the block with its terminator kept.
+  2. wow64_wine_dbg_write() passed the 32-bit guest pointer to write(2) as a
+     host address; that address lies in the host's reserved low 4 GiB, so
+     write() failed with EFAULT.  It now reads the string at its aperture
+     alias (virtual_protonmac_wow64_host_ptr).
+
+  Measured with the i386 CPU probe and WINEDEBUG=+loaddll: before, only the
+  five native DLLs are traced; after, probe_i686.exe and its 32-bit ntdll,
+  kernelbase, kernel32 and ucrtbase loads appear too.
+
+  Numbered 0210: 0199-0203 were used by arm-local, uncommitted work.
+
+---
+--- a/dlls/ntdll/unix/debug.c
++++ b/dlls/ntdll/unix/debug.c
+@@ -289,7 +289,9 @@
+         unsigned int len;
+     } const *params32 = args;
+ 
+-    return write( 2, ULongToPtr(params32->str), params32->len );
++    /* The string is a 32-bit guest pointer: read it at its host alias. */
++    return write( 2, virtual_protonmac_wow64_host_ptr( params32->str, params32->len ),
++                  params32->len );
+ }
+ #endif
+ 
+@@ -367,6 +369,24 @@
+ 
+ 
+ /***********************************************************************
++ *		dbg_published_options
++ *
++ * The channel table dbg_init published, terminator included, so the shadow
++ * WoW64 bootstrap can hand the same table to the 32-bit ntdll.
++ */
++const struct __wine_debug_channel *dbg_published_options( unsigned int *count )
++{
++    if (!init_done || nb_debug_options < 0)
++    {
++        *count = 0;
++        return NULL;
++    }
++    *count = nb_debug_options + 1;
++    return debug_options;
++}
++
++
++/***********************************************************************
+  *              NtTraceControl  (NTDLL.@)
+  */
+ NTSTATUS WINAPI NtTraceControl( ULONG code, void *inbuf, ULONG inbuf_len,
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -292,6 +292,8 @@
+                                                     ULONG_PTR limit_high, ULONG_PTR *guest_base );
+ extern NTSTATUS virtual_protonmac_copy_to_low_shadow( ULONG_PTR guest_base, const void *src, SIZE_T size );
+ extern ULONG_PTR virtual_protonmac_get_wow64_image_guest_base( const void *host_base );
++extern const void *virtual_protonmac_wow64_host_ptr( ULONG guest, size_t size );
++extern const struct __wine_debug_channel *dbg_published_options( unsigned int *count );
+ extern NTSTATUS virtual_protonmac_query_wow64_image_catalog_map(
+     const void *host_base, SIZE_T mapped_size, ULONG_PTR *guest_base,
+     BOOL *rollback_required );
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3618,6 +3618,35 @@
+     guest_teb32->DeallocationStack = stack->guest_base;
+     guest_teb32->GdiBatchCount = teb_block->guest_base;
+     guest_teb32->WowTebOffset = -teb_offset;
++
++    /* The 32-bit ntdll reads its debug channel table one guest page past its
++     * PEB (dlls/ntdll/thread.c:init_options).  dbg_init published the table
++     * past the native PEB in host pages, and the snapshot above copies only
++     * the PEB32 itself, so without this the 32-bit side sees no channels and
++     * emits no debug output at all.  Clip to the block, keep a terminator. */
++    {
++        const struct __wine_debug_channel *options;
++        struct __wine_debug_channel *guest_options;
++        unsigned int count, room;
++        ULONG table = guest_peb32_address + PM_SHADOW_GUEST_PAGE_SIZE_V1;
++
++        options = dbg_published_options( &count );
++        room = table < peb_block->guest_base + peb_block->size ?
++               (peb_block->guest_base + peb_block->size - table) / sizeof(*options) : 0;
++        if (options && count && room)
++        {
++            /* count includes the terminator (empty name, default flags). */
++            unsigned int channels = min( count - 1, room - 1 );
++
++            guest_options = protonmac_wow64_guest_span_locked(
++                table, (channels + 1) * sizeof(*options) );
++            if (guest_options)
++            {
++                memcpy( guest_options, options, channels * sizeof(*options) );
++                guest_options[channels] = options[count - 1];
++            }
++        }
++    }
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -3840,6 +3869,24 @@
+ NTSTATUS virtual_protonmac_query_wow64_image_catalog_map(
+     const void *host_base, SIZE_T mapped_size, ULONG_PTR *guest_base,
+     BOOL *rollback_required );
++
++/***********************************************************************
++ *           virtual_protonmac_wow64_host_ptr
++ *
++ * Host address a native unix call may read for a 32-bit guest range.  Under
++ * the shadow address model guest memory lives at its aperture alias, and the
++ * logical value itself falls in the host's reserved low 4 GiB, so using it
++ * directly faults (write() returns EFAULT).  Ranges outside the populated
++ * guest window, and every address without shadow addressing, are returned
++ * unchanged.
++ */
++const void *virtual_protonmac_wow64_host_ptr( ULONG guest, size_t size )
++{
++    if (!protonmac_shadow_enabled || !guest || size > PM_SHADOW_IDENTITY_FLOOR_V1 ||
++        guest > PM_SHADOW_IDENTITY_FLOOR_V1 - size)
++        return ULongToPtr( guest );
++    return (const void *)protonmac_shadow_host_address( guest );
++}
+ 
+ ULONG_PTR virtual_protonmac_get_wow64_image_guest_base( const void *host_base )
+ {

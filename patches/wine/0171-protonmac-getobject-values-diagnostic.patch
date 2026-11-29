@@ -1,0 +1,72 @@
+--- a/dlls/wow64win/gdi.c
++++ b/dlls/wow64win/gdi.c
+@@ -2070,6 +2070,12 @@
+     void *buffer = NULL;
+     ULONG_PTR aperture_base = 0;
+     DWORD type = gdi_handle_type( handle );
++    DWORD native_error;
++
++    native_error = RtlGetLastWin32Error();
++    TRACE( "PM172_GETOBJECT stage=%#lx handle=%#lx type=%#lx count=%#lx buffer=%#lx\n",
++           0ul, (ULONG)(ULONG_PTR)handle, type, (ULONG)(LONG)count, buffer_address );
++    RtlSetLastWin32Error( native_error );
+ 
+     if (!buffer_address)
+     {
+@@ -2116,9 +2122,22 @@
+             native_count = count < sizeof(*dib32) ? sizeof(BITMAP) : sizeof(DIBSECTION);
+ 
+             ret = NtGdiExtGetObjectW( handle, native_count, &dib );
++            native_error = RtlGetLastWin32Error();
++            TRACE( "PM172_GETOBJECT stage=%#lx native_ret=%#lx native_count=%#lx native_error=%#lx\n",
++                   1ul, (ULONG)(LONG)ret, (ULONG)(LONG)native_count, native_error );
++            RtlSetLastWin32Error( native_error );
+             if (ret != sizeof(BITMAP) && ret != sizeof(DIBSECTION)) return 0;
+             if (ret == sizeof(DIBSECTION) && native_count != sizeof(DIBSECTION)) return 0;
+-            if (!get_bitmap_bits32( dib.dsBm.bmBits, aperture_base, &bits32 )) return 0;
++            if (!get_bitmap_bits32( dib.dsBm.bmBits, aperture_base, &bits32 ))
++            {
++                native_error = RtlGetLastWin32Error();
++                TRACE( "PM172_GETOBJECT stage=%#lx width=%#lx height=%#lx bits=%#llx aperture=%#llx native_error=%#lx\n",
++                       2ul, (ULONG)(LONG)dib.dsBm.bmWidth, (ULONG)(LONG)dib.dsBm.bmHeight,
++                       (unsigned long long)(ULONG_PTR)dib.dsBm.bmBits,
++                       (unsigned long long)aperture_base, native_error );
++                RtlSetLastWin32Error( native_error );
++                return 0;
++            }
+ 
+             bitmap32->bmType = dib.dsBm.bmType;
+             bitmap32->bmWidth = dib.dsBm.bmWidth;
+@@ -2127,7 +2146,17 @@
+             bitmap32->bmPlanes = dib.dsBm.bmPlanes;
+             bitmap32->bmBitsPixel = dib.dsBm.bmBitsPixel;
+             bitmap32->bmBits = bits32;
+-            if (ret == sizeof(BITMAP)) return sizeof(*bitmap32);
++            if (ret == sizeof(BITMAP))
++            {
++                native_error = RtlGetLastWin32Error();
++                TRACE( "PM172_GETOBJECT stage=%#lx native_ret=%#lx width=%#lx height=%#lx width_bytes=%#lx planes=%#lx bits_pixel=%#lx bits=%#llx logical_bits=%#lx native_error=%#lx\n",
++                       3ul, (ULONG)(LONG)ret, (ULONG)(LONG)dib.dsBm.bmWidth,
++                       (ULONG)(LONG)dib.dsBm.bmHeight, (ULONG)(LONG)dib.dsBm.bmWidthBytes,
++                       (ULONG)dib.dsBm.bmPlanes, (ULONG)dib.dsBm.bmBitsPixel,
++                       (unsigned long long)(ULONG_PTR)dib.dsBm.bmBits, bits32, native_error );
++                RtlSetLastWin32Error( native_error );
++                return sizeof(*bitmap32);
++            }
+ 
+             dib32->dsBmih = dib.dsBmih;
+             dib32->dsBitfields[0] = dib.dsBitfields[0];
+@@ -2135,6 +2164,13 @@
+             dib32->dsBitfields[2] = dib.dsBitfields[2];
+             dib32->dshSection = HandleToUlong( dib.dshSection );
+             dib32->dsOffset = dib.dsOffset;
++            native_error = RtlGetLastWin32Error();
++            TRACE( "PM172_GETOBJECT stage=%#lx native_ret=%#lx width=%#lx height=%#lx width_bytes=%#lx planes=%#lx bits_pixel=%#lx bits=%#llx logical_bits=%#lx native_error=%#lx\n",
++                   4ul, (ULONG)(LONG)ret, (ULONG)(LONG)dib.dsBm.bmWidth,
++                   (ULONG)(LONG)dib.dsBm.bmHeight, (ULONG)(LONG)dib.dsBm.bmWidthBytes,
++                   (ULONG)dib.dsBm.bmPlanes, (ULONG)dib.dsBm.bmBitsPixel,
++                   (unsigned long long)(ULONG_PTR)dib.dsBm.bmBits, bits32, native_error );
++            RtlSetLastWin32Error( native_error );
+             return sizeof(*dib32);
+         }
+ 

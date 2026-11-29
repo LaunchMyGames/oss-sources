@@ -1,0 +1,115 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] wow64: translate a 32-bit security descriptor's SID/ACL graph under shadow addressing
+
+  objattr_32to64 refused every OBJECT_ATTRIBUTES carrying a security
+  descriptor or QoS under the shadow address model ("the tiny activation
+  slice does not yet walk variable-length SID, ACL, or QoS graphs"), so a
+  32-bit CreateMutex/CreateFileMapping/CreateEvent with a descriptor failed
+  with ERROR_INVALID_PARAMETER.  Steam's in-game IPC objects all carry one.
+
+  The descriptor is now walked: owner and group SIDs and the SACL and DACL
+  (absolute pointers or self-relative offsets, both guest addresses) are
+  each translated and validated over their full length before native code
+  reads them.  QoS has one fixed layout and no nested pointer.
+
+
+---
+--- a/dlls/wow64/wow64_private.h
++++ b/dlls/wow64/wow64_private.h
+@@ -374,8 +374,65 @@
+         out->Dacl = (sd->Control & SE_DACL_PRESENT) ? ULongToPtr( sd->Dacl ) : NULL;
+     }
+     return out;
++}
++
++/* ProtonMac (Wine 0214): the SID and ACL graph of a 32-bit security
++ * descriptor under the shadow address model.  Every nested pointer (or
++ * self-relative offset) names guest memory; each part is translated and
++ * validated over its full length before native code reads it. */
++static inline void *protonmac_wow64_guest_sid( ULONG guest )
++{
++    const SID *sid = protonmac_wow64_guest_ptr( ULongToPtr( guest ),
++        offsetof( SID, SubAuthority ), PROTONMAC_WOW64_GUEST_ACCESS_READ );
++
++    if (!sid || sid->SubAuthorityCount > SID_MAX_SUB_AUTHORITIES) return NULL;
++    return protonmac_wow64_guest_ptr( ULongToPtr( guest ),
++        offsetof( SID, SubAuthority[sid->SubAuthorityCount] ),
++        PROTONMAC_WOW64_GUEST_ACCESS_READ );
++}
++
++static inline void *protonmac_wow64_guest_acl( ULONG guest )
++{
++    const ACL *acl = protonmac_wow64_guest_ptr( ULongToPtr( guest ), sizeof(*acl),
++                                                PROTONMAC_WOW64_GUEST_ACCESS_READ );
++
++    if (!acl || acl->AclSize < sizeof(*acl)) return NULL;
++    return protonmac_wow64_guest_ptr( ULongToPtr( guest ), acl->AclSize,
++                                      PROTONMAC_WOW64_GUEST_ACCESS_READ );
+ }
+ 
++static inline SECURITY_DESCRIPTOR *protonmac_secdesc_32to64( SECURITY_DESCRIPTOR *out, ULONG guest )
++{
++    const SECURITY_DESCRIPTOR_RELATIVE *sd = protonmac_wow64_guest_ptr(
++        ULongToPtr( guest ), sizeof(*sd), PROTONMAC_WOW64_GUEST_ACCESS_READ );
++    ULONG part[4];
++    unsigned int i;
++
++    if (!sd) return NULL;
++    out->Revision = sd->Revision;
++    out->Sbz1     = sd->Sbz1;
++    out->Control  = sd->Control & ~SE_SELF_RELATIVE;
++    part[0] = sd->Owner;
++    part[1] = sd->Group;
++    part[2] = (sd->Control & SE_SACL_PRESENT) ? sd->Sacl : 0;
++    part[3] = (sd->Control & SE_DACL_PRESENT) ? sd->Dacl : 0;
++    if (sd->Control & SE_SELF_RELATIVE)
++        for (i = 0; i < ARRAY_SIZE(part); i++)
++        {
++            if (!part[i]) continue;
++            if (part[i] > UINT32_MAX - guest) return NULL;
++            part[i] += guest;
++        }
++    out->Owner = part[0] ? protonmac_wow64_guest_sid( part[0] ) : NULL;
++    out->Group = part[1] ? protonmac_wow64_guest_sid( part[1] ) : NULL;
++    out->Sacl  = part[2] ? protonmac_wow64_guest_acl( part[2] ) : NULL;
++    out->Dacl  = part[3] ? protonmac_wow64_guest_acl( part[3] ) : NULL;
++    if ((part[0] && !out->Owner) || (part[1] && !out->Group) ||
++        (part[2] && !out->Sacl) || (part[3] && !out->Dacl))
++        return NULL;
++    return out;
++}
++
+ static inline OBJECT_ATTRIBUTES *objattr_32to64( struct object_attr64 *out, const OBJECT_ATTRIBUTES32 *in )
+ {
+     ULONG object_name, security_qos, security_descriptor;
+@@ -394,23 +451,17 @@
+     out->attr.RootDirectory = LongToHandle( in->RootDirectory );
+     out->attr.Attributes = in->Attributes;
+     out->attr.ObjectName = unicode_str_32to64( &out->str, ULongToPtr( object_name ));
+-    if (protonmac_shadow_required && (security_qos || security_descriptor))
+-    {
+-        /* The tiny activation slice does not yet walk variable-length SID,
+-         * ACL, or QoS graphs.  Reject them instead of allowing a low nested
+-         * pointer to reach a native dereference. */
+-        out->attr.Length = 0;
+-        return &out->attr;
+-    }
++    /* QoS has one fixed layout for 32 and 64 bits and no nested pointer. */
+     out->attr.SecurityQualityOfService = security_qos ?
+         protonmac_wow64_guest_ptr( ULongToPtr( security_qos ),
+             sizeof(SECURITY_QUALITY_OF_SERVICE),
+             PROTONMAC_WOW64_GUEST_ACCESS_READ ) : NULL;
+-    out->attr.SecurityDescriptor = security_descriptor ?
+-        secdesc_32to64( &out->sd, protonmac_wow64_guest_ptr(
+-            ULongToPtr( security_descriptor ),
+-            sizeof(SECURITY_DESCRIPTOR_RELATIVE),
+-            PROTONMAC_WOW64_GUEST_ACCESS_READ )) : NULL;
++    if (!security_descriptor)
++        out->attr.SecurityDescriptor = NULL;
++    else if (protonmac_shadow_required)
++        out->attr.SecurityDescriptor = protonmac_secdesc_32to64( &out->sd, security_descriptor );
++    else
++        out->attr.SecurityDescriptor = secdesc_32to64( &out->sd, ULongToPtr( security_descriptor ));
+     if ((object_name && !out->attr.ObjectName) ||
+         (security_qos && !out->attr.SecurityQualityOfService) ||
+         (security_descriptor && !out->attr.SecurityDescriptor))

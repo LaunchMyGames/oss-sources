@@ -1,0 +1,1072 @@
+{
+  "architecture": "arm64",
+  "build": {
+    "buildRootLength": 180,
+    "componentOrder": [
+      "proxy-libintl",
+      "pcre2",
+      "glib",
+      "ffmpeg",
+      "gstreamer",
+      "gst-plugins-base",
+      "gst-plugins-good",
+      "gst-plugins-bad",
+      "gst-plugins-ugly",
+      "gst-libav"
+    ],
+    "components": {
+      "ffmpeg": {
+        "arguments": [
+          "--enable-shared",
+          "--disable-static",
+          "--disable-programs",
+          "--disable-doc",
+          "--disable-autodetect",
+          "--disable-everything",
+          "--disable-network",
+          "--disable-avdevice",
+          "--disable-swscale",
+          "--disable-swresample",
+          "--disable-debug",
+          "--enable-pic",
+          "--enable-zlib",
+          "--enable-bzlib",
+          "--enable-audiotoolbox",
+          "--cc=/usr/bin/clang",
+          "--arch=aarch64",
+          "--target-os=darwin",
+          "--install-name-dir=@rpath",
+          "--extra-cflags=-mmacosx-version-min=14.0",
+          "--extra-ldflags=-mmacosx-version-min=14.0 -Wl,-headerpad_max_install_names -Wl,-reproducible",
+          "--enable-decoder=mpeg1video,mpeg2video,vp3,theora,vp8,vp9,mjpeg,cinepak,msvideo1,msrle,indeo3,indeo4,indeo5,bink,binkaudio_rdft,binkaudio_dct,mp1float,mp2float,mp3float,ac3,flac,vorbis,opus,adpcm_ms,adpcm_ima_wav,gsm_ms,pcm_s16le,pcm_s16be,pcm_u8,pcm_s24le,pcm_s32le,pcm_f32le,pcm_alaw,pcm_mulaw,aac_at,eac3_at",
+          "--enable-parser=h264,hevc,mpeg4video,mpegvideo,mpegaudio,aac,aac_latm,ac3,vc1,vp3,vp8,vp9,mjpeg,flac,vorbis,opus",
+          "--enable-demuxer=mov,matroska,avi,asf,wav,mp3,aac,ac3,eac3,flac,ogg,mpegps,mpegts,mpegvideo,h264,hevc,m4v,bink",
+          "--enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,extract_extradata,vp9_superframe_split,null"
+        ],
+        "system": "ffmpeg"
+      },
+      "glib": {
+        "arguments": [
+          "-Ddefault_library=shared",
+          "-Dtests=false",
+          "-Dinstalled_tests=false",
+          "-Dintrospection=disabled",
+          "-Dnls=disabled",
+          "-Ddocumentation=false",
+          "-Dman-pages=disabled",
+          "-Dsysprof=disabled",
+          "-Dlibelf=disabled",
+          "-Ddtrace=disabled",
+          "-Dsystemtap=disabled",
+          "-Dxattr=false",
+          "-Dglib_debug=disabled"
+        ],
+        "system": "meson"
+      },
+      "gst-libav": {
+        "arguments": [
+          "-Ddefault_library=shared",
+          "-Ddoc=disabled",
+          "-Dtests=disabled"
+        ],
+        "system": "meson"
+      },
+      "gst-plugins-bad": {
+        "arguments": [
+          "-Ddefault_library=shared",
+          "-Dnls=disabled",
+          "-Ddoc=disabled",
+          "-Dtests=disabled",
+          "-Dauto_features=disabled",
+          "-Dvideoparsers=enabled",
+          "-Dmpegdemux=enabled",
+          "-Dapplemedia=enabled",
+          "-Dgl=enabled",
+          "-Dvulkan=disabled",
+          "-Dorc=disabled",
+          "-Dexamples=disabled",
+          "-Dtools=disabled",
+          "-Dintrospection=disabled"
+        ],
+        "system": "meson"
+      },
+      "gst-plugins-base": {
+        "arguments": [
+          "-Ddefault_library=shared",
+          "-Dnls=disabled",
+          "-Ddoc=disabled",
+          "-Dtests=disabled",
+          "-Dauto_features=disabled",
+          "-Dtypefind=enabled",
+          "-Dplayback=enabled",
+          "-Dvideoconvertscale=enabled",
+          "-Daudioconvert=enabled",
+          "-Daudioresample=enabled",
+          "-Dgl=enabled",
+          "-Dgl_api=opengl",
+          "-Dgl_platform=cgl",
+          "-Dgl_winsys=cocoa",
+          "-Dgl-graphene=disabled",
+          "-Dgl-jpeg=disabled",
+          "-Dgl-png=disabled",
+          "-Dorc=disabled",
+          "-Dtools=disabled",
+          "-Dexamples=disabled",
+          "-Dintrospection=disabled"
+        ],
+        "system": "meson"
+      },
+      "gst-plugins-good": {
+        "arguments": [
+          "-Ddefault_library=shared",
+          "-Dnls=disabled",
+          "-Ddoc=disabled",
+          "-Dtests=disabled",
+          "-Dauto_features=disabled",
+          "-Disomp4=enabled",
+          "-Dmatroska=enabled",
+          "-Davi=enabled",
+          "-Dwavparse=enabled",
+          "-Daudioparsers=enabled",
+          "-Ddeinterlace=enabled",
+          "-Dvideofilter=enabled",
+          "-Did3demux=enabled",
+          "-Dorc=disabled",
+          "-Dexamples=disabled"
+        ],
+        "system": "meson"
+      },
+      "gst-plugins-ugly": {
+        "arguments": [
+          "-Ddefault_library=shared",
+          "-Dnls=disabled",
+          "-Ddoc=disabled",
+          "-Dtests=disabled",
+          "-Dauto_features=disabled",
+          "-Dasfdemux=enabled",
+          "-Dorc=disabled"
+        ],
+        "system": "meson"
+      },
+      "gstreamer": {
+        "arguments": [
+          "-Ddefault_library=shared",
+          "-Dnls=disabled",
+          "-Ddoc=disabled",
+          "-Dtests=disabled",
+          "-Dgst_parse=false",
+          "-Dtools=disabled",
+          "-Dexamples=disabled",
+          "-Dbenchmarks=disabled",
+          "-Dintrospection=disabled",
+          "-Dlibunwind=disabled",
+          "-Dlibdw=disabled",
+          "-Dcheck=disabled",
+          "-Dptp-helper=disabled",
+          "-Dbash-completion=disabled",
+          "-Dcoretracers=disabled"
+        ],
+        "system": "meson"
+      },
+      "pcre2": {
+        "arguments": [
+          "--disable-static",
+          "--enable-shared",
+          "--disable-dependency-tracking",
+          "--disable-jit",
+          "--disable-pcre2grep-libz",
+          "--disable-pcre2grep-libbz2"
+        ],
+        "system": "autotools"
+      },
+      "proxy-libintl": {
+        "arguments": [
+          "-Ddefault_library=shared"
+        ],
+        "system": "meson"
+      }
+    },
+    "environment": {
+      "CC": "/usr/bin/clang",
+      "CFLAGS": "-O2 -arch arm64 -mmacosx-version-min=14.0 -ffile-prefix-map=$BUILD_ROOT_PHYSICAL=/protonmac/gstreamer-build -ffile-prefix-map=$BUILD_ROOT=/protonmac/gstreamer-build",
+      "CPPFLAGS": "-I$BUILD_PREFIX/include -I$SDK_PATH/usr/include/ffi",
+      "CXX": "/usr/bin/clang++",
+      "DYLD_FALLBACK_LIBRARY_PATH": "$BUILD_PREFIX/lib",
+      "HOME": "$BUILD_ROOT",
+      "LANG": "C",
+      "LC_ALL": "C",
+      "LDFLAGS": "-arch arm64 -mmacosx-version-min=14.0 -L$BUILD_PREFIX/lib -Wl,-headerpad_max_install_names -Wl,-reproducible",
+      "MACOSX_DEPLOYMENT_TARGET": "14.0",
+      "MAKE": "/usr/bin/make",
+      "MESON": "/opt/homebrew/bin/meson",
+      "NINJA": "/opt/homebrew/bin/ninja",
+      "OBJC": "/usr/bin/clang",
+      "OBJCFLAGS": "-O2 -arch arm64 -mmacosx-version-min=14.0 -ffile-prefix-map=$BUILD_ROOT_PHYSICAL=/protonmac/gstreamer-build -ffile-prefix-map=$BUILD_ROOT=/protonmac/gstreamer-build",
+      "OBJCXX": "/usr/bin/clang++",
+      "OBJCXXFLAGS": "-O2 -arch arm64 -mmacosx-version-min=14.0 -ffile-prefix-map=$BUILD_ROOT_PHYSICAL=/protonmac/gstreamer-build -ffile-prefix-map=$BUILD_ROOT=/protonmac/gstreamer-build",
+      "PATH": "$BUILD_PREFIX/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+      "PKG_CONFIG": "/opt/homebrew/bin/pkg-config",
+      "PKG_CONFIG_LIBDIR": "$BUILD_PREFIX/lib/pkgconfig:$BUILD_SYSDEPS/pkgconfig",
+      "PKG_CONFIG_PATH": "",
+      "PKG_CONFIG_SYSROOT_DIR": "$BUILD_DESTDIR",
+      "SOURCE_DATE_EPOCH": "0",
+      "ZERO_AR_DATE": "1"
+    },
+    "independentBuildCount": 1,
+    "logicalInstallPrefix": "/protonmac/gstreamer",
+    "pluginDependencyStyle": "@loader_path/../wine/aarch64-unix",
+    "publishedPrefixInstallNameStyle": "@rpath",
+    "runtimeInstallNameStyle": "@loader_path",
+    "uuidNormalization": "sha256-zero-uuid-and-code-signature-v1"
+  },
+  "deployable": false,
+  "kind": "protonmac-gstreamer-bundle-lock",
+  "libraries": {
+    "libavcodec.63.dylib": {
+      "dependencies": [
+        "/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox",
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia",
+        "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo",
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libz.1.dylib",
+        "@loader_path/libavutil.61.dylib"
+      ],
+      "normalizedUUID": "15FF0AD8-CA2F-5559-88EF-E7DE07E9C2D7",
+      "runtimeSha256": "bd8f2c6589b38208586d053ee8d12d749130bb8847dc8f2e18db79005035f6e5",
+      "source": "ffmpeg"
+    },
+    "libavfilter.12.dylib": {
+      "dependencies": [
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia",
+        "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo",
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libz.1.dylib",
+        "@loader_path/libavutil.61.dylib"
+      ],
+      "normalizedUUID": "E622D80B-1D99-55FA-BA49-E746CEA50F2B",
+      "runtimeSha256": "54c1ef9f16679ba01adc792a08f4f3dd9639de4f9c3f0724ae7ba914552f359a",
+      "source": "ffmpeg"
+    },
+    "libavformat.63.dylib": {
+      "dependencies": [
+        "/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox",
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia",
+        "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo",
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libbz2.1.0.dylib",
+        "/usr/lib/libz.1.dylib",
+        "@loader_path/libavcodec.63.dylib",
+        "@loader_path/libavutil.61.dylib"
+      ],
+      "normalizedUUID": "C7BB1B9F-DE3D-58DD-938A-79602611BC7B",
+      "runtimeSha256": "472a9670b4430fa71a94bda2347954d7e8dd1193709e7079ec9ae01327942e02",
+      "source": "ffmpeg"
+    },
+    "libavutil.61.dylib": {
+      "dependencies": [
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia",
+        "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo",
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libz.1.dylib"
+      ],
+      "normalizedUUID": "1741C17A-E870-5463-BABB-3B3EC2082A8E",
+      "runtimeSha256": "bb15e01f4c9c533ed16923ec7d89ae46134017495e7ee3d2b20701587a7cbb68",
+      "source": "ffmpeg"
+    },
+    "libgio-2.0.0.dylib": {
+      "dependencies": [
+        "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices",
+        "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libobjc.A.dylib",
+        "/usr/lib/libresolv.9.dylib",
+        "/usr/lib/libz.1.dylib",
+        "@loader_path/libglib-2.0.0.dylib",
+        "@loader_path/libgmodule-2.0.0.dylib",
+        "@loader_path/libgobject-2.0.0.dylib",
+        "@loader_path/libintl.8.dylib"
+      ],
+      "normalizedUUID": "FEE39FD1-54A3-5E6A-8EBC-2907C05271F3",
+      "runtimeSha256": "b91f7f562fb3f1d3992ec72186b2f4d8aa794c888a78a9699c16da876e06468c",
+      "source": "glib"
+    },
+    "libglib-2.0.0.dylib": {
+      "dependencies": [
+        "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices",
+        "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libiconv.2.dylib",
+        "/usr/lib/libobjc.A.dylib",
+        "@loader_path/libintl.8.dylib",
+        "@loader_path/libpcre2-8.0.dylib"
+      ],
+      "normalizedUUID": "ACB73A89-9D54-521C-A475-159586DD5270",
+      "runtimeSha256": "90e3651d43b04c3916c290efb5ec6cdd72972cc622cbcb9f34590a686b232579",
+      "source": "glib"
+    },
+    "libgmodule-2.0.0.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/libglib-2.0.0.dylib"
+      ],
+      "normalizedUUID": "8A776856-4925-558E-9E12-07CE257F68F4",
+      "runtimeSha256": "715b44b75f5af1a517cf58b4560106758fd327184a51fb7f417b68592e861dd7",
+      "source": "glib"
+    },
+    "libgobject-2.0.0.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libffi.dylib",
+        "@loader_path/libglib-2.0.0.dylib"
+      ],
+      "normalizedUUID": "2D20AE36-A975-52A8-B842-8B07B49FFC3C",
+      "runtimeSha256": "261bf317f02a52ab884a73693555c66b8a06093e75f41d6dd9d7bb9d98772eb6",
+      "source": "glib"
+    },
+    "libgstaudio-1.0.0.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/libglib-2.0.0.dylib",
+        "@loader_path/libgobject-2.0.0.dylib",
+        "@loader_path/libgstbase-1.0.0.dylib",
+        "@loader_path/libgstreamer-1.0.0.dylib",
+        "@loader_path/libgsttag-1.0.0.dylib"
+      ],
+      "normalizedUUID": "3A302A07-9C8A-5671-84B9-59637862B278",
+      "runtimeSha256": "78c851cfe0cb38374ec151a4d3f4df9be701870b8edd6bb949de83bfda723364",
+      "source": "gst-plugins-base"
+    },
+    "libgstbase-1.0.0.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/libglib-2.0.0.dylib",
+        "@loader_path/libgobject-2.0.0.dylib",
+        "@loader_path/libgstreamer-1.0.0.dylib"
+      ],
+      "normalizedUUID": "682D9A13-32E5-5E7E-BB62-189DCDF8CA45",
+      "runtimeSha256": "ca7514f5fca5cc338770a62f2d2cd864faeb2c9f8458ea57b60a803f7388b07c",
+      "source": "gstreamer"
+    },
+    "libgstcodecparsers-1.0.0.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/libglib-2.0.0.dylib",
+        "@loader_path/libgstbase-1.0.0.dylib",
+        "@loader_path/libgstreamer-1.0.0.dylib"
+      ],
+      "normalizedUUID": "5128521A-A73D-5441-9628-861845429333",
+      "runtimeSha256": "8c8949eaa271aa14f8845a3c035d269b70e38b61d051d8570bec19054659cd5f",
+      "source": "gst-plugins-bad"
+    },
+    "libgstgl-1.0.0.dylib": {
+      "dependencies": [
+        "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+        "/System/Library/Frameworks/OpenGL.framework/Versions/A/OpenGL",
+        "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore",
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libobjc.A.dylib",
+        "@loader_path/libglib-2.0.0.dylib",
+        "@loader_path/libgmodule-2.0.0.dylib",
+        "@loader_path/libgobject-2.0.0.dylib",
+        "@loader_path/libgstbase-1.0.0.dylib",
+        "@loader_path/libgstreamer-1.0.0.dylib",
+        "@loader_path/libgstvideo-1.0.0.dylib"
+      ],
+      "normalizedUUID": "03A9BE18-1C73-5D79-AF19-E43DF1AF0532",
+      "runtimeSha256": "6524103c0565a8f1995d3a4f8caf7d7ebebdbf49a7b0110ef4200610ae9a999a",
+      "source": "gst-plugins-base"
+    },
+    "libgstpbutils-1.0.0.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/libglib-2.0.0.dylib",
+        "@loader_path/libgobject-2.0.0.dylib",
+        "@loader_path/libgstaudio-1.0.0.dylib",
+        "@loader_path/libgstbase-1.0.0.dylib",
+        "@loader_path/libgstreamer-1.0.0.dylib",
+        "@loader_path/libgsttag-1.0.0.dylib",
+        "@loader_path/libgstvideo-1.0.0.dylib"
+      ],
+      "normalizedUUID": "B3892A5C-6DEE-510E-BEE4-3E11977C83D3",
+      "runtimeSha256": "28b6afbbfdbbef25b2c98eb88ac96b9040617a5e82f14efa6adb20e039e07788",
+      "source": "gst-plugins-base"
+    },
+    "libgstreamer-1.0.0.dylib": {
+      "dependencies": [
+        "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
+        "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libobjc.A.dylib",
+        "@loader_path/libglib-2.0.0.dylib",
+        "@loader_path/libgmodule-2.0.0.dylib",
+        "@loader_path/libgobject-2.0.0.dylib"
+      ],
+      "normalizedUUID": "0B381F6E-2B89-50FF-A32D-D95B12A52BDE",
+      "runtimeSha256": "8d5cee18a2aa008025d8f5bd05d25cedd613d12b3731470ffbcb7b6d3467eabf",
+      "source": "gstreamer"
+    },
+    "libgstriff-1.0.0.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/libglib-2.0.0.dylib",
+        "@loader_path/libgobject-2.0.0.dylib",
+        "@loader_path/libgstaudio-1.0.0.dylib",
+        "@loader_path/libgstreamer-1.0.0.dylib",
+        "@loader_path/libgsttag-1.0.0.dylib"
+      ],
+      "normalizedUUID": "24034C72-2FAE-5912-95B3-D17A8AB85CA8",
+      "runtimeSha256": "57a2f77cad579d9e7ff4b29dcd1901949518d96d8991b8bef3e00007391de561",
+      "source": "gst-plugins-base"
+    },
+    "libgstrtp-1.0.0.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/libglib-2.0.0.dylib",
+        "@loader_path/libgobject-2.0.0.dylib",
+        "@loader_path/libgstbase-1.0.0.dylib",
+        "@loader_path/libgstreamer-1.0.0.dylib"
+      ],
+      "normalizedUUID": "B4C3CA4A-F95F-57F6-8B2D-A3B5A55CFC92",
+      "runtimeSha256": "09a84bed75220fb563073d696ec139d3352951c1c169cc4d5f06f2220b0e509c",
+      "source": "gst-plugins-base"
+    },
+    "libgstrtsp-1.0.0.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/libgio-2.0.0.dylib",
+        "@loader_path/libglib-2.0.0.dylib",
+        "@loader_path/libgobject-2.0.0.dylib",
+        "@loader_path/libgstreamer-1.0.0.dylib"
+      ],
+      "normalizedUUID": "00753B6B-9C34-540F-AECC-B1CCD82F3C49",
+      "runtimeSha256": "be2df1624ab0b7dab18fe5ae1e21aeeb6a0f07db94948d6ebf70bc192ccae2bf",
+      "source": "gst-plugins-base"
+    },
+    "libgstsdp-1.0.0.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/libgio-2.0.0.dylib",
+        "@loader_path/libglib-2.0.0.dylib",
+        "@loader_path/libgobject-2.0.0.dylib",
+        "@loader_path/libgstpbutils-1.0.0.dylib",
+        "@loader_path/libgstreamer-1.0.0.dylib",
+        "@loader_path/libgstrtp-1.0.0.dylib"
+      ],
+      "normalizedUUID": "776A31CD-9AB2-5E2B-B330-CDD22CA82631",
+      "runtimeSha256": "910355540bd9e865c6aad17dea8eaec9f09336dbe96907add7255f0655c11bf9",
+      "source": "gst-plugins-base"
+    },
+    "libgsttag-1.0.0.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libz.1.dylib",
+        "@loader_path/libglib-2.0.0.dylib",
+        "@loader_path/libgobject-2.0.0.dylib",
+        "@loader_path/libgstbase-1.0.0.dylib",
+        "@loader_path/libgstreamer-1.0.0.dylib"
+      ],
+      "normalizedUUID": "0FC1CAB6-3A69-597D-93EB-E73458750878",
+      "runtimeSha256": "a3a17020bf5ba25ac80b467a56e20b15494c1bd3239abb32f3045b454dfdd93e",
+      "source": "gst-plugins-base"
+    },
+    "libgstvideo-1.0.0.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/libglib-2.0.0.dylib",
+        "@loader_path/libgobject-2.0.0.dylib",
+        "@loader_path/libgstbase-1.0.0.dylib",
+        "@loader_path/libgstreamer-1.0.0.dylib"
+      ],
+      "normalizedUUID": "A202131B-DA2C-57FD-99AB-6733C9FA4E27",
+      "runtimeSha256": "7957d5f0a92c5b379dabe0dfb0f11f5977c1e41afadee0a2d480f8bd26419f42",
+      "source": "gst-plugins-base"
+    },
+    "libintl.8.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "normalizedUUID": "E41DB0F7-8755-5644-BBEE-385BAB5690DC",
+      "runtimeSha256": "e4e1a7cae58cc90223b7923e7347c6233c06a4a669aff6a6c5cea93d842c96a7",
+      "source": "proxy-libintl"
+    },
+    "libpcre2-8.0.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "normalizedUUID": "EB084CCE-990B-5F4B-B3AC-A7E3F1E3F9A5",
+      "runtimeSha256": "96778725afe80da8a0d20bbf38fa21c0a64e6a25d7ed6c58f466fef07256101e",
+      "source": "pcre2"
+    }
+  },
+  "minimumMacOS": "14.0",
+  "patentedVariantOmitted": "ProtonMac ships only the default LGPL non-patented Apple VideoToolbox/AudioToolbox configuration.",
+  "plugins": {
+    "libgstapplemedia.dylib": {
+      "dependencies": [
+        "/System/Library/Frameworks/AVFAudio.framework/Versions/A/AVFAudio",
+        "/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation",
+        "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
+        "/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia",
+        "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo",
+        "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+        "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface",
+        "/System/Library/Frameworks/OpenGL.framework/Versions/A/OpenGL",
+        "/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolbox",
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libobjc.A.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstaudio-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstbase-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstcodecparsers-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstgl-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstpbutils-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstvideo-1.0.0.dylib"
+      ],
+      "normalizedUUID": "3D482E69-D43B-5427-99E2-BBB1FB7BC988",
+      "runtimeSha256": "080db1d1f6a4af51e8231e78d47422c17363e5524d154deff7b9c28aaf97fb33",
+      "source": "gst-plugins-bad"
+    },
+    "libgstasf.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstbase-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstriff-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstrtp-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstrtsp-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstsdp-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgsttag-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstvideo-1.0.0.dylib"
+      ],
+      "normalizedUUID": "15C221AF-C960-5F18-9AF8-2C644921A880",
+      "runtimeSha256": "11cdc4c641a9baa70592f0210e464660e137e1ee278b94f70fbd5cf55a02cd73",
+      "source": "gst-plugins-ugly"
+    },
+    "libgstaudioconvert.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstaudio-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstbase-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib"
+      ],
+      "normalizedUUID": "94DB7C82-83CD-581E-8B29-6020D3331CD7",
+      "runtimeSha256": "eccdae767e6f525dfae33f8e64a359e7aee375d41e77b46f28e3a90fe89458d5",
+      "source": "gst-plugins-base"
+    },
+    "libgstaudioparsers.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstaudio-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstbase-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstpbutils-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgsttag-1.0.0.dylib"
+      ],
+      "normalizedUUID": "5FCA726C-0773-58D0-BCF3-598D1CA8D0EC",
+      "runtimeSha256": "af460139181e72f42e4c1fbef7f551fd5d80983ca21128cefff4c159fabc004e",
+      "source": "gst-plugins-good"
+    },
+    "libgstaudioresample.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstaudio-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstbase-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib"
+      ],
+      "normalizedUUID": "182970D2-2C90-5486-90E2-C571789F44E0",
+      "runtimeSha256": "e419c090e59524c29f16b4d68c8f32e9308c8e0711f00c6a23e60ac5b91de24b",
+      "source": "gst-plugins-base"
+    },
+    "libgstavi.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstaudio-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstbase-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstriff-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgsttag-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstvideo-1.0.0.dylib"
+      ],
+      "normalizedUUID": "EA627122-9D0C-5B3E-8335-A69AD9E38F47",
+      "runtimeSha256": "92878bb3c875977efe7139fcbd404a53a2bb034adaafef36496ece86720c327e",
+      "source": "gst-plugins-good"
+    },
+    "libgstcoreelements.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstbase-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib"
+      ],
+      "normalizedUUID": "532E8927-BB3B-50CD-B00E-BB34D06A1B7D",
+      "runtimeSha256": "b671c465c75fc52a59074b134ecf193f0420031892e07eb0927444081ffcb735",
+      "source": "gstreamer"
+    },
+    "libgstdeinterlace.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstvideo-1.0.0.dylib"
+      ],
+      "normalizedUUID": "0DF7FAC1-A2B9-56FF-B53F-F66920DB8BB8",
+      "runtimeSha256": "665a1114175aae8d0b7ac52b95c1e52dbdafdd346a79e841bdd4e27d25d08e5d",
+      "source": "gst-plugins-good"
+    },
+    "libgstid3demux.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstbase-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstpbutils-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgsttag-1.0.0.dylib"
+      ],
+      "normalizedUUID": "C45C604D-FE00-571C-ACE6-5ABD4F5B2BD3",
+      "runtimeSha256": "74088ba37024d2468b2d36143714a9557481850819720ec75044e112cdbd02e8",
+      "source": "gst-plugins-good"
+    },
+    "libgstisomp4.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libz.1.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstaudio-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstbase-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstpbutils-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstriff-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstrtp-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgsttag-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstvideo-1.0.0.dylib"
+      ],
+      "normalizedUUID": "F9882382-5204-50DC-9690-5F54B91871DA",
+      "runtimeSha256": "f43b255fc0008b3f555e94249f356c23cfbd9c6116b818b1e3deddebc9f14cfe",
+      "source": "gst-plugins-good"
+    },
+    "libgstlibav.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/../wine/aarch64-unix/libavcodec.63.dylib",
+        "@loader_path/../wine/aarch64-unix/libavfilter.12.dylib",
+        "@loader_path/../wine/aarch64-unix/libavformat.63.dylib",
+        "@loader_path/../wine/aarch64-unix/libavutil.61.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstaudio-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstbase-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstpbutils-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstvideo-1.0.0.dylib"
+      ],
+      "normalizedUUID": "4BB4A000-9F51-5A7F-A15E-F15B174AA836",
+      "runtimeSha256": "db7beced2d67abf1022872c57b04e3f609cdffb7acd1c4d8f16a1b943cbcba7e",
+      "source": "gst-libav"
+    },
+    "libgstmatroska.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libz.1.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstaudio-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstbase-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstpbutils-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstriff-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgsttag-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstvideo-1.0.0.dylib"
+      ],
+      "normalizedUUID": "950EEC98-71FA-519A-AA9C-D281ECF89A05",
+      "runtimeSha256": "2aa65c3be531d70eb3ce696d7710c8c224bb579ddde13bfd18d0f2bc36f7e569",
+      "source": "gst-plugins-good"
+    },
+    "libgstmpegpsdemux.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstbase-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstpbutils-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib"
+      ],
+      "normalizedUUID": "530A4AFC-882D-5EF2-B85A-FCE97EAD559B",
+      "runtimeSha256": "68a27409a1cf689363add640e54218d253e9cc6ffc96989ea897846a94444423",
+      "source": "gst-plugins-bad"
+    },
+    "libgstplayback.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstaudio-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstpbutils-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstvideo-1.0.0.dylib"
+      ],
+      "normalizedUUID": "2BB4183F-E0EA-5625-8C40-0B9E2AE92CAC",
+      "runtimeSha256": "b3af38f8c09c20e49acec734cdc68762a5bd6dd67ecf5bbb71f70e264c560b8c",
+      "source": "gst-plugins-base"
+    },
+    "libgsttypefindfunctions.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstpbutils-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib"
+      ],
+      "normalizedUUID": "B98D5CEF-D608-52F9-99F7-DBF46B7BDDFF",
+      "runtimeSha256": "5eaf2dfdf20c31216acf4b3d1adbc37a5f1f17ba6755a5d7034c559cf324a615",
+      "source": "gst-plugins-base"
+    },
+    "libgstvideoconvertscale.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstbase-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstvideo-1.0.0.dylib"
+      ],
+      "normalizedUUID": "6A0B5E21-E978-576B-B816-CB261FEEF6BD",
+      "runtimeSha256": "a802a99a9bd674a64677e9be1805c09c68b496274f14f07d9cfc27914ce9fc06",
+      "source": "gst-plugins-base"
+    },
+    "libgstvideofilter.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstbase-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstvideo-1.0.0.dylib"
+      ],
+      "normalizedUUID": "F5301772-2382-5707-A9BC-113DDE3A7CF2",
+      "runtimeSha256": "0e7817ffb5e8a01a63cddc3ef1de0622074e7f681517d9329c8d6b6420559291",
+      "source": "gst-plugins-good"
+    },
+    "libgstvideoparsersbad.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstbase-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstcodecparsers-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstpbutils-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstvideo-1.0.0.dylib"
+      ],
+      "normalizedUUID": "0BE078D6-36DB-5374-8D7B-6E872CFFB9BA",
+      "runtimeSha256": "da9bbdde100296550d9883cb28b2ceae0ade88f8c8ed7a3078082183b3bb678a",
+      "source": "gst-plugins-bad"
+    },
+    "libgstwavparse.dylib": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/../wine/aarch64-unix/libglib-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgobject-2.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstbase-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstpbutils-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstreamer-1.0.0.dylib",
+        "@loader_path/../wine/aarch64-unix/libgstriff-1.0.0.dylib"
+      ],
+      "normalizedUUID": "E04BD784-03C9-514D-9716-CE586DD60DA7",
+      "runtimeSha256": "94f80cbb6f39919e6c9b97678fd8a33ef7b4570cb9a22c6565dbd9e52aa9b562",
+      "source": "gst-plugins-good"
+    }
+  },
+  "runtime": {
+    "consumerLibraries": [
+      "libintl.8.dylib",
+      "libglib-2.0.0.dylib",
+      "libgobject-2.0.0.dylib",
+      "libgstreamer-1.0.0.dylib",
+      "libgstbase-1.0.0.dylib",
+      "libgstvideo-1.0.0.dylib",
+      "libgstaudio-1.0.0.dylib",
+      "libgsttag-1.0.0.dylib",
+      "libavformat.63.dylib",
+      "libavcodec.63.dylib",
+      "libavutil.61.dylib"
+    ],
+    "environment": {
+      "GST_PLUGIN_FEATURE_RANK": "vtdec_hw:258,vtdec:257,avdec_aac_at:257,avdec_eac3_at:257,avfvideosrc:0,avfdeviceprovider:0",
+      "GST_PLUGIN_PATH_1_0": "",
+      "GST_PLUGIN_SCANNER_1_0": "",
+      "GST_PLUGIN_SYSTEM_PATH_1_0": "$RUNTIME_ROOT/lib/gstreamer-1.0",
+      "GST_REGISTRY_1_0": "$GSTREAMER_REGISTRY",
+      "GST_REGISTRY_FORK": "no"
+    },
+    "libraryRelativePath": "lib/wine/aarch64-unix",
+    "licenseRelativePath": "share/licenses/protonmac-gstreamer",
+    "pluginRelativePath": "lib/gstreamer-1.0",
+    "provenanceRelativePath": "share/protonmac/gstreamer-bundle",
+    "requiredElements": [
+      "capsfilter",
+      "queue",
+      "multiqueue",
+      "typefind",
+      "decodebin",
+      "videoconvert",
+      "audioconvert",
+      "audioresample",
+      "qtdemux",
+      "matroskademux",
+      "avidemux",
+      "wavparse",
+      "asfdemux",
+      "mpegpsdemux",
+      "id3demux",
+      "aacparse",
+      "mpegaudioparse",
+      "ac3parse",
+      "h264parse",
+      "h265parse",
+      "mpeg4videoparse",
+      "mpegvideoparse",
+      "vc1parse",
+      "deinterlace",
+      "videoflip",
+      "avdec_mp3float",
+      "avdec_mpeg2video",
+      "avdec_vp9",
+      "vtdec",
+      "vtdec_hw",
+      "avdec_aac_at",
+      "avdec_eac3_at",
+      "avdec_ac3",
+      "avdec_vp8",
+      "avdec_flac",
+      "avdec_vp3"
+    ]
+  },
+  "schemaVersion": 1,
+  "sdkVersion": "26.5",
+  "sources": {
+    "ffmpeg": {
+      "archiveFilename": "ffmpeg-9.0.1.tar.xz",
+      "license": "LGPL-2.1-or-later (configured without --enable-gpl/--enable-version3/--enable-nonfree)",
+      "licenses": [
+        {
+          "path": "LICENSE.md",
+          "sha256": "2e1d16c72fd74e12063776371da757322f8b77589386532f4fd8634bde7de1af"
+        },
+        {
+          "path": "COPYING.LGPLv2.1",
+          "sha256": "246041b6ecf9bc32d718a62c57877c78b5eb397b6467e74ed7ae2626ab189c30"
+        }
+      ],
+      "sha256": "cf38e0e28c7e5605942c4a77755349b0145804a397af37eb1fb4c77cb237f635",
+      "sourceDirectory": "ffmpeg-9.0.1",
+      "upstreamChecksum": {
+        "reason": "OpenPGP signature; no verifier in the build",
+        "sha256": null,
+        "url": "https://ffmpeg.org/releases/ffmpeg-9.0.1.tar.xz.asc",
+        "verified": false
+      },
+      "url": "https://ffmpeg.org/releases/ffmpeg-9.0.1.tar.xz",
+      "version": "9.0.1"
+    },
+    "glib": {
+      "archiveFilename": "glib-2.88.3.tar.xz",
+      "license": "LGPL-2.1-or-later",
+      "licenses": [
+        {
+          "path": "LICENSES/LGPL-2.1-or-later.txt",
+          "sha256": "fa6f36630bb1e0c571d34b2bbdf188d08495c9dbf58f28cac112f303fc1f58fb"
+        }
+      ],
+      "sha256": "ab24d24e698dfa1e408b7bcdb508f4aafc906185a8b8ce72fdf79bbbdc9b383b",
+      "sourceDirectory": "glib-2.88.3",
+      "upstreamChecksum": {
+        "sha256": "ab24d24e698dfa1e408b7bcdb508f4aafc906185a8b8ce72fdf79bbbdc9b383b",
+        "url": "https://download.gnome.org/sources/glib/2.88/glib-2.88.3.sha256sum",
+        "verified": true
+      },
+      "url": "https://download.gnome.org/sources/glib/2.88/glib-2.88.3.tar.xz",
+      "version": "2.88.3"
+    },
+    "gst-libav": {
+      "archiveFilename": "gst-libav-1.28.7.tar.xz",
+      "license": "LGPL-2.1-or-later",
+      "licenses": [
+        {
+          "path": "COPYING",
+          "sha256": "ad2eec519ebd4b5df86ea84dff24ae3bfa2edea846a703b58902dd221ae375db"
+        }
+      ],
+      "sha256": "58da51dd39ecf1cf6faade34cc6412001be2e2e145bca8ae0f45336f60a36ab2",
+      "sourceDirectory": "gst-libav-1.28.7",
+      "upstreamChecksum": {
+        "sha256": "58da51dd39ecf1cf6faade34cc6412001be2e2e145bca8ae0f45336f60a36ab2",
+        "url": "https://gstreamer.freedesktop.org/src/gst-libav/gst-libav-1.28.7.tar.xz.sha256sum",
+        "verified": true
+      },
+      "url": "https://gstreamer.freedesktop.org/src/gst-libav/gst-libav-1.28.7.tar.xz",
+      "version": "1.28.7"
+    },
+    "gst-plugins-bad": {
+      "archiveFilename": "gst-plugins-bad-1.28.7.tar.xz",
+      "license": "LGPL-2.1-or-later",
+      "licenses": [
+        {
+          "path": "COPYING",
+          "sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551"
+        }
+      ],
+      "sha256": "dc525383c18b2c265bbe6a43d498656cd918aaa130aa4e3abeabcdaa741c3ffe",
+      "sourceDirectory": "gst-plugins-bad-1.28.7",
+      "upstreamChecksum": {
+        "sha256": "dc525383c18b2c265bbe6a43d498656cd918aaa130aa4e3abeabcdaa741c3ffe",
+        "url": "https://gstreamer.freedesktop.org/src/gst-plugins-bad/gst-plugins-bad-1.28.7.tar.xz.sha256sum",
+        "verified": true
+      },
+      "url": "https://gstreamer.freedesktop.org/src/gst-plugins-bad/gst-plugins-bad-1.28.7.tar.xz",
+      "version": "1.28.7"
+    },
+    "gst-plugins-base": {
+      "archiveFilename": "gst-plugins-base-1.28.7.tar.xz",
+      "license": "LGPL-2.1-or-later",
+      "licenses": [
+        {
+          "path": "COPYING",
+          "sha256": "ad2eec519ebd4b5df86ea84dff24ae3bfa2edea846a703b58902dd221ae375db"
+        }
+      ],
+      "sha256": "ed6e5410f496d171818763af2265e7977154bc7f9b827e98acf8c5bed21dd5a7",
+      "sourceDirectory": "gst-plugins-base-1.28.7",
+      "upstreamChecksum": {
+        "sha256": "ed6e5410f496d171818763af2265e7977154bc7f9b827e98acf8c5bed21dd5a7",
+        "url": "https://gstreamer.freedesktop.org/src/gst-plugins-base/gst-plugins-base-1.28.7.tar.xz.sha256sum",
+        "verified": true
+      },
+      "url": "https://gstreamer.freedesktop.org/src/gst-plugins-base/gst-plugins-base-1.28.7.tar.xz",
+      "version": "1.28.7"
+    },
+    "gst-plugins-good": {
+      "archiveFilename": "gst-plugins-good-1.28.7.tar.xz",
+      "license": "LGPL-2.1-or-later",
+      "licenses": [
+        {
+          "path": "COPYING",
+          "sha256": "6095e9ffa777dd22839f7801aa845b31c9ed07f3d6bf8a26dc5d2dec8ccc0ef3"
+        }
+      ],
+      "sha256": "87256969c82cf3bc8574301f3e7044a90de0ac500a5a27d8ba38c4dde894dd8b",
+      "sourceDirectory": "gst-plugins-good-1.28.7",
+      "upstreamChecksum": {
+        "sha256": "87256969c82cf3bc8574301f3e7044a90de0ac500a5a27d8ba38c4dde894dd8b",
+        "url": "https://gstreamer.freedesktop.org/src/gst-plugins-good/gst-plugins-good-1.28.7.tar.xz.sha256sum",
+        "verified": true
+      },
+      "url": "https://gstreamer.freedesktop.org/src/gst-plugins-good/gst-plugins-good-1.28.7.tar.xz",
+      "version": "1.28.7"
+    },
+    "gst-plugins-ugly": {
+      "archiveFilename": "gst-plugins-ugly-1.28.7.tar.xz",
+      "license": "LGPL-2.1-or-later",
+      "licenses": [
+        {
+          "path": "COPYING",
+          "sha256": "6095e9ffa777dd22839f7801aa845b31c9ed07f3d6bf8a26dc5d2dec8ccc0ef3"
+        }
+      ],
+      "sha256": "2b681170ddc22b6b283cafeed48f427c30a17056974a6a9ed137c354e0f7730c",
+      "sourceDirectory": "gst-plugins-ugly-1.28.7",
+      "upstreamChecksum": {
+        "sha256": "2b681170ddc22b6b283cafeed48f427c30a17056974a6a9ed137c354e0f7730c",
+        "url": "https://gstreamer.freedesktop.org/src/gst-plugins-ugly/gst-plugins-ugly-1.28.7.tar.xz.sha256sum",
+        "verified": true
+      },
+      "url": "https://gstreamer.freedesktop.org/src/gst-plugins-ugly/gst-plugins-ugly-1.28.7.tar.xz",
+      "version": "1.28.7"
+    },
+    "gstreamer": {
+      "archiveFilename": "gstreamer-1.28.7.tar.xz",
+      "license": "LGPL-2.1-or-later",
+      "licenses": [
+        {
+          "path": "COPYING",
+          "sha256": "ad2eec519ebd4b5df86ea84dff24ae3bfa2edea846a703b58902dd221ae375db"
+        }
+      ],
+      "sha256": "787329b2c5758e228a71d926a6dcf960bceaacca3cadd63874ba665dfcda013e",
+      "sourceDirectory": "gstreamer-1.28.7",
+      "upstreamChecksum": {
+        "sha256": "787329b2c5758e228a71d926a6dcf960bceaacca3cadd63874ba665dfcda013e",
+        "url": "https://gstreamer.freedesktop.org/src/gstreamer/gstreamer-1.28.7.tar.xz.sha256sum",
+        "verified": true
+      },
+      "url": "https://gstreamer.freedesktop.org/src/gstreamer/gstreamer-1.28.7.tar.xz",
+      "version": "1.28.7"
+    },
+    "pcre2": {
+      "archiveFilename": "pcre2-10.48.tar.bz2",
+      "license": "BSD-3-Clause WITH PCRE2-exception",
+      "licenses": [
+        {
+          "path": "LICENCE.md",
+          "sha256": "197d8a73ffee0d6b09adba2f9c677b5f5aede24edf89258a68e48248d010d811"
+        }
+      ],
+      "sha256": "b6c68fdf6f3ac31388b50aa89ff0fc49c00c987c16e7b5146491d12003f2c8ed",
+      "sourceDirectory": "pcre2-10.48",
+      "upstreamChecksum": {
+        "reason": "OpenPGP signature; no verifier in the build",
+        "sha256": null,
+        "url": "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.48/pcre2-10.48.tar.bz2.sig",
+        "verified": false
+      },
+      "url": "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.48/pcre2-10.48.tar.bz2",
+      "version": "10.48"
+    },
+    "proxy-libintl": {
+      "archiveFilename": "proxy-libintl-0.5.tar.gz",
+      "license": "LGPL-2.0-or-later",
+      "licenses": [
+        {
+          "path": "COPYING",
+          "sha256": "d245807f90032872d1438d741ed21e2490e1175dc8aa3afa5ddb6c8e529b58e5"
+        }
+      ],
+      "sha256": "f7a1cbd7579baaf575c66f9d99fb6295e9b0684a28b095967cfda17857595303",
+      "sourceDirectory": "proxy-libintl-0.5",
+      "upstreamChecksum": {
+        "reason": "GitHub tag archive; upstream publishes no checksum",
+        "sha256": null,
+        "url": null,
+        "verified": false
+      },
+      "url": "https://github.com/frida/proxy-libintl/archive/refs/tags/0.5.tar.gz",
+      "version": "0.5"
+    }
+  },
+  "stage": "build-input",
+  "variants": {}
+}

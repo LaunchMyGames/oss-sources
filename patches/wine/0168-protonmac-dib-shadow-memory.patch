@@ -1,0 +1,855 @@
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -40,6 +40,7 @@
+ #include "wine/protonmac_wow64_unixcall_v1.h"
+ #include "wine/protonmac_wow64_opengl_lifecycle_v1.h"
+ #include "wine/protonmac_wow64_macdrv_lifecycle_v1.h"
++#include "wine/protonmac_wow64_dib_memory_v1.h"
+ #include "ntdll_misc.h"
+ #include "ddk/ntddk.h"
+ #include "ddk/wdm.h"
+@@ -232,6 +233,60 @@
+                    ".seh_endprologue\n\t"
+                    "mov x0, sp\n\t"
+                    "b " __ASM_NAME("protonmac_remote_vm_dispatcher_impl_v1") )
++
++/* DIB backing enters the registered FEX mutation endpoints through a distinct
++ * exact-stack callback.  It is deliberately not a remote-VM operation: the
++ * returned address is native aperture memory, while virtual.c retains the
++ * logical mapping and its lifetime registry. */
++static NTSTATUS WINAPI __attribute__((used))
++protonmac_dib_memory_dispatcher_impl_v1( PMWOW64DibMemoryCallV1 *call )
++{
++    CHPEV2_PROCESS_INFO *slot = protonmac_wow64_internal_mutation_slot();
++    const PMWOW64InternalMutationRegistrationV1 *registration = NULL;
++    NTSTATUS (WINAPI *begin)( PMWOW64InternalMutationV1 * );
++    NTSTATUS (WINAPI *end)( const PMWOW64InternalMutationV1 *, NTSTATUS, BOOLEAN );
++    PMWOW64DibMemoryParamsV1 params = { .call = call,
++        .mutation = { sizeof(PMWOW64InternalMutationV1), PM_WOW64_INTERNAL_MUTATION_ABI_VERSION_V1 } };
++    void *module = NULL;
++    NTSTATUS apply_status, end_status, status = STATUS_INVALID_DEVICE_STATE;
++
++    if (!call || call->struct_size != sizeof(*call) ||
++        call->abi_version != PM_WOW64_DIB_MEMORY_ABI_VERSION_V1 ||
++        !call->nonce || call->operation < PM_WOW64_DIB_ALLOC_PRIVATE_V1 ||
++        call->operation > PM_WOW64_DIB_RELEASE_V1 || call->operation_status ||
++        call->provider_table_verifiable || call->reserved[0] || call->reserved[1] || call->reserved[2])
++        goto done;
++    if (!slot || InterlockedCompareExchange( &protonmac_wow64_internal_mutation_registration_state, 2, 2 ) != 2 ||
++        !(registration = __atomic_load_n( &slot->unknown, __ATOMIC_ACQUIRE )) ||
++        registration != &protonmac_wow64_internal_mutation_registration ||
++        registration->StructSize != sizeof(*registration) ||
++        registration->ABIVersion != PM_WOW64_INTERNAL_MUTATION_REGISTRATION_ABI_VERSION_V1 ||
++        !registration->Begin || !registration->End || !registration->Module ||
++        registration->Reserved[0] || registration->Reserved[1] ||
++        !protonmac_validate_wow64_internal_mutation_endpoints( registration->Begin, registration->End, &module ) ||
++        module != (void *)(ULONG_PTR)registration->Module)
++        goto done;
++
++    begin = (void *)(ULONG_PTR)registration->Begin;
++    end = (void *)(ULONG_PTR)registration->End;
++    apply_status = begin( &params.mutation );
++    if (apply_status) { call->operation_status = apply_status; status = STATUS_SUCCESS; goto done; }
++    apply_status = WINE_UNIX_CALL( unix_protonmac_dib_memory, &params );
++    call->provider_table_verifiable = params.provider_table_verifiable;
++    end_status = end( &params.mutation, apply_status, params.provider_table_verifiable );
++    if (!params.provider_table_verifiable || end_status != apply_status)
++        NtTerminateProcess( NtCurrentProcess(), STATUS_INVALID_DEVICE_STATE );
++    call->operation_status = apply_status;
++    status = STATUS_SUCCESS;
++done:
++    if (call && status && !call->operation_status) call->operation_status = status;
++    return NtCallbackReturn( call, call ? sizeof(*call) : 0, status );
++}
++
++__ASM_GLOBAL_FUNC( __wine_protonmac_dib_memory_dispatcher_v1,
++                   ".seh_endprologue\n\t"
++                   "mov x0, sp\n\t"
++                   "b " __ASM_NAME("protonmac_dib_memory_dispatcher_impl_v1") )
+ 
+ NTSTATUS WINAPI __wine_protonmac_handle_wow64_deferred_fault_v1(
+     EXCEPTION_RECORD *rec, CONTEXT *context )
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1787,6 +1787,7 @@
+ @ stdcall -private -arch=arm64 __wine_protonmac_register_wow64_internal_mutation_v1(int64 int64)
+ @ stdcall -private -arch=arm64 __wine_protonmac_handle_wow64_deferred_fault_v1(ptr ptr)
+ @ stdcall -private -arch=arm64 __wine_protonmac_remote_vm_dispatcher_v1(ptr)
++@ stdcall -private -arch=arm64 __wine_protonmac_dib_memory_dispatcher_v1(ptr)
+ @ stdcall -private __wine_protonmac_get_wow64_thread_staging_v2(ptr ptr)
+ @ stdcall -private __wine_protonmac_get_wow64_thread_guest_teb_v1(ptr ptr)
+ @ stdcall -private __wine_protonmac_release_wow64_thread_memory_v2(ptr)
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -105,6 +105,7 @@
+ void *pKiUserCallbackDispatcher = NULL;
+ void *pKiUserEmulationDispatcher = NULL;
+ void *p__wine_protonmac_remote_vm_dispatcher_v1 = NULL;
++void *p__wine_protonmac_dib_memory_dispatcher_v1 = NULL;
+ void *pLdrInitializeThunk = NULL;
+ void *pRtlUserThreadStart = NULL;
+ void *p__wine_ctrl_routine = NULL;
+@@ -1048,6 +1049,10 @@
+ static NTSTATUS protonmac_wow64_unix_call( void *args );
+ static NTSTATUS protonmac_wow64_opengl_lifecycle( void *args );
+ static NTSTATUS protonmac_wow64_macdrv_lifecycle( void *args );
++static NTSTATUS protonmac_dib_memory_unixcall( void *args )
++{
++    return virtual_protonmac_dib_memory( args );
++}
+ 
+ static const unixlib_entry_t unix_call_funcs[] =
+ {
+@@ -1076,9 +1081,10 @@
+     protonmac_rollback_wow64_image_catalog_map_unixcall,
+     protonmac_wow64_opengl_lifecycle,
+     protonmac_wow64_macdrv_lifecycle,
++    protonmac_dib_memory_unixcall,
+ };
+ C_ASSERT( ARRAY_SIZE( unix_call_funcs ) ==
+-          unix_protonmac_wow64_macdrv_lifecycle + 1 );
++          unix_protonmac_dib_memory + 1 );
+ 
+ 
+ #ifdef _WIN64
+@@ -1114,9 +1120,12 @@
+     wow64_protonmac_arm64ec_relocation,
+     wow64_protonmac_arm64ec_relocation,
+     wow64_protonmac_arm64ec_relocation,
++    /* The private DIB transaction is native ARM64EC-only.  A legacy WoW64
++     * provider must reject its tail ID without interpreting its parameters. */
++    wow64_protonmac_arm64ec_relocation,
+ };
+ C_ASSERT( ARRAY_SIZE( unix_call_wow64_funcs ) ==
+-          unix_protonmac_wow64_macdrv_lifecycle + 1 );
++          unix_protonmac_dib_memory + 1 );
+ 
+ static NTSTATUS protonmac_wow64_unix_call( void *args )
+ {
+@@ -1719,6 +1728,7 @@
+     GET_FUNC( __wine_protonmac_wow64_native_ntdll_handle_v1 );
+ #ifdef __aarch64__
+     GET_FUNC( __wine_protonmac_remote_vm_dispatcher_v1 );
++    GET_FUNC( __wine_protonmac_dib_memory_dispatcher_v1 );
+ #endif
+     if (is_arm64ec())
+     {
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1115,6 +1115,42 @@
+     }
+     if (acknowledged && !NT_SUCCESS(status)) abort_process( status );
+     return status;
++}
++
++NTSTATUS protonmac_dib_memory_callback_v1( PMWOW64DibMemoryCallV1 *call )
++{
++    struct thread_data *data = get_thread_data();
++    struct syscall_frame *frame;
++    PMWOW64DibMemoryCallV1 *stack;
++    void *ret_ptr = NULL;
++    ULONG ret_len = 0;
++    ULONG64 sp;
++    NTSTATUS status;
++
++    if (!call || !data || !data->teb ||
++        !is_inside_signal_stack( data, data->signal_stack ) ||
++        !(frame = get_syscall_frame( data )) ||
++        !p__wine_protonmac_dib_memory_dispatcher_v1) return STATUS_NOT_SUPPORTED;
++    if ((char *)frame < (char *)get_kernel_stack( data ) ||
++        (char *)frame > (char *)get_kernel_stack( data ) + kernel_stack_size - sizeof(*frame) ||
++        !is_inside_syscall( data, (ULONG_PTR)&frame)) return STATUS_STACK_OVERFLOW;
++    if (frame->sp < sizeof(*call) + 16) return STATUS_STACK_OVERFLOW;
++    sp = (frame->sp - sizeof(*call) - 16) & ~15;
++    stack = (PMWOW64DibMemoryCallV1 *)(ULONG_PTR)sp;
++    if ((char *)get_kernel_stack( data ) + min_kernel_stack > (char *)&frame)
++        return STATUS_STACK_OVERFLOW;
++    memcpy( stack, call, sizeof(*stack) );
++    status = call_user_mode_callback( sp, &ret_ptr, &ret_len,
++                                      p__wine_protonmac_dib_memory_dispatcher_v1, data->teb );
++    if (ret_ptr != stack || ret_len != sizeof(*stack) || status ||
++        stack->struct_size != sizeof(*stack) ||
++        stack->abi_version != PM_WOW64_DIB_MEMORY_ABI_VERSION_V1 ||
++        stack->nonce != call->nonce || stack->operation != call->operation ||
++        stack->owner_cookie != call->owner_cookie || stack->reserved[0] ||
++        stack->reserved[1] || stack->reserved[2] || stack->provider_table_verifiable > 1)
++        abort_process( STATUS_INVALID_DEVICE_STATE );
++    memcpy( call, stack, sizeof(*call) );
++    return STATUS_SUCCESS;
+ }
+ 
+ 
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -34,8 +34,10 @@
+ #include "wine/protonmac_wow64_internal_mutation_v1.h"
+ #include "wine/protonmac_wow64_async_io_v1.h"
+ #include "wine/protonmac_remote_vm_transaction_v1.h"
++#include "wine/protonmac_wow64_dib_memory_v1.h"
+ 
+ struct msghdr;
++
+ 
+ typedef struct
+ {
+@@ -239,6 +241,7 @@
+ extern void *pKiUserCallbackDispatcher;
+ extern void *pKiUserEmulationDispatcher;
+ extern void *p__wine_protonmac_remote_vm_dispatcher_v1;
++extern void *p__wine_protonmac_dib_memory_dispatcher_v1;
+ extern void *pLdrInitializeThunk;
+ extern void *pRtlUserThreadStart;
+ extern void *p__wine_ctrl_routine;
+@@ -298,6 +301,7 @@
+ extern BOOL protonmac_remote_vm_callback_available_v1(void);
+ extern NTSTATUS protonmac_remote_vm_callback_v1(
+     PMWOW64RemoteVmTransactionV1 *transaction );
++extern NTSTATUS protonmac_dib_memory_callback_v1( PMWOW64DibMemoryCallV1 *call );
+ #endif
+ extern NTSTATUS virtual_protonmac_finalize_wow64_images( TEB *teb );
+ extern NTSTATUS virtual_protonmac_complete_wow64_bootstrap( TEB *teb );
+@@ -408,6 +412,7 @@
+ extern void virtual_init_user_shared_data(void);
+ extern NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, void *stack );
+ extern NTSTATUS virtual_protonmac_apply_deferred_fault( void *args );
++extern NTSTATUS virtual_protonmac_dib_memory( void *args );
+ extern unsigned int virtual_locked_server_call( void *req_ptr );
+ extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
+ extern ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset );
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -101,8 +101,11 @@
+ #include "wine/protonmac_wow64_dc_attr_v1.h"
+ #include "wine/protonmac_wow64_opengl_lifecycle_v1.h"
+ #include "wine/protonmac_wow64_macdrv_lifecycle_v1.h"
++#include "wine/protonmac_wow64_dib_memory_v1.h"
+ 
+ C_ASSERT( sizeof(PMWOW64OpenGLProviderV1) == 64 );
++C_ASSERT( sizeof(PMWOW64DibMemoryCallV1) == 96 );
++C_ASSERT( sizeof(PMWOW64DibMemoryRequestV1) == 80 );
+ C_ASSERT( sizeof(PMWOW64OpenGLCallV1) == 40 );
+ C_ASSERT( sizeof(PMWOW64OpenGLValueV1) == 8 );
+ C_ASSERT( sizeof(PMWOW64OpenGLPixelFormatsV1) == 64 );
+@@ -442,6 +445,29 @@
+ static BOOL protonmac_wow64_mutable_update_pending;
+ static BOOL protonmac_wow64_mutable_ready;
+ static BOOL protonmac_wow64_mutable_poisoned;
++
++enum protonmac_dib_state { PROTONMAC_DIB_LIVE, PROTONMAC_DIB_RELEASING, PROTONMAC_DIB_PENDING };
++struct protonmac_dib_entry
++{
++    struct protonmac_dib_entry *next;
++    uint64_t cookie, logical, host, size, offset;
++    UINT64 generation;
++    struct file_view *view;
++    unsigned int kind, state;
++};
++struct protonmac_dib_pending
++{
++    BOOL active;
++    pthread_t owner;
++    uint64_t nonce, stable_generation, mutation_generation, update_token;
++    PMWOW64DibMemoryRequestV1 request;
++    struct protonmac_dib_entry *entry;
++};
++static pthread_mutex_t protonmac_dib_mutex = PTHREAD_MUTEX_INITIALIZER;
++static struct protonmac_dib_entry *protonmac_dib_entries;
++static uint64_t protonmac_dib_next_cookie = 1;
++static uint64_t protonmac_dib_next_nonce = 1;
++static __thread struct protonmac_dib_pending protonmac_dib_pending;
+ static struct file_view *find_view( const void *addr, size_t size );
+ static struct file_view *find_view_range( const void *addr, size_t size );
+ static NTSTATUS delete_view( struct file_view *view );
+@@ -7789,6 +7815,411 @@
+     return status;
+ }
+ 
++/* The request is copied before the callback.  This keeps a win32u stack
++ * object out of the authority boundary and gives Unix apply one immutable
++ * operation to compare with its TLS nonce and epoch owner. */
++NTSTATUS virtual_protonmac_wow64_dib_memory_v1( const PMWOW64DibMemoryRequestV1 *request,
++                                                BOOL *selected, PMWOW64DibMemoryCallV1 *call )
++{
++    struct protonmac_dib_entry *entry = NULL;
++    NTSTATUS status;
++
++    if (selected) *selected = FALSE;
++    if (!request || !selected || !call || request->struct_size != sizeof(*request) ||
++        request->abi_version != PM_WOW64_DIB_MEMORY_ABI_VERSION_V1 ||
++        call->struct_size != sizeof(*call) || call->abi_version != PM_WOW64_DIB_MEMORY_ABI_VERSION_V1 ||
++        call->operation_status || call->nonce || call->owner_cookie || call->logical_base ||
++        call->size || call->host_base || call->offset || call->kind || call->provider_table_verifiable ||
++        call->reserved[0] || call->reserved[1] || call->reserved[2] || request->reserved[0] || request->reserved[1])
++        return STATUS_INVALID_PARAMETER;
++    if (!protonmac_shadow_enabled || !is_wow64() || !wow_peb) return STATUS_NOT_SUPPORTED;
++    *selected = TRUE;
++    /* Teardown owns process-wide VM destruction.  Never enter a PE callback
++     * to drain retained DIB state once that teardown has begun. */
++    if (process_exiting) return STATUS_PROCESS_IS_TERMINATING;
++    if (protonmac_dib_pending.active) return STATUS_DEVICE_BUSY;
++
++    /* This private accessor admits only the two DIB creation shapes and an
++     * opaque-cookie release.  It is not a general native virtual-memory API. */
++    if ((request->operation == PM_WOW64_DIB_ALLOC_PRIVATE_V1 &&
++         (request->kind != PM_WOW64_DIB_PRIVATE_V1 ||
++          request->allocation_type != (MEM_RESERVE | MEM_COMMIT) ||
++          request->protect != PAGE_READWRITE || request->section || request->offset || request->owner_cookie)) ||
++        (request->operation == PM_WOW64_DIB_MAP_SECTION_V1 &&
++         (request->kind != PM_WOW64_DIB_SECTION_V1 || !request->section ||
++          request->allocation_type || request->zero_bits || request->owner_cookie ||
++          request->protect != PAGE_READWRITE || (request->offset & granularity_mask))) ||
++        (request->operation == PM_WOW64_DIB_RELEASE_V1 &&
++         (!request->owner_cookie || request->kind || request->section || request->zero_bits ||
++          request->size || request->offset || request->allocation_type || request->protect)))
++        return STATUS_INVALID_PARAMETER;
++    if (request->operation != PM_WOW64_DIB_RELEASE_V1 &&
++        (!request->size || request->size > PM_SHADOW_IDENTITY_FLOOR_V1))
++        return STATUS_INVALID_PARAMETER;
++    if (request->operation != PM_WOW64_DIB_RELEASE_V1)
++    {
++        /* Retry retained deletion before growing DIB backing ownership.  This
++         * recursive transaction has its own nonce and runs before this call
++         * installs TLS pending state, so it cannot borrow the new request. */
++        unsigned int retries = 0;
++        for (;;) {
++            PMWOW64DibMemoryRequestV1 release = { .struct_size = sizeof(release),
++                .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1,
++                .operation = PM_WOW64_DIB_RELEASE_V1 };
++            PMWOW64DibMemoryCallV1 result = { .struct_size = sizeof(result),
++                .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1 };
++            struct protonmac_dib_entry *scan;
++            BOOL release_selected = FALSE;
++            pthread_mutex_lock( &protonmac_dib_mutex );
++            for (scan = protonmac_dib_entries; scan; scan = scan->next)
++                if (scan->state == PROTONMAC_DIB_RELEASING) break;
++            if (scan)
++            {
++                pthread_mutex_unlock( &protonmac_dib_mutex );
++                return STATUS_DEVICE_BUSY;
++            }
++            for (scan = protonmac_dib_entries; scan; scan = scan->next)
++                if (scan->state == PROTONMAC_DIB_PENDING) break;
++            if (scan) release.owner_cookie = scan->cookie;
++            pthread_mutex_unlock( &protonmac_dib_mutex );
++            if (!scan) break;
++            status = virtual_protonmac_wow64_dib_memory_v1( &release, &release_selected, &result );
++            if (status == STATUS_INVALID_HANDLE && ++retries != 3) continue;
++            if (status || !release_selected) return status ? status : STATUS_INVALID_DEVICE_STATE;
++        }
++    }
++
++    if (request->operation == PM_WOW64_DIB_RELEASE_V1)
++    {
++        pthread_mutex_lock( &protonmac_dib_mutex );
++        for (entry = protonmac_dib_entries; entry && entry->cookie != request->owner_cookie; entry = entry->next) ;
++        if (!entry || entry->state == PROTONMAC_DIB_RELEASING)
++        {
++            pthread_mutex_unlock( &protonmac_dib_mutex );
++            return STATUS_INVALID_HANDLE;
++        }
++        entry->state = PROTONMAC_DIB_RELEASING;
++        pthread_mutex_unlock( &protonmac_dib_mutex );
++    }
++    else
++    {
++        if ((request->operation != PM_WOW64_DIB_ALLOC_PRIVATE_V1 &&
++             request->operation != PM_WOW64_DIB_MAP_SECTION_V1) || !request->size)
++            return STATUS_INVALID_PARAMETER;
++        if (!(entry = calloc( 1, sizeof(*entry) ))) return STATUS_NO_MEMORY;
++        pthread_mutex_lock( &protonmac_dib_mutex );
++        { struct protonmac_dib_entry *scan;
++          for (scan = protonmac_dib_entries; scan; scan = scan->next)
++              if (scan->state == PROTONMAC_DIB_RELEASING || scan->state == PROTONMAC_DIB_PENDING) break;
++          if (scan)
++          {
++              pthread_mutex_unlock( &protonmac_dib_mutex );
++              free( entry );
++              return STATUS_DEVICE_BUSY;
++          } }
++        if (protonmac_dib_next_cookie == UINT64_MAX)
++        {
++            pthread_mutex_unlock( &protonmac_dib_mutex );
++            free( entry );
++            return STATUS_INTEGER_OVERFLOW;
++        }
++        entry->cookie = protonmac_dib_next_cookie++;
++        entry->kind = request->kind;
++        pthread_mutex_unlock( &protonmac_dib_mutex );
++    }
++
++    memset( &protonmac_dib_pending, 0, sizeof(protonmac_dib_pending) );
++    protonmac_dib_pending.active = TRUE;
++    protonmac_dib_pending.owner = pthread_self();
++    protonmac_dib_pending.request = *request;
++    protonmac_dib_pending.entry = entry;
++    pthread_mutex_lock( &protonmac_dib_mutex );
++    if (protonmac_dib_next_nonce == UINT64_MAX)
++    {
++        pthread_mutex_unlock( &protonmac_dib_mutex );
++        protonmac_dib_pending.active = FALSE;
++        if (request->operation == PM_WOW64_DIB_RELEASE_V1)
++        {
++            pthread_mutex_lock( &protonmac_dib_mutex );
++            entry->state = PROTONMAC_DIB_PENDING;
++            pthread_mutex_unlock( &protonmac_dib_mutex );
++        }
++        else free( entry );
++        return STATUS_INTEGER_OVERFLOW;
++    }
++    protonmac_dib_pending.nonce = protonmac_dib_next_nonce++;
++    pthread_mutex_unlock( &protonmac_dib_mutex );
++    call->operation = request->operation;
++    call->nonce = protonmac_dib_pending.nonce;
++    call->owner_cookie = request->operation == PM_WOW64_DIB_RELEASE_V1 ? request->owner_cookie : entry->cookie;
++    status = protonmac_dib_memory_callback_v1( call );
++    protonmac_dib_pending.active = FALSE;
++
++    if (status || !call->provider_table_verifiable)
++    {
++        NTSTATUS completed_status = call->operation_status;
++        if (request->operation == PM_WOW64_DIB_RELEASE_V1)
++        {
++            pthread_mutex_lock( &protonmac_dib_mutex );
++            entry->state = PROTONMAC_DIB_PENDING;
++            pthread_mutex_unlock( &protonmac_dib_mutex );
++        }
++        else free( entry );
++        /* A nonzero operation status with no provider proof is the clean
++         * Begin refusal path: no Unix apply ran and no mutation was claimed. */
++        return status ? status : (completed_status ? completed_status : STATUS_INVALID_DEVICE_STATE);
++    }
++    status = call->operation_status;
++    if (!status && request->operation == PM_WOW64_DIB_RELEASE_V1)
++    {
++        pthread_mutex_lock( &protonmac_dib_mutex );
++        { struct protonmac_dib_entry **link = &protonmac_dib_entries;
++          while (*link && *link != entry) link = &(*link)->next;
++          if (*link) *link = entry->next; }
++        pthread_mutex_unlock( &protonmac_dib_mutex );
++        free( entry );
++    }
++    else if (status && request->operation == PM_WOW64_DIB_RELEASE_V1)
++    {
++        pthread_mutex_lock( &protonmac_dib_mutex );
++        entry->state = PROTONMAC_DIB_PENDING;
++        pthread_mutex_unlock( &protonmac_dib_mutex );
++    }
++    else if (status) free( entry );
++    return status;
++}
++
++static BOOL protonmac_dib_epoch_still_owned( const PMWOW64DibMemoryParamsV1 *params )
++{
++    BOOL valid;
++    pthread_mutex_lock( &protonmac_wow64_mutable_epoch_mutex );
++    valid = protonmac_wow64_mutable_ready && !protonmac_wow64_mutable_poisoned &&
++        protonmac_wow64_mutable_update_active && protonmac_wow64_mutable_update_owner_valid &&
++        pthread_equal( protonmac_wow64_mutable_update_owner, pthread_self() ) &&
++        protonmac_wow64_mutable_update_token &&
++        (protonmac_wow64_mutable_update_generation & 1) &&
++        protonmac_wow64_mutable_generation == protonmac_wow64_mutable_update_generation &&
++        params->mutation.StableGeneration + 1 == params->mutation.MutationGeneration &&
++        params->mutation.StableGeneration == protonmac_wow64_mutable_update_generation - 1 &&
++        params->mutation.MutationGeneration == protonmac_wow64_mutable_update_generation &&
++        params->mutation.UpdateToken == protonmac_wow64_mutable_update_token;
++    pthread_mutex_unlock( &protonmac_wow64_mutable_epoch_mutex );
++    return valid;
++}
++
++/* Runs under the FEX-owned mutable epoch.  Do not take virtual_mutex until
++ * immediately around view identity inspection; Nt*VirtualMemory recursively
++ * takes that lock itself. */
++NTSTATUS virtual_protonmac_dib_memory( void *args )
++{
++    PMWOW64DibMemoryParamsV1 *params = args;
++    PMWOW64DibMemoryCallV1 *call = params ? params->call : NULL;
++    struct protonmac_dib_pending *pending = &protonmac_dib_pending;
++    struct protonmac_dib_entry *entry;
++    struct file_view *view;
++    void *logical = NULL;
++    SIZE_T size, page;
++    PMShadowStatusV1 shadow_status;
++    uint64_t generation;
++    NTSTATUS status = STATUS_INVALID_DEVICE_STATE;
++
++    if (params) params->provider_table_verifiable = FALSE;
++
++    if (!params || !call || !pending->active || !pthread_equal( pending->owner, pthread_self() ) ||
++        call->struct_size != sizeof(*call) || call->abi_version != PM_WOW64_DIB_MEMORY_ABI_VERSION_V1 ||
++        call->nonce != pending->nonce ||
++        call->operation != pending->request.operation || call->owner_cookie !=
++        (pending->request.operation == PM_WOW64_DIB_RELEASE_V1 ? pending->request.owner_cookie : pending->entry->cookie))
++        return STATUS_INVALID_PARAMETER;
++
++    pthread_mutex_lock( &protonmac_wow64_mutable_epoch_mutex );
++    if (params->mutation.StructSize != sizeof(params->mutation) ||
++        params->mutation.ABIVersion != PM_WOW64_INTERNAL_MUTATION_ABI_VERSION_V1 ||
++        params->mutation.Reserved[0] || params->mutation.Reserved[1] ||
++        !protonmac_wow64_mutable_ready || protonmac_wow64_mutable_poisoned ||
++        !protonmac_wow64_mutable_update_active || !protonmac_wow64_mutable_update_owner_valid ||
++        !pthread_equal( protonmac_wow64_mutable_update_owner, pthread_self() ) ||
++        !protonmac_wow64_mutable_update_token || !(protonmac_wow64_mutable_update_generation & 1) ||
++        protonmac_wow64_mutable_generation != protonmac_wow64_mutable_update_generation ||
++        params->mutation.StableGeneration + 1 != params->mutation.MutationGeneration ||
++        params->mutation.StableGeneration != protonmac_wow64_mutable_update_generation - 1 ||
++        params->mutation.MutationGeneration != protonmac_wow64_mutable_update_generation ||
++        params->mutation.UpdateToken != protonmac_wow64_mutable_update_token)
++    {
++        pthread_mutex_unlock( &protonmac_wow64_mutable_epoch_mutex );
++        return STATUS_INVALID_DEVICE_STATE;
++    }
++    pending->stable_generation = protonmac_wow64_mutable_update_generation - 1;
++    pending->mutation_generation = protonmac_wow64_mutable_update_generation;
++    pending->update_token = protonmac_wow64_mutable_update_token;
++    pthread_mutex_unlock( &protonmac_wow64_mutable_epoch_mutex );
++    /* Epoch identity has been proved.  Ordinary VM statuses such as
++     * STATUS_NO_MEMORY are now a completed, verifiable mutation attempt. */
++
++    entry = pending->entry;
++    if (pending->request.operation == PM_WOW64_DIB_ALLOC_PRIVATE_V1)
++    {
++        size = pending->request.size;
++        status = NtAllocateVirtualMemory( GetCurrentProcess(), &logical, pending->request.zero_bits,
++                                          &size, pending->request.allocation_type, pending->request.protect );
++    }
++    else if (pending->request.operation == PM_WOW64_DIB_MAP_SECTION_V1)
++    {
++        LARGE_INTEGER offset;
++        size = pending->request.size;
++        offset.QuadPart = pending->request.offset;
++        status = NtMapViewOfSection( (HANDLE)(ULONG_PTR)pending->request.section, GetCurrentProcess(), &logical,
++                                     0, 0, &offset, &size, ViewShare, 0, pending->request.protect );
++    }
++    else
++    {
++        /* Validate the exact allocation identity before any logical release.
++         * A missing or ABA-replaced view retires this cookie only. */
++        mutex_lock( &virtual_mutex );
++        view = find_view( (void *)(ULONG_PTR)entry->logical, entry->size );
++        if (!view || view != entry->view || view->generation != entry->generation ||
++            !protonmac_is_shadow_view( view ) || (ULONG_PTR)view->host_base != entry->host ||
++            view->size != entry->size)
++        {
++            mutex_unlock( &virtual_mutex );
++            status = STATUS_SUCCESS;
++            goto retire;
++        }
++        mutex_unlock( &virtual_mutex );
++        logical = (void *)(ULONG_PTR)entry->logical;
++        if (entry->kind == PM_WOW64_DIB_SECTION_V1)
++            status = NtUnmapViewOfSection( GetCurrentProcess(), logical );
++        else { size = 0; status = NtFreeVirtualMemory( GetCurrentProcess(), &logical, &size, MEM_RELEASE ); }
++        if (status)
++        {
++            if (!protonmac_dib_epoch_still_owned( params )) return STATUS_INVALID_DEVICE_STATE;
++            params->provider_table_verifiable = TRUE;
++            return status;
++        }
++        /* DIB callbacks run inside the dedicated internal mutation, not a
++         * normal translated NtFree/NtUnmap notification pair.  Publish the
++         * logical removal only after native Wine has removed this exact view.
++         * The stale/ABA retirement path above deliberately skips this call. */
++        shadow_status = protonmac_wow64_mutable_unmap(
++            &protonmac_wow64_mutable_shadow_provider, params->mutation.UpdateToken,
++            entry->logical, entry->size, &generation );
++        if (shadow_status != PM_SHADOW_STATUS_OK_V1 ||
++            !protonmac_dib_epoch_still_owned( params ))
++            abort_process( STATUS_INVALID_DEVICE_STATE );
++retire:
++        /* The accessor retires this claimed node only after End verified
++         * closure of the FEX epoch. */
++        if (!protonmac_dib_epoch_still_owned( params )) return STATUS_INVALID_DEVICE_STATE;
++        params->provider_table_verifiable = TRUE;
++        return STATUS_SUCCESS;
++    }
++    if (!protonmac_dib_epoch_still_owned( params )) return STATUS_INVALID_DEVICE_STATE;
++    if (status)
++    {
++        params->provider_table_verifiable = TRUE;
++        return status;
++    }
++
++    mutex_lock( &virtual_mutex );
++    view = find_view( logical, size );
++    if (!view || !protonmac_is_shadow_view( view ) || view->base != logical || view->size != size ||
++        !view->generation || (ULONG_PTR)logical >= PM_SHADOW_IDENTITY_FLOOR_V1 ||
++        size > PM_SHADOW_IDENTITY_FLOOR_V1 - (ULONG_PTR)logical ||
++        (ULONG_PTR)view->host_base != protonmac_shadow_host_address( (ULONG_PTR)logical ))
++    {
++        mutex_unlock( &virtual_mutex );
++        params->provider_table_verifiable = FALSE;
++        if (pending->request.operation == PM_WOW64_DIB_MAP_SECTION_V1)
++            status = NtUnmapViewOfSection( GetCurrentProcess(), logical );
++        else
++        {
++            SIZE_T release_size = 0;
++            status = NtFreeVirtualMemory( GetCurrentProcess(), &logical, &release_size, MEM_RELEASE );
++        }
++        if (status) abort_process( STATUS_INVALID_DEVICE_STATE );
++        if (!protonmac_dib_epoch_still_owned( params )) return STATUS_INVALID_DEVICE_STATE;
++        params->provider_table_verifiable = TRUE;
++        return STATUS_INVALID_DEVICE_STATE;
++    }
++    /* A DIB request carries one PAGE_READWRITE contract.  Section views may
++     * retain reserve-only or heterogeneous VPROT state, so admit the uniform
++     * provider publication only when every actual page is RW and committed. */
++    for (page = 0; page < size; page += page_size)
++        if (protonmac_wow64_mutable_logical_from_vprot(
++                get_page_vprot( (char *)logical + page )) !=
++            (PM_SHADOW_LOGICAL_MAPPED_V1 | PM_SHADOW_LOGICAL_READ_V1 |
++             PM_SHADOW_LOGICAL_WRITE_V1))
++            break;
++    if (page != size)
++    {
++        mutex_unlock( &virtual_mutex );
++        params->provider_table_verifiable = FALSE;
++        if (pending->request.operation == PM_WOW64_DIB_MAP_SECTION_V1)
++            status = NtUnmapViewOfSection( GetCurrentProcess(), logical );
++        else
++        {
++            SIZE_T release_size = 0;
++            status = NtFreeVirtualMemory( GetCurrentProcess(), &logical,
++                                          &release_size, MEM_RELEASE );
++        }
++        if (status) abort_process( STATUS_INVALID_DEVICE_STATE );
++        if (!protonmac_dib_epoch_still_owned( params )) return STATUS_INVALID_DEVICE_STATE;
++        params->provider_table_verifiable = TRUE;
++        return STATUS_INVALID_PAGE_PROTECTION;
++    }
++    entry->logical = (ULONG_PTR)view->base;
++    entry->host = (ULONG_PTR)view->host_base;
++    entry->size = view->size;
++    entry->offset = pending->request.offset;
++    entry->view = view;
++    entry->generation = view->generation;
++    mutex_unlock( &virtual_mutex );
++    /* The nested native allocation has no BTCpuNotifyMemoryAlloc post side.
++     * Publish through the existing mutable provider exactly once here; doing
++     * this in protonmac_map_shadow_private_view() would double-publish every
++     * ordinary translated NtAllocateVirtualMemory operation. */
++    shadow_status = protonmac_wow64_mutable_map(
++        &protonmac_wow64_mutable_shadow_provider, params->mutation.UpdateToken,
++        entry->logical, entry->size,
++        PM_SHADOW_PROTECTION_READ_V1 | PM_SHADOW_PROTECTION_WRITE_V1,
++        PM_SHADOW_MAP_RESERVE_V1 | PM_SHADOW_MAP_COMMIT_V1 |
++        (pending->request.operation == PM_WOW64_DIB_MAP_SECTION_V1 ?
++         PM_SHADOW_MAP_SHARED_V1 : 0), &generation );
++    if (shadow_status != PM_SHADOW_STATUS_OK_V1)
++    {
++        void *rollback_base = logical;
++        NTSTATUS rollback_status;
++
++        /* Native backing now exists but the provider did not publish it.  Do
++         * not claim a clean result after this split mutation: undo the native
++         * view under the same epoch, then terminate with proof still false. */
++        params->provider_table_verifiable = FALSE;
++        if (pending->request.operation == PM_WOW64_DIB_MAP_SECTION_V1)
++            rollback_status = NtUnmapViewOfSection( GetCurrentProcess(), rollback_base );
++        else
++        {
++            SIZE_T release_size = 0;
++            rollback_status = NtFreeVirtualMemory( GetCurrentProcess(), &rollback_base,
++                                                   &release_size, MEM_RELEASE );
++        }
++        if (rollback_status) abort_process( STATUS_INVALID_DEVICE_STATE );
++        abort_process( STATUS_INVALID_DEVICE_STATE );
++    }
++    if (!protonmac_dib_epoch_still_owned( params )) return STATUS_INVALID_DEVICE_STATE;
++    pthread_mutex_lock( &protonmac_dib_mutex );
++    entry->state = PROTONMAC_DIB_LIVE;
++    entry->next = protonmac_dib_entries;
++    protonmac_dib_entries = entry;
++    pthread_mutex_unlock( &protonmac_dib_mutex );
++    call->logical_base = entry->logical;
++    call->host_base = entry->host;
++    call->size = entry->size;
++    call->offset = entry->offset;
++    call->kind = entry->kind;
++    params->provider_table_verifiable = TRUE;
++    return STATUS_SUCCESS;
++}
++
+ /* Native-only win32u accessor for the process-lifetime DC_ATTR aperture
+  * backing.  The selected C7 path must use this fixed catalog object; it may
+  * not fall back to a disconnected low allocation. */
+--- a/dlls/ntdll/unixlib.h
++++ b/dlls/ntdll/unixlib.h
+@@ -146,6 +146,7 @@
+     unix_protonmac_rollback_wow64_image_catalog_map,
+     unix_protonmac_wow64_opengl_lifecycle,
+     unix_protonmac_wow64_macdrv_lifecycle,
++    unix_protonmac_dib_memory,
+ };
+ 
+ extern unixlib_handle_t __wine_unixlib_handle;
+--- a/dlls/win32u/dib.c
++++ b/dlls/win32u/dib.c
+@@ -76,6 +76,7 @@
+ #include "ddk/d3dkmthk.h"
+ 
+ #include "ntgdi_private.h"
++#include "wine/protonmac_wow64_dib_memory_v1.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(bitmap);
+@@ -1481,6 +1482,11 @@
+     void *mapBits = NULL;
+     NTSTATUS status;
+     DWORD trace_error;
++    PMWOW64DibMemoryRequestV1 request = { .struct_size = sizeof(request),
++                                           .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1 };
++    PMWOW64DibMemoryCallV1 shadow = { .struct_size = sizeof(shadow),
++                                       .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1 };
++    BOOL shadow_selected = FALSE;
+ 
+     if (bits) *bits = NULL;
+     if (!bitmapinfo_from_user_bitmapinfo( info, bmi, usage, FALSE )) return 0;
+@@ -1546,8 +1552,22 @@
+         map_offset.QuadPart = offset - (offset % system_info.AllocationGranularity);
+         map_size = bmp->dib.dsBmih.biSizeImage + (offset - map_offset.QuadPart);
+         requested_size = map_size;
+-        status = NtMapViewOfSection( section, GetCurrentProcess(), &mapBits, 0, 0, &map_offset,
+-                                     &map_size, ViewShare, 0, PAGE_READWRITE );
++        request.operation = PM_WOW64_DIB_MAP_SECTION_V1;
++        request.kind = PM_WOW64_DIB_SECTION_V1;
++        request.section = (ULONG_PTR)section;
++        request.size = map_size;
++        request.offset = map_offset.QuadPart;
++        request.protect = PAGE_READWRITE;
++        status = virtual_protonmac_wow64_dib_memory_v1( &request, &shadow_selected, &shadow );
++        if (status == STATUS_SUCCESS)
++        {
++            mapBits = (void *)(ULONG_PTR)shadow.host_base;
++            map_size = shadow.size;
++            bmp->protonmac_dib_owner_cookie = shadow.owner_cookie;
++        }
++        else if (!shadow_selected)
++            status = NtMapViewOfSection( section, GetCurrentProcess(), &mapBits, 0, 0, &map_offset,
++                                         &map_size, ViewShare, 0, PAGE_READWRITE );
+         trace_error = RtlGetLastWin32Error();
+         TRACE( "PM168_DIB_MAP status=%08x offset=%#llx requested=%#llx returned=%#llx base=%#llx\n",
+                (unsigned int)status, (unsigned long long)map_offset.QuadPart,
+@@ -1564,8 +1584,22 @@
+         SIZE_T requested_size = size;
+ 
+         offset = 0;
+-        status = NtAllocateVirtualMemory( GetCurrentProcess(), &bmp->dib.dsBm.bmBits, zero_bits,
+-                                          &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE );
++        request.operation = PM_WOW64_DIB_ALLOC_PRIVATE_V1;
++        request.kind = PM_WOW64_DIB_PRIVATE_V1;
++        request.zero_bits = zero_bits;
++        request.size = size;
++        request.allocation_type = MEM_RESERVE | MEM_COMMIT;
++        request.protect = PAGE_READWRITE;
++        status = virtual_protonmac_wow64_dib_memory_v1( &request, &shadow_selected, &shadow );
++        if (status == STATUS_SUCCESS)
++        {
++            bmp->dib.dsBm.bmBits = (void *)(ULONG_PTR)shadow.host_base;
++            size = shadow.size;
++            bmp->protonmac_dib_owner_cookie = shadow.owner_cookie;
++        }
++        else if (!shadow_selected)
++            status = NtAllocateVirtualMemory( GetCurrentProcess(), &bmp->dib.dsBm.bmBits, zero_bits,
++                                              &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE );
+         trace_error = RtlGetLastWin32Error();
+         TRACE( "PM168_DIB_ALLOC status=%08x zero_bits=%#llx requested=%#llx returned=%#llx base=%#llx\n",
+                (unsigned int)status, (unsigned long long)zero_bits,
+@@ -1584,7 +1618,16 @@
+         return ret;
+     }
+ 
+-    if (section) NtUnmapViewOfSection( GetCurrentProcess(), mapBits );
++    if (bmp->protonmac_dib_owner_cookie)
++    {
++        PMWOW64DibMemoryRequestV1 release = { .struct_size = sizeof(release),
++            .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1,
++            .operation = PM_WOW64_DIB_RELEASE_V1, .owner_cookie = bmp->protonmac_dib_owner_cookie };
++        PMWOW64DibMemoryCallV1 result = { .struct_size = sizeof(result),
++                                           .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1 };
++        virtual_protonmac_wow64_dib_memory_v1( &release, &shadow_selected, &result );
++    }
++    else if (section) NtUnmapViewOfSection( GetCurrentProcess(), mapBits );
+     else
+     {
+         SIZE_T size = 0;
+@@ -1785,10 +1828,20 @@
+ static BOOL DIB_DeleteObject( HGDIOBJ handle )
+ {
+     BITMAPOBJ *bmp;
++    BOOL shadow_selected;
+ 
+     if (!(bmp = free_gdi_handle( handle ))) return FALSE;
+ 
+-    if (bmp->dib.dshSection)
++    if (bmp->protonmac_dib_owner_cookie)
++    {
++        PMWOW64DibMemoryRequestV1 release = { .struct_size = sizeof(release),
++            .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1,
++            .operation = PM_WOW64_DIB_RELEASE_V1, .owner_cookie = bmp->protonmac_dib_owner_cookie };
++        PMWOW64DibMemoryCallV1 result = { .struct_size = sizeof(result),
++                                           .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1 };
++        virtual_protonmac_wow64_dib_memory_v1( &release, &shadow_selected, &result );
++    }
++    else if (bmp->dib.dshSection)
+     {
+         NtUnmapViewOfSection( GetCurrentProcess(), (char *)bmp->dib.dsBm.bmBits -
+                               (bmp->dib.dsOffset % system_info.AllocationGranularity) );
+--- a/dlls/win32u/ntgdi_private.h
++++ b/dlls/win32u/ntgdi_private.h
+@@ -139,6 +139,7 @@
+     DIBSECTION            dib;
+     SIZE                  size;   /* For SetBitmapDimension() */
+     RGBQUAD              *color_table;  /* DIB color table if <= 8bpp (always 1 << bpp in size) */
++    ULONGLONG             protonmac_dib_owner_cookie; /* private shadow DIB backing */
+ } BITMAPOBJ;
+ 
+ static inline BOOL is_bitmapobj_dib( const BITMAPOBJ *bmp )
+--- a/include/wine/protonmac_wow64_dib_memory_v1.h
++++ b/include/wine/protonmac_wow64_dib_memory_v1.h
+@@ -0,0 +1,46 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef PROTONMAC_WOW64_DIB_MEMORY_V1_H
++#define PROTONMAC_WOW64_DIB_MEMORY_V1_H
++
++#include <stdint.h>
++#include "windef.h"
++#include "wine/protonmac_wow64_internal_mutation_v1.h"
++
++#define PM_WOW64_DIB_MEMORY_ABI_VERSION_V1 UINT32_C(1)
++enum PMWOW64DibMemoryOperationV1 { PM_WOW64_DIB_ALLOC_PRIVATE_V1 = 1, PM_WOW64_DIB_MAP_SECTION_V1 = 2, PM_WOW64_DIB_RELEASE_V1 = 3 };
++enum PMWOW64DibMemoryKindV1 { PM_WOW64_DIB_PRIVATE_V1 = 1, PM_WOW64_DIB_SECTION_V1 = 2 };
++typedef struct PMWOW64DibMemoryCallV1
++{
++    uint32_t struct_size, abi_version, operation;
++    int32_t operation_status;
++    uint64_t nonce, owner_cookie, logical_base, size, host_base, offset;
++    uint32_t kind, provider_table_verifiable;
++    uint64_t reserved[3];
++} PMWOW64DibMemoryCallV1;
++_Static_assert( sizeof(PMWOW64DibMemoryCallV1) == 96, "PMWOW64DibMemoryCallV1 ABI size" );
++
++/* This is native-only input.  virtual.c copies it into thread-local pending
++ * state before it can enter the PE callback; the 96-byte call above is only
++ * the exact-stack callback transport and never carries raw caller input. */
++typedef struct PMWOW64DibMemoryRequestV1
++{
++    uint32_t struct_size, abi_version, operation, allocation_type;
++    uint32_t protect, kind;
++    uint64_t section, zero_bits, size, offset, owner_cookie;
++    uint64_t reserved[2];
++} PMWOW64DibMemoryRequestV1;
++_Static_assert( sizeof(PMWOW64DibMemoryRequestV1) == 80, "PMWOW64DibMemoryRequestV1 ABI size" );
++
++typedef struct PMWOW64DibMemoryParamsV1
++{
++    PMWOW64DibMemoryCallV1 *call;
++    PMWOW64InternalMutationV1 mutation;
++    BOOLEAN provider_table_verifiable;
++} PMWOW64DibMemoryParamsV1;
++
++/* Native-only win32u accessor.  A selected shadow route must not fall back
++ * after it returns an error. */
++__attribute__((visibility("default")))
++NTSTATUS virtual_protonmac_wow64_dib_memory_v1( const PMWOW64DibMemoryRequestV1 *, BOOL *selected,
++                                                 PMWOW64DibMemoryCallV1 * );
++#endif

@@ -1,0 +1,68 @@
+diff --git a/dlls/wow64win/user.c b/dlls/wow64win/user.c
+index a0686e5..9753503 100644
+--- a/dlls/wow64win/user.c
++++ b/dlls/wow64win/user.c
+@@ -32,6 +32,10 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(wow);
+ C_ASSERT( NtUserCallWinProc == FEX_PROTONMAC_WOW64_USER_CALLBACK_WINPROC_V1 );
++C_ASSERT( NtUserInitBuiltinClasses == FEX_PROTONMAC_WOW64_USER_CALLBACK_INIT_CLASSES_V1 );
++C_ASSERT( NtUserLoadDriver == FEX_PROTONMAC_WOW64_USER_CALLBACK_LOAD_DRIVER_V1 );
++C_ASSERT( NtUserLoadSysMenu == FEX_PROTONMAC_WOW64_USER_CALLBACK_LOAD_SYS_MENU_V1 );
++C_ASSERT( sizeof(struct load_sys_menu_params) == sizeof(ULONG) );
+ 
+ typedef struct
+ {
+@@ -1339,7 +1343,9 @@ static NTSTATUS WINAPI wow64_NtUserImmTranslateMessage( void *arg, ULONG size )
+ 
+ static NTSTATUS WINAPI wow64_NtUserInitBuiltinClasses( void *arg, ULONG size )
+ {
+-    return dispatch_callback( NtUserInitBuiltinClasses, arg, size );
++    /* Native callback entry supplies an argument-area address even for no payload. */
++    if (size) return NtCallbackReturn( NULL, 0, STATUS_INVALID_PARAMETER );
++    return dispatch_callback( NtUserInitBuiltinClasses, NULL, 0 );
+ }
+ 
+ static NTSTATUS WINAPI wow64_NtUserLoadDriver( void *arg, ULONG size )
+@@ -1381,17 +1387,19 @@ static NTSTATUS WINAPI wow64_NtUserLoadImage( void *arg, ULONG size )
+ 
+ static NTSTATUS WINAPI wow64_NtUserLoadSysMenu( void *arg, ULONG size )
+ {
+-    void *ret_ptr;
+-    ULONG ret_len;
++    void *ret_ptr = NULL;
++    ULONG ret_len = 0;
+     NTSTATUS status;
++    HMENU menu;
+ 
++    if (!arg || size != sizeof(struct load_sys_menu_params))
++        return NtCallbackReturn( NULL, 0, STATUS_INVALID_PARAMETER );
+     status = Wow64KiUserCallbackDispatcher( NtUserLoadSysMenu, arg, size, &ret_ptr, &ret_len );
+-    if (!status && ret_len == sizeof(ULONG))
+-    {
+-        HMENU menu = ULongToHandle( *(ULONG *)ret_ptr );
+-        return NtCallbackReturn( &menu, sizeof(menu), status );
+-    }
+-    return status;
++    if (status) return NtCallbackReturn( NULL, 0, status );
++    if (!ret_ptr || ret_len != sizeof(ULONG))
++        return NtCallbackReturn( NULL, 0, STATUS_INVALID_PARAMETER );
++    menu = ULongToHandle( *(ULONG *)ret_ptr );
++    return NtCallbackReturn( &menu, sizeof(menu), STATUS_SUCCESS );
+ }
+ 
+ static NTSTATUS WINAPI wow64_NtUserPostDDEMessage( void *arg, ULONG size )
+diff --git a/include/wine/protonmac_wow64_user_callback_v1.h b/include/wine/protonmac_wow64_user_callback_v1.h
+index e1989ad..283b7a6 100644
+--- a/include/wine/protonmac_wow64_user_callback_v1.h
++++ b/include/wine/protonmac_wow64_user_callback_v1.h
+@@ -5,6 +5,9 @@
+ #define FEX_PROTONMAC_WOW64_USER_CALLBACK_MACHINE_V1 UINT32_C(0x014c)
+ /* Wine's NtUserCallWinProc table entry, checked by the Wine caller. */
+ #define FEX_PROTONMAC_WOW64_USER_CALLBACK_WINPROC_V1 UINT32_C(4)
++#define FEX_PROTONMAC_WOW64_USER_CALLBACK_INIT_CLASSES_V1 UINT32_C(13)
++#define FEX_PROTONMAC_WOW64_USER_CALLBACK_LOAD_DRIVER_V1 UINT32_C(14)
++#define FEX_PROTONMAC_WOW64_USER_CALLBACK_LOAD_SYS_MENU_V1 UINT32_C(16)
+ /* This version admits bounded callback messages; larger messages fail explicitly. */
+ #define FEX_PROTONMAC_WOW64_USER_CALLBACK_MAX_BYTES_V1 UINT32_C(65536)
+ struct FEXProtonMacWOW64UserCallbackEnterV1 {

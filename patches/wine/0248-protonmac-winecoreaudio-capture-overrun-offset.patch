@@ -1,0 +1,48 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] winecoreaudio: keep the capture read offset inside the buffer after an overrun
+
+  When a capture stream overruns (the client stops draining it for longer
+  than the buffer holds), capture_resample drops the oldest data by moving
+  lcl_offs_frames to wri_offs_frames, as lcl += buf_ptr_diff(lcl, wri).
+  With lcl > wri that sum is bufsize + wri, which nothing reduced modulo
+  bufsize.  get_capture_buffer then computed chunk_frames = bufsize - lcl
+  (an unsigned underflow), took the contiguous branch and returned
+  local_buffer + lcl * nBlockAlign, up to one full buffer past the end.
+
+  On a 64-bit host the over-read usually hits other readable memory (wrong
+  audio).  Under WoW64 the capture buffer is an exact-size guest-visible
+  allocation (Wine 0248) with unmapped neighbours, so the client's read
+  faults: Portal 2 opens Source voice capture (11025 Hz mono) and, after the
+  first level load stalls the dsound capture thread for ~2 s, dies with an
+  unhandled page fault in ucrtbase!_sse2_memmove called from
+  dsound!DSOUND_capture_data (capture.c:909).  The faulting addresses
+  (0x1798B7E8, 0x1798C698, 0x1798FA14) all lie just past the stream's
+  local_buffer (0x17980000, size 0xB000).
+
+  Reduce lcl_offs_frames modulo bufsize after the overrun adjustment, as
+  release_capture_buffer already does.
+
+  Reproducer: Support/Repro/batch9/gamecrash/capoverrun.c (start a shared
+  capture stream, do not drain it for 3 buffer lengths, then GetBuffer and
+  read every packet).
+
+---
+diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
+index 80a1d38..6da786a 100644
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -1302,8 +1302,14 @@ static void capture_resample(struct coreaudio_stream *stream)
+         stream->wri_offs_frames += wanted_frames;
+         stream->wri_offs_frames %= stream->bufsize_frames;
+         if(stream->held_frames + wanted_frames > stream->bufsize_frames){
++            /* ProtonMac (Wine 0444): on overrun the oldest data is dropped and the read
++             * offset moves to the write offset.  Keep it inside the buffer: without the
++             * modulo it became bufsize + wri, and get_capture_buffer then handed out a
++             * pointer up to one buffer past the end (Portal 2 voice capture faulted in
++             * dsound's memcpy after a level-load stall). */
+             stream->lcl_offs_frames += buf_ptr_diff(stream->lcl_offs_frames, stream->wri_offs_frames,
+                                                     stream->bufsize_frames);
++            stream->lcl_offs_frames %= stream->bufsize_frames;
+             stream->held_frames = stream->bufsize_frames;
+         }else
+             stream->held_frames += wanted_frames;

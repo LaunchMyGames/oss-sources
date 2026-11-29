@@ -1,0 +1,89 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: orphan a dying WoW64 thread's pending async I/O instead of killing the process
+
+  A 32-bit thread that exited with native async I/O still pending made
+  protonmac_wow64_async_io_owner_release() refuse, and abort_thread() then
+  terminated the whole process.  Windows cancels a dead thread's I/O.  With
+  i386 output visible (0210), a directly launched Half-Life 2 died exactly
+  there after loading its shader DLLs.
+
+  The requests cannot be freed (the server's async_fileio still points into
+  them), so they are orphaned: owner cleared, so a later thread reusing the
+  TEB address is never taken for the dead one, and a completion that still
+  arrives is dropped as STATUS_CANCELLED without writing guest memory, which
+  may have been the released stack.
+
+---
+--- a/dlls/ntdll/unix/protonmac_async_io.c
++++ b/dlls/ntdll/unix/protonmac_async_io.c
+@@ -48,6 +48,7 @@
+     BOOL published;
+     BOOL apc_expected;
+     BOOL apc_consumed;
++    BOOL orphaned;             /* owner thread exited while pending */
+     NTSTATUS completion_status;
+     ULONG_PTR completion_information;
+     PMWOW64AsyncIOOperationV1 operation;
+@@ -631,6 +632,23 @@
+     pthread_mutex_lock( &protonmac_wow64_async_mutex );
+     request = protonmac_wow64_async_find_iosb( wine_server_get_ptr( iosb ) );
+     if (!request) { pthread_mutex_unlock( &protonmac_wow64_async_mutex ); return FALSE; }
++    if (request->orphaned && request->state == PM_WOW64_ASYNC_PENDING)
++    {
++        /* Its owner thread has exited.  Windows cancels a dead thread's I/O;
++         * nothing may observe this completion, and its guest IOSB or output
++         * may have lived on the released stack, so publish nothing and drop
++         * the request the way a completed one is dropped. */
++        protonmac_wow64_async_get_locked( request );
++        request->apc_expected = FALSE;
++        request->state = PM_WOW64_ASYNC_COMPLETE;
++        protonmac_wow64_async_retire_locked( request );
++        destroy = protonmac_wow64_async_put_locked( request );
++        pthread_mutex_unlock( &protonmac_wow64_async_mutex );
++        if (destroy) protonmac_wow64_async_destroy( request );
++        *status = STATUS_CANCELLED;
++        *information = 0;
++        return TRUE;
++    }
+     if (!protonmac_wow64_async_owner( request ) || request->state != PM_WOW64_ASYNC_PENDING)
+     {
+         pthread_mutex_unlock( &protonmac_wow64_async_mutex );
+@@ -674,18 +692,26 @@
+     unsigned int outstanding = 0;
+ 
+     if (!owner_teb) return STATUS_INVALID_PARAMETER;
++
++    /* A thread may exit with I/O pending; Windows cancels it.  The server's
++     * async_fileio still owns pointers into these requests, so they are not
++     * freed here: they are orphaned.  Their owner is cleared so a later
++     * thread whose TEB reuses this address is never taken for it, and a
++     * completion that still arrives is dropped without touching guest memory
++     * (protonmac_wow64_async_io_complete_direct).  This used to be fail-stop
++     * and killed 32-bit Source titles when an engine thread exited. */
+     pthread_mutex_lock( &protonmac_wow64_async_mutex );
+     LIST_FOR_EACH_ENTRY( request, &protonmac_wow64_async_requests,
+                          struct protonmac_wow64_async_request, entry )
+-        if (request->owner_teb == owner_teb) outstanding++;
+-    pthread_mutex_unlock( &protonmac_wow64_async_mutex );
+-    if (!outstanding) return STATUS_SUCCESS;
+-
+-    /* The server's async_fileio still owns pointers into these requests.
+-     * Freeing them here would be a use-after-free, while silently unmapping
+-     * the logical TEB/stack would make later completion unauthenticatable.
+-     * The caller's existing teardown contract treats this as fail-stop. */
+-    ERR( "refusing WoW64 owner teardown with %u native async I/O request(s) outstanding\n",
+-         outstanding );
+-    return STATUS_DEVICE_BUSY;
+-}
++        if (request->owner_teb == owner_teb)
++        {
++            request->owner_teb = NULL;
++            request->orphaned = TRUE;
++            outstanding++;
++        }
++    pthread_mutex_unlock( &protonmac_wow64_async_mutex );
++    if (outstanding)
++        WARN( "orphaning %u native async I/O request(s) of an exiting WoW64 thread\n",
++              outstanding );
++    return STATUS_SUCCESS;
++}

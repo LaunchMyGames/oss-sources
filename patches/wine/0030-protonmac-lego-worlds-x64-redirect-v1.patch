@@ -1,0 +1,144 @@
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -172,6 +172,109 @@ static WCHAR *append_steamwebhelper_flags( const WCHAR *app_name, WCHAR *cmdline
+     return ret;
+ }
+ 
++static BOOL env_is_exactly_one( const WCHAR *name )
++{
++    WCHAR value[2];
++
++    return GetEnvironmentVariableW( name, value, ARRAY_SIZE(value) ) == 1 && value[0] == '1';
++}
++
++static BOOL path_suffix_matches_ascii( const WCHAR *path, const char *suffix )
++{
++    size_t path_len, suffix_len, i;
++
++    if (!path || !suffix || !*suffix) return FALSE;
++    path_len = lstrlenW( path );
++    suffix_len = strlen( suffix );
++    if (path_len < suffix_len) return FALSE;
++    path += path_len - suffix_len;
++    for (i = 0; i < suffix_len; i++)
++    {
++        WCHAR wc = path[i];
++        if (wc > 0x7f || ascii_lower( suffix[i] ) != ascii_lower( (char)wc )) return FALSE;
++    }
++    return TRUE;
++}
++
++static BOOL is_regular_binary( const WCHAR *path, USHORT expected_machine )
++{
++    SECTION_IMAGE_INFORMATION info = { 0 };
++    HANDLE file, section;
++    NTSTATUS status;
++    DWORD attributes;
++
++    if ((attributes = GetFileAttributesW( path )) == INVALID_FILE_ATTRIBUTES) return FALSE;
++    if (attributes & FILE_ATTRIBUTE_DIRECTORY) return FALSE;
++    if ((file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
++                             NULL, OPEN_EXISTING, 0, NULL )) == INVALID_HANDLE_VALUE) return FALSE;
++    status = NtCreateSection( &section, STANDARD_RIGHTS_REQUIRED | SECTION_QUERY,
++                              NULL, NULL, PAGE_READONLY, SEC_IMAGE, file );
++    CloseHandle( file );
++    if (status == STATUS_INVALID_IMAGE_WIN_32) return expected_machine == IMAGE_FILE_MACHINE_I386;
++    if (status == STATUS_INVALID_IMAGE_WIN_64) return expected_machine == IMAGE_FILE_MACHINE_AMD64;
++    if (status) return FALSE;
++    status = NtQuerySection( section, SectionImageInformation, &info, sizeof(info), NULL );
++    CloseHandle( section );
++    return !status && !(info.ImageCharacteristics & IMAGE_FILE_DLL) &&
++           info.Machine == expected_machine;
++}
++
++static BOOL redirect_lego_worlds_x64( const WCHAR *app_name, const WCHAR *cmdline,
++                                      WCHAR **redirected_app_name, WCHAR **redirected_cmdline )
++{
++    static const char lego_worlds_path[] = "\\steamapps\\common\\LEGO Worlds\\LEGO_Worlds.exe";
++    static const WCHAR lego_worlds_dx11[] = L"LEGO_Worlds_DX11.exe";
++    WCHAR process_name[MAX_PATH];
++    WCHAR *new_app_name = NULL, *new_cmdline = NULL;
++    const WCHAR *slash, *trailing;
++    size_t app_len, directory_len, new_app_len, trailing_len, new_cmdline_len;
++    DWORD process_len;
++
++    *redirected_app_name = NULL;
++    *redirected_cmdline = NULL;
++
++    if (!env_is_exactly_one( L"MACWINE_FORCE_LEGO_WORLDS_X64_V1" )) return FALSE;
++    if (!(process_len = GetModuleFileNameW( NULL, process_name, ARRAY_SIZE(process_name) ))) return FALSE;
++    if (process_len >= ARRAY_SIZE(process_name)) return FALSE;
++    if (!basename_matches_ascii( process_name, "steam.exe" )) return FALSE;
++    if (!path_suffix_matches_ascii( app_name, lego_worlds_path )) return FALSE;
++    if (!is_regular_binary( app_name, IMAGE_FILE_MACHINE_I386 )) return FALSE;
++
++    app_len = lstrlenW( app_name );
++    if (!cmdline || cmdline[0] != '"' || wcsncmp( cmdline + 1, app_name, app_len ) ||
++        cmdline[app_len + 1] != '"') return FALSE;
++    trailing = cmdline + app_len + 2;
++
++    if (!(slash = wcsrchr( app_name, '\\' ))) return FALSE;
++    directory_len = slash + 1 - app_name;
++    if (directory_len > ~(SIZE_T)0 - ARRAY_SIZE(lego_worlds_dx11)) return FALSE;
++    new_app_len = directory_len + ARRAY_SIZE(lego_worlds_dx11) - 1;
++    if (!(new_app_name = HeapAlloc( GetProcessHeap(), 0, (new_app_len + 1) * sizeof(WCHAR) ))) goto done;
++    memcpy( new_app_name, app_name, directory_len * sizeof(WCHAR) );
++    memcpy( new_app_name + directory_len, lego_worlds_dx11, ARRAY_SIZE(lego_worlds_dx11) * sizeof(WCHAR) );
++    if (!is_regular_binary( new_app_name, IMAGE_FILE_MACHINE_AMD64 )) goto done;
++
++    trailing_len = lstrlenW( trailing );
++    if (new_app_len > ~(SIZE_T)0 - trailing_len - 3) goto done;
++    new_cmdline_len = new_app_len + trailing_len + 2;
++    if (!(new_cmdline = HeapAlloc( GetProcessHeap(), 0, (new_cmdline_len + 1) * sizeof(WCHAR) ))) goto done;
++    new_cmdline[0] = '"';
++    memcpy( new_cmdline + 1, new_app_name, new_app_len * sizeof(WCHAR) );
++    new_cmdline[new_app_len + 1] = '"';
++    memcpy( new_cmdline + new_app_len + 2, trailing, (trailing_len + 1) * sizeof(WCHAR) );
++
++    *redirected_app_name = new_app_name;
++    *redirected_cmdline = new_cmdline;
++    WARN( "MACWINE_FORCE_LEGO_WORLDS_X64_V1 redirected %s to %s\n",
++          debugstr_w( app_name ), debugstr_w( new_app_name ) );
++    return TRUE;
++
++ done:
++    HeapFree( GetProcessHeap(), 0, new_cmdline );
++    HeapFree( GetProcessHeap(), 0, new_app_name );
++    return FALSE;
++}
++
+ /***********************************************************************
+  * Processes
+  ***********************************************************************/
+@@ -649,6 +752,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR
+     const struct proc_thread_attr *handle_list = NULL, *job_list = NULL;
+     WCHAR name[MAX_PATH];
+     WCHAR *p, *tidy_cmdline = cmd_line;
++    WCHAR *lego_app_name = NULL, *lego_cmdline = NULL;
+     RTL_USER_PROCESS_PARAMETERS *params = NULL;
+     RTL_USER_PROCESS_INFORMATION rtl_info = { 0 };
+     HANDLE parent = 0, debug = 0;
+@@ -687,6 +791,15 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR
+         }
+     }
+ 
++    if (redirect_lego_worlds_x64( app_name, tidy_cmdline, &lego_app_name, &lego_cmdline ))
++    {
++        WCHAR *old_cmdline = tidy_cmdline;
++
++        app_name = lego_app_name;
++        tidy_cmdline = lego_cmdline;
++        if (old_cmdline != cmd_line) HeapFree( GetProcessHeap(), 0, old_cmdline );
++    }
++
+     /* Warn if unsupported features are used */
+ 
+     if (flags & (IDLE_PRIORITY_CLASS | HIGH_PRIORITY_CLASS | REALTIME_PRIORITY_CLASS |
+@@ -831,6 +944,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR
+  done:
+     RtlDestroyProcessParameters( params );
+     if (tidy_cmdline != cmd_line) HeapFree( GetProcessHeap(), 0, tidy_cmdline );
++    HeapFree( GetProcessHeap(), 0, lego_app_name );
+     return set_ntstatus( status );
+ }
+ 

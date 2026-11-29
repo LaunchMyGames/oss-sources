@@ -1,0 +1,56 @@
+From: ProtonMac <dev@protonmac.local>
+Subject: [PATCH] d3d11, d3d12: report truthful metalfx_spatial and frame_generation frame-stats flags
+
+1. D3D12 (MTLD3D12SwapChain::Present): report frame_generation as true only when
+   FrameGenerator::generatedCount() actually advanced since the prior Present,
+   matching D3D11 (0137). Previously active_fg != nullptr marked every D3D12
+   splash screen and non-upscaler game as frame_generation=true whenever Auto
+   Frame Generation (DXMT_METALFX_FRAME_INTERPOLATION=1) was enabled.
+2. D3D11 (MTLD3D11SwapChain::Present): pass `upscale` (not
+   `upscale || temporal_active`) as the `metalfx_spatial` argument to
+   ProtonMacFrameFile::end(), since temporal upscaling is already reported via
+   the dedicated `temporal_upscaler` flag (0147).
+---
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 26b7f1f..c9d1b4e 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -966,9 +966,8 @@ public:
+       fg_active = gen != last_fg_generated_;
+       last_fg_generated_ = gen;
+     }
+-    bool temporal_active = last_frame_temporal_.load(std::memory_order_relaxed);
+     frame_file_.end(backbuffer_desc_.Width, backbuffer_desc_.Height, layer_width_, layer_height_,
+-                    upscale || temporal_active, fg_active, busy, temporal);
++                    upscale, fg_active, busy, temporal);
+ 
+     return hr;
+   };
+diff --git a/src/d3d12/d3d12_swapchain.cpp b/src/d3d12/d3d12_swapchain.cpp
+index 8a7b003..1e4c92a 100644
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -157,6 +157,7 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
+   WMT::Reference<WMT::Texture> upscaled_;
+   std::unique_ptr<FrameGenerator> framegen_; /* ProtonMac: DXMT_METALFX_FRAME_INTERPOLATION=1 or FSR3/DLSS-G API */
+   bool env_framegen_forced_ = false;
++  uint64_t last_fg_generated_ = 0;
+ 
+   struct SwapChainFrameGenImpl final : public IMTLD3D12SwapChainFrameGen {
+     MTLD3D12SwapChain *owner;
+@@ -918,8 +919,14 @@ public:
+        still one per Present of the game: the pacer thread's presents never come through here. */
+     if (hr == S_OK) {
+       uint64_t busy = frame_file_.canMeasureQueue() ? queue_->TakeFrameStatsBusy(reinterpret_cast<uintptr_t>(this)) : UINT64_MAX;
++      bool fg_active = false;
++      if (active_fg) {
++        uint64_t gen = active_fg->generatedCount();
++        fg_active = gen != last_fg_generated_;
++        last_fg_generated_ = gen;
++      }
+       frame_file_.end(desc_.Width, desc_.Height, layer_width_, layer_height_, metalfx_scaler_ != nullptr,
+-                      active_fg != nullptr, busy);
++                      fg_active, busy);
+     } else {
+       frame_file_.restart();
+     }

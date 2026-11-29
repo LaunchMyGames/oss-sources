@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "kind": "protonmac-moltenvk-lock",
+  "stage": "build-input",
+  "deployable": false,
+  "version": "1.4.2",
+  "purpose": "Host Vulkan ICD for Wine's win32u/winevulkan on macOS. Wine is configured against it (SONAME_LIBVULKAN = libMoltenVK.dylib) and dlopens it by leaf name from the runtime's lib/wine/aarch64-unix, which every launch puts on DYLD_LIBRARY_PATH/DYLD_FALLBACK_LIBRARY_PATH (it hosts the locked FreeType/GnuTLS closure).",
+  "archive": {
+    "filename": "MoltenVK-macos.tar",
+    "url": "https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar",
+    "sha256": "f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e",
+    "size": 59563008,
+    "sourceTag": "v1.4.2",
+    "dylibMember": "MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib",
+    "dylibMemberSha256": "aef00b13bcc808adf15b85bef9ae67393d92be7ed5dfe41cad16fa809e4a4c5f",
+    "includeMember": "MoltenVK/MoltenVK/include",
+    "licenseMember": "MoltenVK/LICENSE",
+    "licenseMemberSha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+  },
+  "product": {
+    "architecture": "arm64",
+    "installName": "@rpath/libMoltenVK.dylib",
+    "minimumMacOS": "12.0",
+    "thinnedSha256": "2d6104e391b035d3a512751d2e8e054f6d783ce68ddf6c53611907234ff05193",
+    "signedSha256": "c1db7de14b7498655cace3fee243d34635a622d7fe33de51e35f567255e337fc",
+    "allowedDependencies": [
+      "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
+      "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+      "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
+      "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+      "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit",
+      "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface",
+      "/System/Library/Frameworks/Metal.framework/Versions/A/Metal",
+      "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore",
+      "/usr/lib/libSystem.B.dylib",
+      "/usr/lib/libc++.1.dylib",
+      "/usr/lib/libobjc.A.dylib"
+    ]
+  },
+  "runtime": {
+    "libraryRelativePath": "lib/wine/aarch64-unix/libMoltenVK.dylib",
+    "licenseRelativePath": "share/licenses/protonmac-moltenvk",
+    "provenanceRelativePath": "share/protonmac/moltenvk"
+  },
+  "licenses": [
+    {
+      "component": "MoltenVK",
+      "spdx": "Apache-2.0",
+      "file": "MoltenVK/LICENSE",
+      "source": "archive",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "component": "SPIRV-Cross",
+      "spdx": "Apache-2.0",
+      "file": "LICENSE.SPIRV-Cross",
+      "source": "https://raw.githubusercontent.com/KhronosGroup/SPIRV-Cross/6c09849fe88c48eaed08413aa022aaa136a3a057/LICENSE",
+      "revision": "6c09849fe88c48eaed08413aa022aaa136a3a057",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "component": "SPIRV-Tools",
+      "spdx": "Apache-2.0",
+      "file": "LICENSE.SPIRV-Tools",
+      "source": "https://raw.githubusercontent.com/KhronosGroup/SPIRV-Tools/0d6fd73ca73830ccab5fa1f00ed5ed40124e2c55/LICENSE",
+      "revision": "0d6fd73ca73830ccab5fa1f00ed5ed40124e2c55",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "component": "cereal",
+      "spdx": "BSD-3-Clause",
+      "file": "LICENSE.cereal",
+      "source": "https://raw.githubusercontent.com/USCiLab/cereal/a56bad8bbb770ee266e930c95d37fff2a5be7fea/LICENSE",
+      "revision": "a56bad8bbb770ee266e930c95d37fff2a5be7fea",
+      "sha256": "58604a126af6a671ea390ee3d5b3e42228aa59b2858fb7af1d5b20b31739ccbb"
+    },
+    {
+      "component": "SPIRV-Headers",
+      "spdx": "MIT",
+      "file": "LICENSE.SPIRV-Headers",
+      "source": "https://raw.githubusercontent.com/KhronosGroup/SPIRV-Headers/29981f65241605e08b0ede4cfeb999fe3b723c6a/LICENSE",
+      "revision": "29981f65241605e08b0ede4cfeb999fe3b723c6a",
+      "sha256": "ea43b1de38a6f90c488800d66dec1ed671e68cda530266bc96951fb5b6307613"
+    },
+    {
+      "component": "Vulkan-Headers",
+      "spdx": "Apache-2.0 OR MIT",
+      "file": "LICENSE.Vulkan-Headers",
+      "source": "https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/e3b1eec08173d6b825cd3ac88c885a63b621504a/LICENSE.md",
+      "revision": "e3b1eec08173d6b825cd3ac88c885a63b621504a",
+      "sha256": "95ad366d23fadf701d355bc45fb8b82ae2d700239471d35d41286ac3b08ff903"
+    }
+  ]
+}

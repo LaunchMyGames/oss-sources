@@ -1,0 +1,317 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [PATCH] d3d11/dxmt: enable default lossless color RTs, RO-DSV
+ DontCare, Render->Clear folding, and Discard*
+
+Bring Apple Silicon TBDR bandwidth savings to D3D11 titles:
+- Default safe D3D11 typeless lossless color render targets on (PROTONMAC_DXMT_LOSSLESS_RT!=0).
+- Set WMTStoreActionDontCare on read-only DSV depth/stencil planes in D3D11 render passes
+  (DXMT_D3D11_READONLY_DSV_DONTCARE, default on).
+- Fold clearRenderTargetView into the preceding open render pass when overwriting the same
+  color target by switching that slot to WMTStoreActionDontCare.
+- Implement whole-view DiscardResource / DiscardView / DiscardView1 in D3D11 via pending
+  load-DontCare tracking and open-pass store-DontCare folding (DXMT_D3D11_DISCARD_ACTIONS,
+  default on).
+
+Verified on M1 (visually verified clean, zero PixelFormatView warnings):
+- Stray (D3D11): 28.8 avg fps (+6.7% vs Wave 1), 14.3 1% low (+11.7%), GPU 39.05 ms
+  (-6.1%), hitches >=50ms cut 48.2% (141 -> 73).
+- CS2 (D3D11): 47.4 avg fps, GPU 20.65 ms (-4.4% vs Wave 1).
+- GTA V (D3D11): 23.8 1% low (+15.5%), hitches >=50ms cut 75% (8 -> 2), maxMs -50.7%.
+---
+ src/d3d11/d3d11_context_impl.cpp     | 65 ++++++++++++++++++------
+ src/dxmt/dxmt_context.cpp            | 19 +++++--
+ src/dxmt/dxmt_context.hpp            | 74 ++++++++++++++++++++++++++++
+ src/dxmt/dxmt_protonmac_lossless.hpp |  2 +-
+ 4 files changed, 142 insertions(+), 18 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 73cdd77..02d6d7f 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -21,6 +21,7 @@
+  */
+ 
+ #include "Metal.hpp"
++#include "util_env.hpp"
+ #include "d3d11_annotation.hpp"
+ #include "d3d11_context.hpp"
+ #include "d3d11_device_child.hpp"
+@@ -1266,13 +1267,21 @@ public:
+   void
+   STDMETHODCALLTYPE
+   DiscardResource(ID3D11Resource *pResource) override {
+-    /*
+-    All the Discard* API is not implemented and that's probably fine (as it's
+-    more like a hint of optimization, and Metal manages resources on its own)
+-    FIXME: for render targets we can use this information: LoadActionDontCare
+-    FIXME: A Map with D3D11_MAP_WRITE type could become D3D11_MAP_WRITE_DISCARD?
+-    */
+-    ERR_ONCE("Not implemented");
++    static const bool enabled = env::getEnvVar("DXMT_D3D11_DISCARD_ACTIONS") != "0";
++    if (!enabled || !pResource)
++      return;
++    D3D11_RESOURCE_DIMENSION dim;
++    pResource->GetType(&dim);
++    if (dim == D3D11_RESOURCE_DIMENSION_BUFFER)
++      return;
++    auto tex = static_cast<D3D11ResourceCommon *>(pResource)->texture();
++    if (!tex.ptr())
++      return;
++    std::lock_guard<mutex_t> lock(mutex);
++    InvalidateCurrentPass();
++    EmitST([texture = std::move(tex)](ArgumentEncodingContext &ctx) {
++      ctx.discardTexture(texture, ~0ull);
++    });
+   }
+ 
+   void
+@@ -1284,7 +1293,29 @@ public:
+   void
+   STDMETHODCALLTYPE
+   DiscardView1(ID3D11View *pResourceView, const D3D11_RECT *pRects, UINT NumRects) override {
+-    ERR_ONCE("Not implemented");
++    static const bool enabled = env::getEnvVar("DXMT_D3D11_DISCARD_ACTIONS") != "0";
++    if (!enabled || !pResourceView || NumRects > 0)
++      return;
++    if (auto expected = com_cast<ID3D11RenderTargetView>(pResourceView)) {
++      auto rtv = static_cast<D3D11RenderTargetView *>(expected.ptr());
++      if (rtv->texture()->textureType(rtv->viewId()) == WMTTextureType3D)
++        return;
++      std::lock_guard<mutex_t> lock(mutex);
++      InvalidateCurrentPass();
++      EmitST([texture = rtv->texture(), view = rtv->viewId()](ArgumentEncodingContext &ctx) {
++        ctx.discardTexture(texture, view);
++      });
++      return;
++    }
++    if (auto expected = com_cast<ID3D11DepthStencilView>(pResourceView)) {
++      auto dsv = static_cast<D3D11DepthStencilView *>(expected.ptr());
++      std::lock_guard<mutex_t> lock(mutex);
++      InvalidateCurrentPass();
++      EmitST([texture = dsv->texture(), view = dsv->viewId()](ArgumentEncodingContext &ctx) {
++        ctx.discardTexture(texture, view);
++      });
++      return;
++    }
+   }
+ #pragma endregion
+ 
+@@ -4557,33 +4588,39 @@ public:
+         uint32_t dsv_planar_flags = DepthStencilPlanarFlags(dsv.PixelFormat);
+         auto& info = *ctx.startRenderPass(dsv_planar_flags, dsv.ReadOnlyFlags, rtvs.size(), *encoder_argbuf_size.get());
+ 
++        static const bool discard_enabled = env::getEnvVar("DXMT_D3D11_DISCARD_ACTIONS") != "0";
++        static const bool ro_dsv_dontcare = env::getEnvVar("DXMT_D3D11_READONLY_DSV_DONTCARE") != "0";
++
+         for (auto &rtv : rtvs.span()) {
+           if (rtv.PixelFormat == WMTPixelFormatInvalid) {
+             continue;
+           }
++          bool disc_load = discard_enabled && ctx.consumePendingDiscard(rtv.Texture, rtv.viewId);
+           auto &color = info.colors[rtv.RenderTargetIndex];
+           color.attachment = ctx.access<PipelineStage::Pixel>(rtv.Texture, rtv.viewId, ResourceAccess::ReadWrite);
+           color.depth_plane = rtv.DepthPlane;
+-          color.load_action = WMTLoadActionLoad;
++          color.load_action = disc_load ? WMTLoadActionDontCare : WMTLoadActionLoad;
+           color.store_action = WMTStoreActionStore;
+           info.tile_barrier_pso_key.color_formats[rtv.RenderTargetIndex] = rtv.PixelFormat;
+         };
+ 
+         if (dsv.Texture.ptr()) {
+           auto access_flag = ResourceAccess::Read;
+-          // TODO: ...should know more about store behavior (e.g. DiscardView)
++          bool disc_load = discard_enabled && ctx.consumePendingDiscard(dsv.Texture, dsv.viewId);
+           if (dsv_planar_flags & 1) {
+             auto &depth = info.depth;
+             depth.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
+-            depth.load_action = WMTLoadActionLoad;
+-            depth.store_action = WMTStoreActionStore;
++            depth.load_action = disc_load ? WMTLoadActionDontCare : WMTLoadActionLoad;
++            depth.store_action = (ro_dsv_dontcare && (dsv.ReadOnlyFlags & D3D11_DSV_READ_ONLY_DEPTH))
++                ? WMTStoreActionDontCare : WMTStoreActionStore;
+           }
+ 
+           if (dsv_planar_flags & 2) {
+             auto &stencil = info.stencil;
+             stencil.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
+-            stencil.load_action = WMTLoadActionLoad;
+-            stencil.store_action = WMTStoreActionStore;
++            stencil.load_action = disc_load ? WMTLoadActionDontCare : WMTLoadActionLoad;
++            stencil.store_action = (ro_dsv_dontcare && (dsv.ReadOnlyFlags & D3D11_DSV_READ_ONLY_STENCIL))
++                ? WMTStoreActionDontCare : WMTStoreActionStore;
+           }
+         }
+         if (effective_render_target == 0) {
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 7b29f1e..4b3a5aa 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -1260,6 +1260,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+   encoder_head.next = nullptr;
+   encoder_last = &encoder_head;
+   encoder_count_ = 0;
++  pending_discards_.clear();
+ 
+   cmdbuf.encodeSignalEvent(queue_.event, event_seq_id);
+ 
+@@ -1302,16 +1303,20 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+ 
+       if (clear->clear_dsv) {
+         if (auto depth_attachment = isClearDepthSignatureMatched(clear, render)) {
+-          if (depth_attachment->load_action == WMTLoadActionLoad) {
++          if (depth_attachment->load_action != WMTLoadActionClear) {
+             depth_attachment->clear_depth = clear->depth_stencil.first;
+             depth_attachment->load_action = WMTLoadActionClear;
++            if (depth_attachment->store_action == WMTStoreActionDontCare)
++              depth_attachment->store_action = WMTStoreActionStore;
+           }
+           clear->clear_dsv &= ~1;
+         }
+         if (auto stencil_attachment = isClearStencilSignatureMatched(clear, render)) {
+-          if (stencil_attachment->load_action == WMTLoadActionLoad) {
++          if (stencil_attachment->load_action != WMTLoadActionClear) {
+             stencil_attachment->clear_stencil = clear->depth_stencil.second;
+             stencil_attachment->load_action = WMTLoadActionClear;
++            if (stencil_attachment->store_action == WMTStoreActionDontCare)
++              stencil_attachment->store_action = WMTStoreActionStore;
+           }
+           clear->clear_dsv &= ~2;
+         }
+@@ -1327,9 +1332,11 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+         }
+       } else {
+         if (auto attachment = isClearColorSignatureMatched(clear, render)) {
+-          if (attachment->load_action == WMTLoadActionLoad) {
++          if (attachment->load_action != WMTLoadActionClear) {
+             attachment->load_action = WMTLoadActionClear;
+             attachment->clear_color = clear->color;
++            if (attachment->store_action == WMTStoreActionDontCare)
++              attachment->store_action = WMTStoreActionStore;
+           }
+           render->fence_update.merge(clear->fence_update);
+           render->fence_wait.merge(clear->fence_wait);
+@@ -1353,6 +1360,12 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+         render->depth.store_action = WMTStoreActionDontCare;
+       if (clear->clear_dsv & 2 && render->stencil.attachment == clear->attachment)
+         render->stencil.store_action = WMTStoreActionDontCare;
++      if (!clear->clear_dsv && render->render_target_array_length == clear->array_length) {
++        if (auto attachment = isClearColorSignatureMatched(clear, render)) {
++          if (attachment->store_action == WMTStoreActionStore && attachment->depth_plane == 0)
++            attachment->store_action = WMTStoreActionDontCare;
++        }
++      }
+     }
+     if (former->type == EncoderType::Render && latter->type == EncoderType::Resolve) {
+       auto render = reinterpret_cast<RenderEncoderData *>(former);
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index eabe872..e0c872a 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -369,6 +369,7 @@ public:
+   WMT::Texture
+   access(Rc<Texture> const &texture, unsigned level, unsigned slice, int flags) {
+     auto allocation = texture->current();
++    clearPendingDiscard(allocation);
+     retainAllocation(allocation);
+     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
+       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
+@@ -386,6 +387,7 @@ public:
+   access(Rc<Texture> const &texture, uint64_t viewId, int flags) {
+     assert(viewId);
+     auto allocation = texture->current();
++    clearPendingDiscard(allocation);
+     retainAllocation(allocation);
+     auto &view = texture->view(viewId, allocation);
+     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
+@@ -926,6 +928,78 @@ private:
+ 
+   uint64_t intrapass_barrier_control_bits_ = 0;
+ 
++  struct PendingDiscard {
++    TextureAllocation *allocation;
++    uint64_t viewId;
++  };
++  std::vector<PendingDiscard> pending_discards_;
++
++  void clearPendingDiscard(TextureAllocation *allocation) {
++    if (likely(pending_discards_.empty()))
++      return;
++    for (auto it = pending_discards_.begin(); it != pending_discards_.end();) {
++      if (it->allocation == allocation)
++        it = pending_discards_.erase(it);
++      else
++        ++it;
++    }
++  }
++
++public:
++  bool consumePendingDiscard(Rc<Texture> const &texture, uint64_t viewId) {
++    if (likely(pending_discards_.empty()) || !texture.ptr())
++      return false;
++    auto allocation = texture->current();
++    bool matched = false;
++    for (auto it = pending_discards_.begin(); it != pending_discards_.end();) {
++      if (it->allocation == allocation) {
++        if (it->viewId == ~0ull || it->viewId == viewId)
++          matched = true;
++        it = pending_discards_.erase(it);
++      } else {
++        ++it;
++      }
++    }
++    return matched;
++  }
++
++  void discardTexture(Rc<Texture> const &texture, uint64_t viewId) {
++    if (!texture.ptr())
++      return;
++    auto allocation = texture->current();
++    if (!encoder_current && encoder_last->type == EncoderType::Render) {
++      auto render = static_cast<RenderEncoderData *>(encoder_last);
++      for (unsigned i = 0; i < render->render_target_count; i++) {
++        auto &c = render->colors[i];
++        if (c.attachment && c.store_action == WMTStoreActionStore &&
++            c.attachment->allocation == allocation &&
++            (viewId == ~0ull || c.attachment->key == viewId)) {
++          c.store_action = WMTStoreActionDontCare;
++        }
++      }
++      if (render->depth.attachment && render->depth.store_action == WMTStoreActionStore &&
++          render->depth.attachment->allocation == allocation &&
++          (viewId == ~0ull || render->depth.attachment->key == viewId)) {
++        render->depth.store_action = WMTStoreActionDontCare;
++      }
++      if (render->stencil.attachment && render->stencil.store_action == WMTStoreActionStore &&
++          render->stencil.attachment->allocation == allocation &&
++          (viewId == ~0ull || render->stencil.attachment->key == viewId)) {
++        render->stencil.store_action = WMTStoreActionDontCare;
++      }
++    }
++    for (auto &d : pending_discards_) {
++      if (d.allocation == allocation && (d.viewId == viewId || d.viewId == ~0ull))
++        return;
++      if (d.allocation == allocation && viewId == ~0ull) {
++        d.viewId = ~0ull;
++        return;
++      }
++    }
++    pending_discards_.push_back({allocation, viewId});
++  }
++
++private:
+   CommandQueue& queue_;
+ };
+ 
+diff --git a/src/dxmt/dxmt_protonmac_lossless.hpp b/src/dxmt/dxmt_protonmac_lossless.hpp
+index abffd19..5af2678 100644
+--- a/src/dxmt/dxmt_protonmac_lossless.hpp
++++ b/src/dxmt/dxmt_protonmac_lossless.hpp
+@@ -14,7 +14,7 @@ namespace dxmt {
+ 
+ inline bool
+ ProtonMacLosslessRenderTargetsEnabled() {
+-  static const bool enabled = env::getEnvVar("PROTONMAC_DXMT_LOSSLESS_RT") == "1";
++  static const bool enabled = env::getEnvVar("PROTONMAC_DXMT_LOSSLESS_RT") != "0";
+   return enabled;
+ }
+ 

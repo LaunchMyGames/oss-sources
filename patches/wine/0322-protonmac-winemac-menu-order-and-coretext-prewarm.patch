@@ -1,0 +1,213 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] winemac.drv: install mainMenu before activation, pre-warm font registry, and fix startup timeout UAF
+
+On macOS 27.2.1, activating NSApp inside transformProcessToForeground: before
+installing mainMenu triggers synchronous NSMenuBarItemView layout and lazy
+XTFontStaticRegistry / Swift URLComponents initialization while FEX/DXMT
+threads are active, intermittently tripping Swift/StringIndexValidation.swift:80.
+Guard WineLocalizedString against nil, install mainMenu before activating,
+and pre-warm menuBarFontOfSize:0 + NSURLComponents single-threaded in
+run_cocoa_app() before releasing COCOA_APP_RUNNING.
+
+Also fix an upstream macdrv_start_cocoa_app() timeout use-after-free:
+startup_info was stack-allocated with a hardcoded 5-second timeout, so under
+heavy CPU load or cold AppKit/CoreText init, macdrv_start_cocoa_app() could
+time out, release startup_info.lock, and unwind its stack while run_cocoa_app()
+was still running on the main thread, crashing in [lock retain]. Heap-allocate
+and reference-count cocoa_app_startup_info via CFRunLoopSourceContext retain/
+release (pinned across run_cocoa_app()) and extend the startup timeout to 30s.
+---
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -69,7 +69,8 @@
+  */
+ static NSString* WineLocalizedString(unsigned int stringID)
+ {
+-    return ((NSDictionary*)localized_strings)[@(stringID)];
++    NSString* str = ((NSDictionary*)localized_strings)[@(stringID)];
++    return str ? str : @"";
+ }
+ 
+ 
+@@ -231,9 +232,6 @@
+             NSMenuItem* item;
+ 
+             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+-
+-            if (activateIfTransformed)
+-                [self tryToActivateIgnoringOtherApps:YES];
+ 
+             if (!enable_app_nap)
+             {
+@@ -302,6 +300,11 @@
+             [NSApp setWindowsMenu:submenu];
+ 
+             [NSApp setApplicationIconImage:self.applicationIcon];
++
++            /* Activate only after mainMenu is installed so macOS 27.2+ menu bar
++               layout never runs against an uninitialized menu bar. */
++            if (activateIfTransformed)
++                [self tryToActivateIgnoringOtherApps:YES];
+         }
+     }
+ 
+--- a/dlls/winemac.drv/cocoa_main.m
++++ b/dlls/winemac.drv/cocoa_main.m
+@@ -19,6 +19,7 @@
+  */
+ 
+ #import <AppKit/AppKit.h>
++#include <stdlib.h>
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
+ 
+@@ -42,9 +43,27 @@
+     unsigned long long  tickcount;
+     uint64_t            uptime_ns;
+     BOOL                success;
++    int                 refs;
+ };
+ 
++static const void* retain_startup_info(const void* info)
++{
++    struct cocoa_app_startup_info* startup_info = (struct cocoa_app_startup_info*)info;
++    __atomic_add_fetch(&startup_info->refs, 1, __ATOMIC_RELAXED);
++    return info;
++}
+ 
++static void release_startup_info(const void* info)
++{
++    struct cocoa_app_startup_info* startup_info = (struct cocoa_app_startup_info*)info;
++    if (__atomic_sub_fetch(&startup_info->refs, 1, __ATOMIC_ACQ_REL) == 0)
++    {
++        [startup_info->lock release];
++        free(startup_info);
++    }
++}
++
++
+ /***********************************************************************
+  *              run_cocoa_app
+  *
+@@ -67,6 +86,8 @@
+     BOOL success = FALSE;
+     BOOL created_app = FALSE;
+ 
++    retain_startup_info(startup_info);
++
+     @autoreleasepool
+     {
+         if (!NSApp)
+@@ -80,19 +101,34 @@
+             WineApplicationController* controller = [WineApplicationController sharedController];
+             [NSApp setWineController:controller];
+             [controller computeEventTimeAdjustmentFromTicks:startup_info->tickcount uptime:startup_info->uptime_ns];
+-            startup_info->success = TRUE;
++            success = TRUE;
++
++            /* Pre-warm menu-bar CoreText/font-registry and Foundation URLComponents
++               single-threaded on the Cocoa main thread before unlocking Wine/FEX
++               threads. Avoids macOS 27.2.1 lazy init races in XTFontStaticRegistry. */
++            {
++                NSFont* menuFont = [NSFont menuBarFontOfSize:0];
++                if (menuFont)
++                {
++                    NSDictionary* attrs = @{ NSFontAttributeName : menuFont };
++                    NSAttributedString* probe = [[[NSAttributedString alloc] initWithString:@"ProtonMac"
++                                                                                 attributes:attrs] autorelease];
++                    (void)[probe size];
++                }
++                (void)[[NSURLComponents componentsWithString:@"file:///System/Library/Fonts/SFNS.ttf"] URL];
++            }
+         }
+ 
+-        success = startup_info->success;
+-
+-        /* Retain the lock while we're using it, so macdrv_start_cocoa_app()
+-           doesn't deallocate it in the middle of us unlocking it. */
+-        [lock retain];
++        /* startup_info (and its lock) is reference-counted and pinned across
++           this callback so a caller timeout in macdrv_start_cocoa_app() can
++           never use-after-free either the struct or its NSConditionLock. */
+         [lock lock];
++        startup_info->success = success;
+         [lock unlockWithCondition:COCOA_APP_RUNNING];
+-        [lock release];
+     }
+ 
++    release_startup_info(startup_info);
++
+     if (created_app && success)
+     {
+         @autoreleasepool
+@@ -116,48 +152,57 @@
+ @autoreleasepool
+ {
+     int ret = -1;
+-    CFRunLoopSourceRef source;
+-    struct cocoa_app_startup_info startup_info;
++    CFRunLoopSourceRef source = NULL;
++    struct cocoa_app_startup_info* startup_info;
+     uint64_t uptime_mach = mach_absolute_time();
+     mach_timebase_info_data_t mach_timebase;
+     NSDate* timeLimit;
+     CFRunLoopSourceContext source_context = { 0 };
+ 
++    startup_info = calloc(1, sizeof(*startup_info));
++    if (!startup_info)
++        return -1;
++    startup_info->refs = 1;
++
+     /* Make sure Cocoa is in multi-threading mode by detaching a
+        do-nothing thread. */
+     [NSThread detachNewThreadSelector:@selector(self)
+                              toTarget:[NSThread class]
+                            withObject:nil];
+ 
+-    startup_info.lock = [[NSConditionLock alloc] initWithCondition:COCOA_APP_NOT_RUNNING];
+-    startup_info.tickcount = tickcount;
+-    startup_info.success = FALSE;
++    startup_info->lock = [[NSConditionLock alloc] initWithCondition:COCOA_APP_NOT_RUNNING];
++    startup_info->tickcount = tickcount;
++    startup_info->success = FALSE;
+ 
+     mach_timebase_info(&mach_timebase);
+-    startup_info.uptime_ns = uptime_mach * mach_timebase.numer / mach_timebase.denom;
++    startup_info->uptime_ns = uptime_mach * mach_timebase.numer / mach_timebase.denom;
+ 
+-    timeLimit = [NSDate dateWithTimeIntervalSinceNow:5];
++    /* Allow headroom for cold AppKit + CoreText initialization under heavy
++       CPU contention (upstream's 5s limit can spuriously trip when busy). */
++    timeLimit = [NSDate dateWithTimeIntervalSinceNow:30];
+ 
+-    source_context.info = &startup_info;
++    source_context.info = startup_info;
++    source_context.retain = retain_startup_info;
++    source_context.release = release_startup_info;
+     source_context.perform = run_cocoa_app;
+     source = CFRunLoopSourceCreate(NULL, 0, &source_context);
+ 
+-    if (source && startup_info.lock && timeLimit)
++    if (source && startup_info->lock && timeLimit)
+     {
+         CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+         CFRunLoopSourceSignal(source);
+         CFRunLoopWakeUp(CFRunLoopGetMain());
+ 
+-        if ([startup_info.lock lockWhenCondition:COCOA_APP_RUNNING beforeDate:timeLimit])
++        if ([startup_info->lock lockWhenCondition:COCOA_APP_RUNNING beforeDate:timeLimit])
+         {
+-            [startup_info.lock unlock];
+-            ret = !startup_info.success;
++            ret = !startup_info->success;
++            [startup_info->lock unlock];
+         }
+     }
+ 
+     if (source)
+         CFRelease(source);
+-    [startup_info.lock release];
++    release_startup_info(startup_info);
+     return ret;
+ }
+ }

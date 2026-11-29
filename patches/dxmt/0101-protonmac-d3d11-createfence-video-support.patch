@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac contributors <noreply@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 19:00:00 +0000
+Subject: [PATCH] d3d11: allow ID3D11Device5::CreateFence when D3D11_CREATE_DEVICE_VIDEO_SUPPORT is set
+
+Engines such as Unity 6 create D3D11 devices with D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+and subsequently call ID3D11Device5::CreateFence() for graphics synchronization.
+DXMT's MTLSharedEvent-backed CreateFence implementation has no dependency on the
+absence of VIDEO_SUPPORT, so unconditionally returning E_FAIL prevented those
+titles from initializing their D3D11 fence path.
+
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -1103,8 +1103,6 @@
+   virtual HRESULT STDMETHODCALLTYPE CreateFence(UINT64 InitialValue,
+                                                 D3D11_FENCE_FLAG Flags,
+                                                 REFIID riid, void **ppFence) final {
+-    if (feature_flags_ & D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+-      return E_FAIL;
+     return dxmt::CreateFence(this, InitialValue, Flags, riid, ppFence);
+   };
+ 

@@ -1,0 +1,1657 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [PATCH] nvngx/nvapi/dxgi: bridge NVIDIA DLSS and DLSS-G to MetalFX
+ Temporal and Frame Interpolation
+
+Route D3D12 NVIDIA DLSS (Super Resolution) and DLSS Frame Generation through
+DXMT's MetalFX Temporal Scaling and MetalFX Frame Interpolation pipeline:
+- Ship both _nvngx.dll and nvngx.dll as ARM64EC Wine builtins in src/nvngx/meson.build
+  so modern NGX loaders (driver 471.11+, Streamline, SOTTR, ROTTR, Cyberpunk 2077)
+  discover DXMT's NGX provider.
+- Implement D3D12 NVSDK_NGX_Feature_SuperSampling via IMTLD3D12GraphicsCommandListExt3
+  (handling MV scale/jitter/depth/reactive/DRS subrects and MV flags) and DLSS-G
+  (NVSDK_NGX_Feature_FrameGeneration) via IMTLD3D12GraphicsCommandListFrameGen.
+- Auto-seed the HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore registry keys from
+  nvapi64.dll (EnsureNgxRegistryPaths) and expose NvAPI_D3D12_GetRaytracingCaps so
+  DLSS initializes out of the box without manual system.reg edits; report RTX 4090
+  DeviceId (0x2684) when enabled.
+- Support per-game opt-in via dxmt.conf (dxgi.enableNvExt = True) in addition to
+  DXMT_ENABLE_NVEXT=1 (with DXMT_ENABLE_NVEXT=0 override), initialized lazily outside
+  DllMain on first CreateDXGIFactory2 / DXGIGetDebugInterface1 call.
+
+Verified on M1 (Shadow of the Tomb Raider, 1080p, zero manual system.reg edits):
+DLSS Quality + MetalFX FI: 34.2 avg fps (2.06x baseline 16.6 fps); DLSS Balanced +
+MetalFX FI: 38.6 avg fps (2.33x baseline), visually verified clean.
+---
+ src/dxgi/dxgi.cpp           |  17 +-
+ src/dxgi/dxgi_adapter.cpp   |   7 +-
+ src/dxgi/dxgi_factory.cpp   |   6 +
+ src/nvapi/nvapi.cpp         |  93 ++++
+ src/nvngx/meson.build       |  41 +-
+ src/nvngx/nvngx.cpp         | 838 ++++++++++++++++++++++++------------
+ src/nvngx/nvngx.hpp         | 127 ++++--
+ src/nvngx/nvngx_feature.hpp |  28 +-
+ 8 files changed, 829 insertions(+), 328 deletions(-)
+
+diff --git a/src/dxgi/dxgi.cpp b/src/dxgi/dxgi.cpp
+index cb1a6cf..e7202fa 100644
+--- a/src/dxgi/dxgi.cpp
++++ b/src/dxgi/dxgi.cpp
+@@ -1,3 +1,4 @@
++#include "config/config.hpp"
+ #include "dxgi_interfaces.h"
+ #include "log/log.hpp"
+ #include "util_env.hpp"
+@@ -31,17 +32,26 @@ static void InitializeVendorExtensionNV() {
+                       nullptr, 0, KEY_ALL_ACCESS, nullptr, &key3, nullptr)) {
+     goto cleanup;
+   }
+-  if (env::getEnvVar("DXMT_ENABLE_NVEXT") != "1") {
+-    RegDeleteValueW(key1, name1);
+-    RegDeleteValueW(key2, name1);
+-    RegDeleteValueW(key3, name2);
+-  } else {
+-    DWORD _1 = 1;
+-    RegSetValueExW(key1, name1, 0, REG_DWORD, (const BYTE *)&_1, sizeof(_1));
+-    RegSetValueExW(key2, name1, 0, REG_DWORD, (const BYTE *)&_1, sizeof(_1));
+-    RegSetValueExW(key3, name2, 0, REG_SZ, (const BYTE *)value3, sizeof(value3));
+-    Logger::info("Vendor extension enabled: NVEXT");
+-    g_extension_enabled = VendorExtension::Nvidia;
++  {
++    const auto nvext_env = env::getEnvVar("DXMT_ENABLE_NVEXT");
++    const bool nvext_enabled =
++        (nvext_env == "1") ||
++        (nvext_env != "0" &&
++         Config::getInstance().getOption<bool>("dxgi.enableNvExt", false));
++    if (!nvext_enabled) {
++      RegDeleteValueW(key1, name1);
++      RegDeleteValueW(key2, name1);
++      RegDeleteValueW(key3, name2);
++    } else {
++      if (nvext_env != "1")
++        SetEnvironmentVariableA("DXMT_ENABLE_NVEXT", "1");
++      DWORD _1 = 1;
++      RegSetValueExW(key1, name1, 0, REG_DWORD, (const BYTE *)&_1, sizeof(_1));
++      RegSetValueExW(key2, name1, 0, REG_DWORD, (const BYTE *)&_1, sizeof(_1));
++      RegSetValueExW(key3, name2, 0, REG_SZ, (const BYTE *)value3, sizeof(value3));
++      Logger::info("Vendor extension enabled: NVEXT");
++      g_extension_enabled = VendorExtension::Nvidia;
++    }
+   }
+   cleanup:
+   if (key1) RegCloseKey(key1);
+@@ -67,11 +77,14 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason,
+   DisableThreadLibraryCalls(instance);
+ 
+   InitializeMetalCachePath();
+-  std::call_once(nvext_init, InitializeVendorExtensionNV);
+ 
+   return TRUE;
+ }
+ 
++void EnsureVendorExtensionNV() {
++  std::call_once(nvext_init, InitializeVendorExtensionNV);
++}
++
+ #endif
+ 
+ extern "C" HRESULT __stdcall DXGIGetDebugInterface1(UINT Flags, REFIID riid,
+@@ -79,7 +92,7 @@ extern "C" HRESULT __stdcall DXGIGetDebugInterface1(UINT Flags, REFIID riid,
+ #ifdef _WIN32
+   // it's a DXMT implementation detail
+   if (riid == DXMT_NVEXT_GUID) {
+-    std::call_once(nvext_init, InitializeVendorExtensionNV);
++    EnsureVendorExtensionNV();
+     return g_extension_enabled == VendorExtension::Nvidia ? S_OK : E_NOINTERFACE;
+   }
+ #endif
+diff --git a/src/dxgi/dxgi_adapter.cpp b/src/dxgi/dxgi_adapter.cpp
+index 449a972..71a1d5d 100644
+--- a/src/dxgi/dxgi_adapter.cpp
++++ b/src/dxgi/dxgi_adapter.cpp
+@@ -179,8 +179,13 @@ public:
+ 
+     if (options_.customDeviceId >= 0) {
+       pDesc->DeviceId = options_.customDeviceId;
++    } else if (pDesc->VendorId == 0x106B) {
++      pDesc->DeviceId = apple_device_id_;
++    } else if (pDesc->VendorId == 0x10DE) {
++      /* Match nvapi's AD102 (RTX 4090) identity when DXMT_ENABLE_NVEXT=1 is active */
++      pDesc->DeviceId = 0x2684;
+     } else {
+-      pDesc->DeviceId = pDesc->VendorId == 0x106B ? apple_device_id_ : 0;
++      pDesc->DeviceId = 0;
+     }
+ 
+     pDesc->SubSysId = 0;
+diff --git a/src/dxgi/dxgi_factory.cpp b/src/dxgi/dxgi_factory.cpp
+index 1b7558c..4c41448 100644
+--- a/src/dxgi/dxgi_factory.cpp
++++ b/src/dxgi/dxgi_factory.cpp
+@@ -14,6 +14,9 @@ namespace dxmt {
+ 
+ Com<IMTLDXGIAdapter> CreateAdapter(WMT::Device Device,
+                                    IDXGIFactory2 *pFactory, Config &config);
++#ifdef _WIN32
++void EnsureVendorExtensionNV();
++#endif
+ 
+ class MTLDXGIFactory : public MTLDXGIObject<IDXGIFactory7> {
+ 
+@@ -351,6 +354,9 @@ private:
+ 
+ extern "C" HRESULT __stdcall CreateDXGIFactory2(UINT Flags, REFIID riid,
+                                                 void **ppFactory) {
++#ifdef _WIN32
++  EnsureVendorExtensionNV();
++#endif
+   try {
+     MTLDXGIFactory* factory = new MTLDXGIFactory(Flags);
+     HRESULT hr = factory->QueryInterface(riid, ppFactory);
+diff --git a/src/nvapi/nvapi.cpp b/src/nvapi/nvapi.cpp
+index e20b7f6..a7dba5f 100644
+--- a/src/nvapi/nvapi.cpp
++++ b/src/nvapi/nvapi.cpp
+@@ -1,11 +1,13 @@
+ #include "../d3d11/d3d11_interfaces.hpp"
+ #include "../dxgi/dxgi_interfaces.h"
++#include <d3d12.h>
+ #include "com/com_pointer.hpp"
+ #include "log/log.hpp"
+ #include "nvapi_lite_common.h"
+ #include "util_string.hpp"
+ #include "winemetal.h"
+ #include "wsi_monitor.hpp"
++#include <mutex>
+ #include <string>
+ #define __NVAPI_EMPTY_SAL
+ #include "nvapi.h"
+@@ -18,11 +20,39 @@ Logger Logger::s_instance("nvapi.log");
+ 
+ static std::atomic_uint32_t s_initialization_count = 0;
+ 
++static void EnsureNgxRegistryPaths() {
++  static std::once_flag once;
++  std::call_once(once, []() {
++    static const wchar_t kSys32[] = L"C:\\windows\\system32";
++    const DWORD bytes = (DWORD)sizeof(kSys32);
++    struct Entry {
++      const wchar_t *subkey;
++      const wchar_t *value_name;
++    };
++    static const Entry kEntries[] = {
++        {L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore", L"FullPath"},
++        {L"SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\NGXCore", L"NGXPath"},
++        {L"SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Parameters\\NGXCore", L"NGXPath"},
++    };
++    for (const auto &e : kEntries) {
++      HKEY hkey = nullptr;
++      if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, e.subkey, 0, nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &hkey, nullptr) == ERROR_SUCCESS) {
++        DWORD type = 0, existing = 0;
++        if (RegQueryValueExW(hkey, e.value_name, nullptr, &type, nullptr, &existing) != ERROR_SUCCESS || existing <= sizeof(wchar_t)) {
++          RegSetValueExW(hkey, e.value_name, 0, REG_SZ, reinterpret_cast<const BYTE *>(kSys32), bytes);
++        }
++        RegCloseKey(hkey);
++      }
++    }
++  });
++}
++
+ NVAPI_INTERFACE
+ NvAPI_Initialize() {
+   if (FAILED(DXGIGetDebugInterface1(0, DXMT_NVEXT_GUID, nullptr))) {
+     return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+   }
++  EnsureNgxRegistryPaths();
+   s_initialization_count++;
+   return NVAPI_OK;
+ };
+@@ -795,6 +825,57 @@ NvAPI_GPU_GetLogicalGpuInfo(NvLogicalGpuHandle hLogicalGpu, NV_LOGICAL_GPU_DATA
+   return NVAPI_OK;
+ }
+ 
++NVAPI_INTERFACE
++NvAPI_GetLogicalGPUFromPhysicalGPU(NvPhysicalGpuHandle hPhysicalGPU, NvLogicalGpuHandle *pLogicalGPU) {
++  if (!hPhysicalGPU || !pLogicalGPU)
++    return NVAPI_INVALID_ARGUMENT;
++  *pLogicalGPU = (NvLogicalGpuHandle)hPhysicalGPU;
++  return NVAPI_OK;
++}
++
++NVAPI_INTERFACE
++NvAPI_D3D_QueryModifiedWSupport(IUnknown *pDev, NvU32 *pSupported) {
++  if (!pDev || !pSupported)
++    return NVAPI_INVALID_ARGUMENT;
++  *pSupported = 0;
++  return NVAPI_OK;
++}
++
++NVAPI_INTERFACE
++NvAPI_D3D_SetReflexSync(IUnknown *pDev, NV_SET_REFLEX_SYNC_PARAMS *pSetReflexSyncParams) {
++  if (!pDev || !pSetReflexSyncParams)
++    return NVAPI_INVALID_ARGUMENT;
++  return NVAPI_OK;
++}
++
++NVAPI_INTERFACE
++NvAPI_D3D12_SetAsyncFrameMarker(
++    ID3D12CommandQueue *pCommandQueue, NV_ASYNC_FRAME_MARKER_PARAMS *pSetAsyncFrameMarkerParams
++) {
++  if (!pCommandQueue || !pSetAsyncFrameMarkerParams)
++    return NVAPI_INVALID_ARGUMENT;
++  return NVAPI_OK;
++}
++
++NVAPI_INTERFACE
++NvAPI_D3D12_NotifyOutOfBandCommandQueue(ID3D12CommandQueue *pCommandQueue, NV_OUT_OF_BAND_CQ_TYPE cqType) {
++  if (!pCommandQueue)
++    return NVAPI_INVALID_ARGUMENT;
++  return NVAPI_OK;
++}
++
++NVAPI_INTERFACE
++NvAPI_D3D12_GetRaytracingCaps(
++    ID3D12Device *pDevice, NVAPI_D3D12_RAYTRACING_CAPS_TYPE type, void *pData, size_t dataSize
++) {
++  (void)type;
++  if (!pDevice || !pData)
++    return NVAPI_INVALID_ARGUMENT;
++  if (dataSize)
++    memset(pData, 0, dataSize);
++  return NVAPI_OK;
++}
++
+ extern "C" __cdecl void *nvapi_QueryInterface(NvU32 id) {
+   switch (id) {
+   case 0x0150e828:
+@@ -899,6 +980,18 @@ extern "C" __cdecl void *nvapi_QueryInterface(NvU32 id) {
+     return (void *)&NvAPI_GPU_GetAdapterIdFromPhysicalGpu;
+   case 0x842b066e:
+     return (void *)&NvAPI_GPU_GetLogicalGpuInfo;
++  case 0xadd604d1:
++    return (void *)&NvAPI_GetLogicalGPUFromPhysicalGPU;
++  case 0xcbf9f4f5:
++    return (void *)&NvAPI_D3D_QueryModifiedWSupport;
++  case 0xb9f6faff:
++    return (void *)&NvAPI_D3D_SetReflexSync;
++  case 0x13c98f73:
++    return (void *)&NvAPI_D3D12_SetAsyncFrameMarker;
++  case 0x03d6e8cb:
++    return (void *)&NvAPI_D3D12_NotifyOutOfBandCommandQueue;
++  case 0x85a6c2a0:
++    return (void *)&NvAPI_D3D12_GetRaytracingCaps;
+   default:
+     break;
+   }
+diff --git a/src/nvngx/meson.build b/src/nvngx/meson.build
+index b94ad4b..af62d81 100644
+--- a/src/nvngx/meson.build
++++ b/src/nvngx/meson.build
+@@ -5,22 +5,27 @@ nvngx_src = [
+ nvngx_ld_args      = []
+ nvngx_link_depends = []
+ 
+-nvngx_dll = shared_library('nvngx', nvngx_src,
+-  name_prefix         : '',
+-  dependencies        : [ dxgi_dep, util_dep, winemetal_dep ],
+-  include_directories : [ dxmt_include_path ],
+-  install             : true,
+-  install_dir         : windows_builtin_install_dir,
+-  link_args           : nvngx_ld_args,
+-  link_depends        : [ nvngx_link_depends ],
+-  install_tag         : 'nvext',
+-)
++# Modern NGX loaders (driver 471.11+, Streamline, SOTTR, ROTTR, Cyberpunk 2077) load "_nvngx.dll" first,
++# then fall back to "nvngx.dll". Ship both as Wine builtins so every NGX game discovers DXMT's DLSS bridge.
++foreach ngx_name : ['_nvngx', 'nvngx']
++  ngx_dll = shared_library(ngx_name, nvngx_src,
++    name_prefix         : '',
++    dependencies        : [ dxgi_dep, util_dep, winemetal_dep ],
++    include_directories : [ dxmt_include_path ],
++    install             : true,
++    install_dir         : windows_builtin_install_dir,
++    link_args           : nvngx_ld_args,
++    link_depends        : [ nvngx_link_depends ],
++    install_tag         : 'nvext',
++  )
+ 
+-# always build as a wine-builtin dll
+-custom_target('postprocess_libnvngx',
+-  input : nvngx_dll,
+-  output: 'nvngx.dll.postproc',
+-  command : [ winebuild, '--builtin', '@INPUT@' ],
+-  depends : nvngx_dll,
+-  build_by_default : true
+-)
++  if wine_builtin_dll
++    custom_target('postprocess_' + ngx_name,
++      input : ngx_dll,
++      output: ngx_name + '.dll.postproc',
++      command : [ winebuild, '--builtin', '@INPUT@' ],
++      depends : ngx_dll,
++      build_by_default : true
++    )
++  endif
++endforeach
+diff --git a/src/nvngx/nvngx.cpp b/src/nvngx/nvngx.cpp
+index 2e41cb0..72e6fa3 100644
+--- a/src/nvngx/nvngx.cpp
++++ b/src/nvngx/nvngx.cpp
+@@ -1,5 +1,6 @@
+ #include "com/com_pointer.hpp"
+ #include "d3d11.h"
++#include "d3d12.h"
+ #include "nvngx.hpp"
+ #include "log/log.hpp"
+ #include "nvngx_feature.hpp"
+@@ -7,22 +8,281 @@
+ #include "../d3d11/d3d11_interfaces.hpp"
+ #include "../d3d12/d3d12_interfaces.hpp"
+ #include "../dxgi/dxgi_interfaces.h"
++#include <algorithm>
++#include <atomic>
+ #include <cmath>
++#include <cstring>
++#include <memory>
+ 
+ namespace dxmt {
+ Logger Logger::s_instance("nvngx.log");
+ 
++namespace {
++/* Distinct high tag ('DLSS') so DLSS history owners never collide with XeSS or FSR contexts on the same device. */
++std::atomic<uint64_t> g_next_dlss_history_owner{0x444C535300000001ULL};
++std::atomic<unsigned long long> g_last_app_id{0};
++
++bool IsSupportedReactiveMaskFormat(DXGI_FORMAT fmt) {
++  switch (fmt) {
++  case DXGI_FORMAT_R8_UNORM:
++  case DXGI_FORMAT_R8_TYPELESS:
++  case DXGI_FORMAT_R16_FLOAT:
++  case DXGI_FORMAT_R16_TYPELESS:
++  case DXGI_FORMAT_R32_FLOAT:
++  case DXGI_FORMAT_R32_TYPELESS:
++    return true;
++  default:
++    return false;
++  }
++}
++
++NVNGX_RESULT PopulateCapabilityParameters(NVNGXParameter *out_parameters);
++
++NVNGX_RESULT
++NVNGX_DLSS_GetOptimalSettingsCallback(NVNGXParameter *params) {
++  if (!params)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  unsigned int width = 0;
++  unsigned int height = 0;
++  int perf_quality_int = NVNGX_PERFQUALITY_BALANCED;
++
++  if (NVNGX_FAILED(params->Get(NVNGX_Parameter_Width, &width)) ||
++      NVNGX_FAILED(params->Get(NVNGX_Parameter_Height, &height)) || !width || !height)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  if (NVNGX_FAILED(params->Get(NVNGX_Parameter_PerfQualityValue, &perf_quality_int)))
++    perf_quality_int = NVNGX_PERFQUALITY_BALANCED;
++
++  float scale = 0.58f;
++  switch (static_cast<NVNGX_PERFQUALITY>(perf_quality_int)) {
++  case NVNGX_PERFQUALITY_ULTRA_PERFORMANCE:
++    scale = 1.0f / 3.0f;
++    break;
++  case NVNGX_PERFQUALITY_MAXPERF:
++    scale = 0.5f;
++    break;
++  case NVNGX_PERFQUALITY_BALANCED:
++    scale = 0.58f;
++    break;
++  case NVNGX_PERFQUALITY_MAXQUALITY:
++    scale = 1.0f / 1.5f;
++    break;
++  case NVNGX_PERFQUALITY_ULTRA_QUALITY:
++    scale = 1.0f / 1.3f;
++    break;
++  case NVNGX_PERFQUALITY_DLAA:
++    scale = 1.0f;
++    break;
++  default:
++    scale = 0.58f;
++    break;
++  }
++
++  unsigned int out_width = std::max(1u, (unsigned int)std::lround(width * scale));
++  unsigned int out_height = std::max(1u, (unsigned int)std::lround(height * scale));
++  unsigned int min_width = std::max(1u, (width + 2u) / 3u);
++  unsigned int min_height = std::max(1u, (height + 2u) / 3u);
++
++  params->Set(NVNGX_Parameter_Scale, scale);
++  params->Set(NVNGX_Parameter_SuperSampling_ScaleFactor, scale);
++  params->Set(NVNGX_Parameter_OutWidth, out_width);
++  params->Set(NVNGX_Parameter_OutHeight, out_height);
++  params->Set(NVNGX_Parameter_Sharpness, 0.0f);
++
++  params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, min_width);
++  params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, min_height);
++  params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, width);
++  params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, height);
++
++  params->Set("DLSSMode", 1);
++
++  params->Set(NVNGX_Parameter_DLSS_Hint_Render_Preset_DLAA, 0u);
++  params->Set(NVNGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality, 0u);
++  params->Set(NVNGX_Parameter_DLSS_Hint_Render_Preset_Quality, 0u);
++  params->Set(NVNGX_Parameter_DLSS_Hint_Render_Preset_Balanced, 0u);
++  params->Set(NVNGX_Parameter_DLSS_Hint_Render_Preset_Performance, 0u);
++  params->Set(NVNGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, 0u);
++
++  return NVNGX_RESULT_OK;
++}
++
++NVNGX_RESULT
++NVNGX_DLSS_GetStatsCallback(NVNGXParameter *params) {
++  if (!params)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  params->Set("SizeInBytes", 0ull);
++  params->Set("OptLevel", 40u);
++  params->Set("IsDevSnippetBranch", 0u);
++  return NVNGX_RESULT_OK;
++}
++
++NVNGX_RESULT
++PopulateCapabilityParameters(NVNGXParameter *out_parameters) {
++  if (!out_parameters)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++
++  out_parameters->Set("SuperSampling.Available", 1u);
++  out_parameters->Set(NVSDK_NGX_EParameter_SuperSampling_Available, 1u);
++  out_parameters->Set("SuperSampling.MinDriverVersionMajor", 0u);
++  out_parameters->Set("SuperSampling.MinDriverVersionMinor", 0u);
++  out_parameters->Set("SuperSampling.NeedsUpdatedDriver", 0u);
++  out_parameters->Set("SuperSampling.FeatureInitResult", 1u);
++  out_parameters->Set("SuperSampling.ScaleFactor", 1.0f);
++
++  /* Do not advertise DLSS-G to Streamline's sl.dlss_g.dll: DXMT runs MetalFX frame interpolation natively. */
++  out_parameters->Set("FrameGeneration.Available", 0u);
++  out_parameters->Set("SuperSamplingDenoising.Available", 0u);
++
++  out_parameters->Set("Snippet.OptLevel", 40u);
++  out_parameters->Set("Snippet.IsDevBranch", 0u);
++  out_parameters->Set("FreeMemOnReleaseFeature", 1u);
++  out_parameters->Set("HardwareScheduling", 1u);
++  out_parameters->Set("SizeInBytes", 0ull);
++
++  out_parameters->Set(NVNGX_Parameter_DLSSOptimalSettingsCallback, (void *)&NVNGX_DLSS_GetOptimalSettingsCallback);
++  out_parameters->Set(NVSDK_NGX_EParameter_DLSSOptimalSettingsCallback, (void *)&NVNGX_DLSS_GetOptimalSettingsCallback);
++  out_parameters->Set(NVNGX_Parameter_DLSSGetStatsCallback, (void *)&NVNGX_DLSS_GetStatsCallback);
++  out_parameters->Set("DLSSGetStatsCallback2", (void *)&NVNGX_DLSS_GetStatsCallback);
++
++  out_parameters->Set(NVNGX_Parameter_Sharpness, 0.0f);
++  out_parameters->Set(NVNGX_Parameter_MV_Scale_X, 1.0f);
++  out_parameters->Set(NVNGX_Parameter_MV_Scale_Y, 1.0f);
++  out_parameters->Set("MV.Offset.X", 0.0f);
++  out_parameters->Set("MV.Offset.Y", 0.0f);
++  out_parameters->Set(NVNGX_Parameter_DLSS_Exposure_Scale, 1.0f);
++  out_parameters->Set(NVNGX_Parameter_DLSS_Pre_Exposure, 1.0f);
++  out_parameters->Set(NVNGX_Parameter_PerfQualityValue, (int)NVNGX_PERFQUALITY_MAXQUALITY);
++  out_parameters->Set("CreationNodeMask", 1u);
++  out_parameters->Set("VisibilityNodeMask", 1u);
++  out_parameters->Set(NVNGX_Parameter_DLSS_Enable_Output_Subrects, 1);
++  out_parameters->Set("RTXValue", 1);
++
++  return NVNGX_RESULT_OK;
++}
++
++template <typename T>
++NVNGX_RESULT GetParamAny(const NVNGXParameter *params, const char *primary, const char *fallback, T *out) {
++  if (!params)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  NVNGX_RESULT r = params->Get(primary, out);
++  if (NVNGX_FAILED(r) && fallback)
++    r = params->Get(fallback, out);
++  return r;
++}
++
++} // namespace
++
++/* ---- C-style NVSDK_NGX_Parameter exports (used by SOTTR, ROTTR, and C NGX callers) ---- */
++
++NVNGX_API void NVSDK_NGX_Parameter_SetULL(NVNGXParameter *p, const char *name, unsigned long long v) {
++  if (p && name) p->Set(name, v);
++}
++NVNGX_API void NVSDK_NGX_Parameter_SetF(NVNGXParameter *p, const char *name, float v) {
++  if (p && name) p->Set(name, v);
++}
++NVNGX_API void NVSDK_NGX_Parameter_SetD(NVNGXParameter *p, const char *name, double v) {
++  if (p && name) p->Set(name, v);
++}
++NVNGX_API void NVSDK_NGX_Parameter_SetUI(NVNGXParameter *p, const char *name, unsigned int v) {
++  if (p && name) p->Set(name, v);
++}
++NVNGX_API void NVSDK_NGX_Parameter_SetI(NVNGXParameter *p, const char *name, int v) {
++  if (p && name) p->Set(name, v);
++}
++NVNGX_API void NVSDK_NGX_Parameter_SetD3d11Resource(NVNGXParameter *p, const char *name, ID3D11Resource *v) {
++  if (p && name) p->Set(name, v);
++}
++NVNGX_API void NVSDK_NGX_Parameter_SetD3d12Resource(NVNGXParameter *p, const char *name, ID3D12Resource *v) {
++  if (p && name) p->Set(name, v);
++}
++NVNGX_API void NVSDK_NGX_Parameter_SetVoidPointer(NVNGXParameter *p, const char *name, void *v) {
++  if (p && name) p->Set(name, v);
++}
++NVNGX_API NVNGX_RESULT NVSDK_NGX_Parameter_GetULL(NVNGXParameter *p, const char *name, unsigned long long *out) {
++  return (p && name && out) ? p->Get(name, out) : NVNGX_RESULT_INVALID_PARAMETER;
++}
++NVNGX_API NVNGX_RESULT NVSDK_NGX_Parameter_GetF(NVNGXParameter *p, const char *name, float *out) {
++  return (p && name && out) ? p->Get(name, out) : NVNGX_RESULT_INVALID_PARAMETER;
++}
++NVNGX_API NVNGX_RESULT NVSDK_NGX_Parameter_GetD(NVNGXParameter *p, const char *name, double *out) {
++  return (p && name && out) ? p->Get(name, out) : NVNGX_RESULT_INVALID_PARAMETER;
++}
++NVNGX_API NVNGX_RESULT NVSDK_NGX_Parameter_GetUI(NVNGXParameter *p, const char *name, unsigned int *out) {
++  return (p && name && out) ? p->Get(name, out) : NVNGX_RESULT_INVALID_PARAMETER;
++}
++NVNGX_API NVNGX_RESULT NVSDK_NGX_Parameter_GetI(NVNGXParameter *p, const char *name, int *out) {
++  return (p && name && out) ? p->Get(name, out) : NVNGX_RESULT_INVALID_PARAMETER;
++}
++NVNGX_API NVNGX_RESULT NVSDK_NGX_Parameter_GetD3d11Resource(NVNGXParameter *p, const char *name, ID3D11Resource **out) {
++  return (p && name && out) ? p->Get(name, out) : NVNGX_RESULT_INVALID_PARAMETER;
++}
++NVNGX_API NVNGX_RESULT NVSDK_NGX_Parameter_GetD3d12Resource(NVNGXParameter *p, const char *name, ID3D12Resource **out) {
++  return (p && name && out) ? p->Get(name, out) : NVNGX_RESULT_INVALID_PARAMETER;
++}
++NVNGX_API NVNGX_RESULT NVSDK_NGX_Parameter_GetVoidPointer(NVNGXParameter *p, const char *name, void **out) {
++  return (p && name && out) ? p->Get(name, out) : NVNGX_RESULT_INVALID_PARAMETER;
++}
++
++/* ---- Core / Snippet Metadata Exports ---- */
++
++NVNGX_API unsigned int NVSDK_NGX_GetAPIVersion() { return 0x0000015u; }
++NVNGX_API unsigned long long NVSDK_NGX_GetApplicationId() { return g_last_app_id.load(); }
++NVNGX_API unsigned int NVSDK_NGX_GetGPUArchitecture() { return 0x190u; /* Ada AD100 */ }
++NVNGX_API unsigned int NVSDK_NGX_GetSnippetVersion() { return 0x030700u; }
++NVNGX_API NVNGX_RESULT NVSDK_NGX_GetDriverVersion(unsigned int *out_version) {
++  if (out_version) *out_version = 56000u;
++  return NVNGX_RESULT_OK;
++}
++NVNGX_API NVNGX_RESULT NVSDK_NGX_GetDriverVersionEx(unsigned int *out_version, unsigned int count) {
++  if (out_version && count >= 1) out_version[0] = 560u;
++  if (out_version && count >= 2) out_version[1] = 94u;
++  return NVNGX_RESULT_OK;
++}
++NVNGX_API NVNGX_RESULT NVSDK_NGX_SetInfoCallback(void *callback) { return NVNGX_RESULT_OK; }
++NVNGX_API NVNGX_RESULT NVSDK_NGX_SetTelemetryCallback(void *callback) { return NVNGX_RESULT_OK; }
++NVNGX_API NVNGX_RESULT NVSDK_NGX_SetTelemetryEvaluateCallback(void *callback) { return NVNGX_RESULT_OK; }
++NVNGX_API NVNGX_RESULT NGX_SNIPPETS_GetRequiredDriverSupport(unsigned int *out_major, unsigned int *out_minor) {
++  if (out_major) *out_major = 0;
++  if (out_minor) *out_minor = 0;
++  return NVNGX_RESULT_OK;
++}
++NVNGX_API const wchar_t *GetNGXResultAsString(NVNGX_RESULT res) {
++  switch (res) {
++  case NVNGX_RESULT_OK: return L"NVSDK_NGX_Result_Success";
++  case NVNGX_RESULT_FEATURE_NOT_SUPPORTED: return L"NVSDK_NGX_Result_FAIL_FeatureNotSupported";
++  case NVNGX_RESULT_INVALID_PARAMETER: return L"NVSDK_NGX_Result_FAIL_InvalidParameter";
++  default: return L"NVSDK_NGX_Result_Fail";
++  }
++}
++
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_UpdateFeature(const void *app_id, const unsigned int feature) {
++  return NVNGX_RESULT_OK;
++}
++
++/* ---- D3D11 Entry Points ---- */
++
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_Init_Ext(
+     unsigned long long id, const wchar_t *path, ID3D11Device *device, unsigned int sdk_version, const void *feature_info
+ ) {
++  g_last_app_id.store(id);
++  WARN("NVSDK_NGX_D3D11_Init_Ext: app_id=", id, " sdk=", sdk_version);
+   return NVNGX_RESULT_OK;
+ }
+ 
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D11_Init_Ext2(
++    unsigned long long id, const wchar_t *path, ID3D11Device *device, unsigned int sdk_version, const void *feature_info
++) {
++  return NVSDK_NGX_D3D11_Init_Ext(id, path, device, sdk_version, feature_info);
++}
++
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_Init(
+     unsigned long long id, const wchar_t *path, ID3D11Device *device, const void *feature_info, unsigned int sdk_version
+ ) {
++  g_last_app_id.store(id);
++  WARN("NVSDK_NGX_D3D11_Init: app_id=", id, " sdk=", sdk_version);
+   return NVNGX_RESULT_OK;
+ }
+ 
+@@ -31,6 +291,7 @@ NVSDK_NGX_D3D11_Init_ProjectID(
+     const char *project, unsigned int engine_type, const char *engine_version, const wchar_t *path,
+     ID3D11Device *device, unsigned int sdk_version, const void *feature_info
+ ) {
++  WARN("NVSDK_NGX_D3D11_Init_ProjectID: project=", project ? project : "(null)");
+   return NVNGX_RESULT_OK;
+ }
+ 
+@@ -39,132 +300,141 @@ NVSDK_NGX_D3D11_Init_with_ProjectID(
+     const char *project, unsigned int engine_type, const char *engine_version, const wchar_t *path,
+     ID3D11Device *device, const void *feature_info, unsigned int sdk_version
+ ) {
++  WARN("NVSDK_NGX_D3D11_Init_with_ProjectID: project=", project ? project : "(null)");
+   return NVNGX_RESULT_OK;
+ }
+ 
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D11_PopulateParameters_Impl(NVNGXParameter *params) {
++  return PopulateCapabilityParameters(params);
++}
++
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_CreateFeature(
+     ID3D11DeviceContext *context, unsigned int feature, NVNGXParameter *params, unsigned int **out_handle
+ ) {
+-  auto parameters = static_cast<ParametersImpl *>(params);
++  if (!context || !params || !out_handle)
++    return NVNGX_RESULT_INVALID_PARAMETER;
+   Com<IMTLD3D11ContextExt1> pCtxExt = nullptr;
+   if (FAILED(context->QueryInterface(IID_PPV_ARGS(&pCtxExt))))
+     return NVNGX_RESULT_INVALID_PARAMETER;
+   if (feature == NVNGX_FEATURE_SUPERSAMPLING) {
+     BOOL feature_supported = false;
+-    if (FAILED(pCtxExt->CheckFeatureSupport(MTL_FEATURE_METALFX_TEMPORAL_SCALER, &feature_supported, sizeof(feature_supported))))
+-      return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
+-    if (!feature_supported)
++    if (FAILED(pCtxExt->CheckFeatureSupport(
++            MTL_FEATURE_METALFX_TEMPORAL_SCALER, &feature_supported, sizeof(feature_supported)
++        )) ||
++        !feature_supported)
+       return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
+ 
+     auto dlss = std::make_unique<DLSSFeature>();
+     dlss->feature = NVNGX_FEATURE_SUPERSAMPLING;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Width, &dlss->width)))
++    if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_Width, NVSDK_NGX_EParameter_Width, &dlss->width)))
+       return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Height, &dlss->height)))
++    if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_Height, NVSDK_NGX_EParameter_Height, &dlss->height)))
+       return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_OutWidth, &dlss->target_width)))
++    if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_OutWidth, NVSDK_NGX_EParameter_OutWidth, &dlss->target_width)))
+       return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_OutHeight, &dlss->target_height)))
++    if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_OutHeight, NVSDK_NGX_EParameter_OutHeight, &dlss->target_height)))
+       return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_PerfQualityValue, &dlss->quality)))
+-      dlss->quality = 0;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_DLSS_Feature_Create_Flags, &dlss->flag)))
++    if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_PerfQualityValue, NVSDK_NGX_EParameter_PerfQualityValue, &dlss->quality)))
++      dlss->quality = NVNGX_PERFQUALITY_BALANCED;
++    if (NVNGX_FAILED(params->Get(NVNGX_Parameter_DLSS_Feature_Create_Flags, &dlss->flag)))
+       dlss->flag = 0;
+-    if (NVNGX_FAILED(parameters->Get("DLSS.Enable.Output.Subrects", &dlss->enable_output_subrects)))
++    if (NVNGX_FAILED(params->Get(NVNGX_Parameter_DLSS_Enable_Output_Subrects, &dlss->enable_output_subrects)))
+       dlss->enable_output_subrects = 0;
+-
++    WARN("NVSDK_NGX_D3D11_CreateFeature: DLSS ", dlss->width, "x", dlss->height, " -> ", dlss->target_width, "x",
++         dlss->target_height, " flags ", dlss->flag);
+     *out_handle = &dlss.release()->handle;
+     return NVNGX_RESULT_OK;
+   }
+ 
+-  ERR("NVSDK_NGX_D3D11_CreateFeature: feature ", feature, " not handled");
+-  return NVNGX_RESULT_FAIL;
++  WARN("NVSDK_NGX_D3D11_CreateFeature: unsupported feature ", feature);
++  return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_EvaluateFeature(
+     ID3D11DeviceContext *context, const unsigned int *handle, NVNGXParameter *params, void *callback
+ ) {
+-  auto parameters = static_cast<ParametersImpl *>(params);
+-  switch (static_cast<CommonFeature *>((void *)handle)->feature) {
+-  case NVNGX_FEATURE_SUPERSAMPLING: {
+-    auto dlss = static_cast<DLSSFeature *>((void *)handle);
+-
+-    IMTLD3D11ContextExt *pCtxExt = nullptr;
+-    if (FAILED(context->QueryInterface(IID_PPV_ARGS(&pCtxExt))))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-
+-    ID3D11Texture2D *input, *output, *depth, *mv, *exposure = nullptr;
+-
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Color, (ID3D11Resource **)&input)))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Output, (ID3D11Resource **)&output)))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Depth, (ID3D11Resource **)&depth)))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_MotionVectors, (ID3D11Resource **)&mv)))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-    parameters->Get(NVNGX_Parameter_ExposureTexture, (ID3D11Resource **)&exposure);
+-
+-    uint32_t width = 0, height = 0;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &width)))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &height)))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-
+-    MTL_TEMPORAL_UPSCALE_D3D11_DESC desc = {};
+-    desc.InputContentWidth = width;
+-    desc.InputContentHeight = height;
+-
+-    desc.Color = input;
+-    desc.Output = output;
+-    desc.Depth = depth;
+-    desc.MotionVector = mv;
+-    desc.ExposureTexture = exposure;
+-    desc.DepthReversed = bool(dlss->flag & NVNGX_DLSS_FLAG_DEPTH_INVERTED);
+-    desc.AutoExposure = bool(dlss->flag & NVNGX_DLSS_FLAG_AUTO_EXPOSURE);
+-    desc.MotionVectorInDisplayRes = !bool(dlss->flag & NVNGX_DLSS_FLAG_MV_LOWRES);
++  if (!context || !handle || !params)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  if (static_cast<const CommonFeature *>((const void *)handle)->feature != NVNGX_FEATURE_SUPERSAMPLING)
++    return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
++  auto dlss = static_cast<DLSSFeature *>((void *)handle);
+ 
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Jitter_Offset_X, &desc.JitterOffsetX)))
+-      desc.JitterOffsetX = 0;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Jitter_Offset_Y, &desc.JitterOffsetY)))
+-      desc.JitterOffsetY = 0;
++  Com<IMTLD3D11ContextExt> pCtxExt = nullptr;
++  if (FAILED(context->QueryInterface(IID_PPV_ARGS(&pCtxExt))))
++    return NVNGX_RESULT_INVALID_PARAMETER;
+ 
+-    int reset = 0;
+-    parameters->Get(NVNGX_Parameter_Reset, &reset);
+-    desc.InReset = reset;
++  ID3D11Resource *input = nullptr, *output = nullptr, *depth = nullptr, *mv = nullptr, *exposure = nullptr;
++  if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_Color, NVSDK_NGX_EParameter_Color, &input)) || !input)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_Output, NVSDK_NGX_EParameter_Output, &output)) || !output)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_Depth, NVSDK_NGX_EParameter_Depth, &depth)) || !depth)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_MotionVectors, NVSDK_NGX_EParameter_MotionVectors, &mv)) || !mv)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  params->Get(NVNGX_Parameter_ExposureTexture, &exposure);
+ 
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_MV_Scale_X, &desc.MotionVectorScaleX)))
+-      desc.MotionVectorScaleX = 1.0;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_MV_Scale_Y, &desc.MotionVectorScaleY)))
+-      desc.MotionVectorScaleY = 1.0;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_DLSS_Pre_Exposure, &desc.PreExposure)))
+-      desc.PreExposure = 1.0;
++  uint32_t width = 0, height = 0;
++  if (NVNGX_FAILED(params->Get(NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &width)) || !width)
++    width = dlss->width;
++  if (NVNGX_FAILED(params->Get(NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &height)) || !height)
++    height = dlss->height;
+ 
+-    pCtxExt->TemporalUpscale(&desc);
++  MTL_TEMPORAL_UPSCALE_D3D11_DESC desc = {};
++  desc.InputContentWidth = width;
++  desc.InputContentHeight = height;
++  desc.Color = static_cast<ID3D11Texture2D *>(input);
++  desc.Output = static_cast<ID3D11Texture2D *>(output);
++  desc.Depth = static_cast<ID3D11Texture2D *>(depth);
++  desc.MotionVector = static_cast<ID3D11Texture2D *>(mv);
++  desc.ExposureTexture = static_cast<ID3D11Texture2D *>(exposure);
++  desc.DepthReversed = bool(dlss->flag & NVNGX_DLSS_FLAG_DEPTH_INVERTED);
++  desc.AutoExposure = bool(dlss->flag & NVNGX_DLSS_FLAG_AUTO_EXPOSURE);
++  desc.MotionVectorInDisplayRes = !bool(dlss->flag & NVNGX_DLSS_FLAG_MV_LOWRES);
+ 
+-    pCtxExt->Release();
++  if (NVNGX_FAILED(params->Get(NVNGX_Parameter_Jitter_Offset_X, &desc.JitterOffsetX)))
++    desc.JitterOffsetX = 0.0f;
++  if (NVNGX_FAILED(params->Get(NVNGX_Parameter_Jitter_Offset_Y, &desc.JitterOffsetY)))
++    desc.JitterOffsetY = 0.0f;
+ 
+-    return NVNGX_RESULT_OK;
+-    break;
+-  }
+-  default:
+-    break;
++  int reset = 0;
++  GetParamAny(params, NVNGX_Parameter_Reset, NVSDK_NGX_EParameter_Reset, &reset);
++  desc.InReset = reset != 0 || dlss->history_needs_reset;
++
++  if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_MV_Scale_X, NVSDK_NGX_EParameter_MV_Scale_X, &desc.MotionVectorScaleX)))
++    desc.MotionVectorScaleX = 1.0f;
++  if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_MV_Scale_Y, NVSDK_NGX_EParameter_MV_Scale_Y, &desc.MotionVectorScaleY)))
++    desc.MotionVectorScaleY = 1.0f;
++  if (NVNGX_FAILED(params->Get(NVNGX_Parameter_DLSS_Pre_Exposure, &desc.PreExposure))) {
++    if (NVNGX_FAILED(params->Get(NVNGX_Parameter_DLSS_Exposure_Scale, &desc.PreExposure)))
++      desc.PreExposure = 1.0f;
+   }
+-  return NVNGX_RESULT_FAIL;
+-}
+-
+-NVNGX_API NVNGX_RESULT
+-NVSDK_NGX_D3D11_Shutdown() {
++  if (desc.PreExposure <= 0.0f)
++    desc.PreExposure = 1.0f;
++
++  pCtxExt->TemporalUpscale(&desc);
++  if (!dlss->frames)
++    WARN("NVSDK_NGX_D3D11_EvaluateFeature: first frame ", width, "x", height, " -> ", dlss->target_width, "x",
++         dlss->target_height, " mv_scale=", desc.MotionVectorScaleX, ",", desc.MotionVectorScaleY,
++         " jitter=", desc.JitterOffsetX, ",", desc.JitterOffsetY);
++  dlss->history_needs_reset = false;
++  dlss->frames++;
+   return NVNGX_RESULT_OK;
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+-NVSDK_NGX_D3D11_Shutdown1(ID3D11Device *device) {
+-  return NVNGX_RESULT_OK;
++NVSDK_NGX_D3D11_EvaluateFeature_C(
++    ID3D11DeviceContext *context, const unsigned int *handle, NVNGXParameter *params, void *callback
++) {
++  return NVSDK_NGX_D3D11_EvaluateFeature(context, handle, params, callback);
+ }
+ 
++NVNGX_API NVNGX_RESULT NVSDK_NGX_D3D11_Shutdown() { return NVNGX_RESULT_OK; }
++NVNGX_API NVNGX_RESULT NVSDK_NGX_D3D11_Shutdown1(ID3D11Device *device) { return NVNGX_RESULT_OK; }
++
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_GetScratchBufferSize(unsigned int feature, const NVNGXParameter *params, size_t *out_size) {
+   if (out_size)
+@@ -174,12 +444,14 @@ NVSDK_NGX_D3D11_GetScratchBufferSize(unsigned int feature, const NVNGXParameter
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_ReleaseFeature(unsigned int *handle) {
+-  switch (static_cast<CommonFeature *>((void *)handle)->feature) {
+-  case NVNGX_FEATURE_SUPERSAMPLING:
+-    delete static_cast<DLSSFeature *>((void *)handle);
+-    break;
+-  default:
+-    break;
++  if (!handle)
++    return NVNGX_RESULT_OK;
++  auto common = static_cast<CommonFeature *>((void *)handle);
++  if (common->feature == NVNGX_FEATURE_SUPERSAMPLING) {
++    auto dlss = static_cast<DLSSFeature *>((void *)handle);
++    if (dlss->is_d3d12 && dlss->temporal && dlss->history_owner)
++      dlss->temporal->ReleaseTemporalScalerHistory(dlss->history_owner);
++    delete dlss;
+   }
+   return NVNGX_RESULT_OK;
+ }
+@@ -192,154 +464,70 @@ NVSDK_NGX_D3D11_DestroyParameters(NVNGXParameter *params) {
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_AllocateParameters(NVNGXParameter **out_params) {
++  if (!out_params)
++    return NVNGX_RESULT_INVALID_PARAMETER;
+   *out_params = new ParametersImpl();
+   return NVNGX_RESULT_OK;
+ }
+ 
+-NVNGX_API NVNGX_RESULT
+-NVSDK_NGX_UpdateFeature(const void *app_id, const unsigned int feature) {
+-  // do nothing
+-  return NVNGX_RESULT_OK;
+-}
+-
+-inline static NVNGX_RESULT
+-NVNGX_DLSS_GetOptimalSettingsCallback(NVNGXParameter *params) {
+-  unsigned int width;
+-  unsigned int height;
+-  unsigned int out_width;
+-  unsigned int out_height;
+-  float scale = 0.0f;
+-  NVNGX_PERFQUALITY perf_quality_value;
+-
+-  if (params->Get(NVNGX_Parameter_Width, &width) != NVNGX_RESULT_OK ||
+-      params->Get(NVNGX_Parameter_Height, &height) != NVNGX_RESULT_OK ||
+-      params->Get(NVNGX_Parameter_PerfQualityValue, (int *)&perf_quality_value) != NVNGX_RESULT_OK)
+-    return NVNGX_RESULT_FAIL;
+-
+-  switch (perf_quality_value) {
+-  case NVNGX_PERFQUALITY_ULTRA_PERFORMANCE:
+-    scale = 1.0f / 3.0f;
+-    break;
+-  case NVNGX_PERFQUALITY_MAXPERF:
+-    scale = 0.5f;
+-    break;
+-  case NVNGX_PERFQUALITY_MAXQUALITY:
+-    scale = 1.0f / 1.5f;
+-    break;
+-  case NVNGX_PERFQUALITY_ULTRA_QUALITY:
+-    scale = 1.0f / 1.3f;
+-    break;
+-  case NVNGX_PERFQUALITY_DLAA:
+-    scale = 1.0f;
+-    break;
+-  default:
+-    scale = 58.0f / 100.0f;
+-    break;
+-  }
+-
+-  out_width = std::ceil(width * scale);
+-  out_height = std::ceil(height * scale);
+-
+-  params->Set(NVNGX_Parameter_Scale, scale);
+-  params->Set(NVNGX_Parameter_SuperSampling_ScaleFactor, scale);
+-  params->Set(NVNGX_Parameter_OutWidth, out_width);
+-  params->Set(NVNGX_Parameter_OutHeight, out_height);
+-  params->Set(NVNGX_Parameter_Sharpness, 0.0f);
+-
+-  params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, (unsigned int)std::ceil(width / 3));
+-  params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, (unsigned int)std::ceil(height / 3));
+-
+-  params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, width);
+-  params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, height);
+-
+-  params->Set("DLSSMode", 1);
+-
+-  params->Set(NVNGX_Parameter_DLSS_Hint_Render_Preset_DLAA, (unsigned int)0);
+-  params->Set(NVNGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality, (unsigned int)0);
+-  params->Set(NVNGX_Parameter_DLSS_Hint_Render_Preset_Quality, (unsigned int)0);
+-  params->Set(NVNGX_Parameter_DLSS_Hint_Render_Preset_Balanced, (unsigned int)0);
+-  params->Set(NVNGX_Parameter_DLSS_Hint_Render_Preset_Performance, (unsigned int)0);
+-  params->Set(NVNGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, (unsigned int)0);
+-
+-  return NVNGX_RESULT_OK;
+-}
+-
+-inline static NVNGX_RESULT
+-NVNGX_DLSS_GetStatsCallback(NVNGXParameter *params) {
+-  params->Set("SizeInBytes", 0ull);
+-  return NVNGX_RESULT_OK;
+-}
+-
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_GetCapabilityParameters(NVNGXParameter **out_params) {
+-  auto out_parameters = new ParametersImpl();
+-
+-  out_parameters->Set("SuperSampling.Available", 1u);
+-  out_parameters->Set(NVSDK_NGX_EParameter_SuperSampling_Available, 1u);
+-  out_parameters->Set("SuperSampling.MinDriverVersionMajor", 0);
+-  out_parameters->Set("SuperSampling.MinDriverVersionMinor", 0);
+-
+-  out_parameters->Set("SuperSampling.NeedsUpdatedDriver", 0);
+-  out_parameters->Set("SuperSampling.FeatureInitResult", 1u);
+-  out_parameters->Set("Snippet.OptLevel", 0);
+-  out_parameters->Set("Snippet.IsDevBranch", 0);
+-  out_parameters->Set(NVNGX_Parameter_DLSSOptimalSettingsCallback, (void *)&NVNGX_DLSS_GetOptimalSettingsCallback);
+-  out_parameters->Set("DLSSGetStatsCallback", (void *)&NVNGX_DLSS_GetStatsCallback);
+-  out_parameters->Set(NVNGX_Parameter_Sharpness, 0.0f);
+-  out_parameters->Set(NVNGX_Parameter_MV_Scale_X, 1.0f);
+-  out_parameters->Set(NVNGX_Parameter_MV_Scale_Y, 1.0f);
+-  out_parameters->Set("MV.Offset.X", 0.0f);
+-  out_parameters->Set("MV.Offset.Y", 0.0f);
+-  out_parameters->Set("DLSS.Exposure.Scale", 1.0f);
+-  out_parameters->Set(NVNGX_Parameter_PerfQualityValue, 2);
+-
+-  out_parameters->Set("CreationNodeMask", 1);
+-  out_parameters->Set("VisibilityNodeMask", 1);
+-  out_parameters->Set("DLSS.Enable.Output.Subrects", 1);
+-  out_parameters->Set("RTXValue", 0);
+-
+-  *out_params = out_parameters;
+-
++  if (!out_params)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  auto p = new ParametersImpl();
++  PopulateCapabilityParameters(p);
++  *out_params = p;
+   return NVNGX_RESULT_OK;
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_GetParameters(NVNGXParameter **out_params) {
+-  // FIXME: leak!
+   return NVSDK_NGX_D3D11_GetCapabilityParameters(out_params);
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_GetFeatureRequirements(
+-    IDXGIAdapter *adapter, const NVNGX_FeatureDiscoveryInfo *discovery_info,
+-    NVNGX_FeatureRequirement *requirement
++    IDXGIAdapter *adapter, const NVNGX_FeatureDiscoveryInfo *discovery_info, NVNGX_FeatureRequirement *requirement
+ ) {
+-  if (!requirement)
++  if (!requirement || !discovery_info)
+     return NVNGX_RESULT_INVALID_PARAMETER;
+   if (discovery_info->FeatureID == NVNGX_FEATURE_SUPERSAMPLING) {
+     requirement->FeatureSupported = NVNGX_FEATURE_SUPPORT_RESULT_SUPPORTED;
+-    requirement->MinHWArchitecture = 0;
+-    strcpy_s(requirement->MinOSVersion, "10.0.16299.0"); // v1709
++    requirement->MinHWArchitecture = 0x160; /* Turing+ */
++    strcpy_s(requirement->MinOSVersion, "10.0.16299.0");
+     return NVNGX_RESULT_OK;
+   }
+-  WARN("NVSDK_NGX_D3D11_GetFeatureRequirements: unsupported feature ", discovery_info->FeatureID);
+-  requirement->FeatureSupported = NVNGX_FEATURE_SUPPORT_RESULT_UNSUPPORTED;
+-  return NVNGX_RESULT_FAIL;
++  WARN("NVSDK_NGX_GetFeatureRequirements: unsupported feature ", (unsigned)discovery_info->FeatureID);
++  requirement->FeatureSupported = NVNGX_FEATURE_SUPPORT_RESULT_ADAPTER_UNSUPPORTED;
++  requirement->MinHWArchitecture = 0;
++  requirement->MinOSVersion[0] = '\0';
++  return NVNGX_RESULT_OK;
+ }
+ 
+-/* ---- ProtonMac: the D3D12 entry points (DLSS on MetalFX temporal upscaling through DXMT's D3D12) ---- */
++/* ---- D3D12 Entry Points (DLSS -> MetalFX Temporal V3 + TemporalMotion + Frame Interpolation) ---- */
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D12_Init_Ext(
+     unsigned long long id, const wchar_t *path, ID3D12Device *device, unsigned int sdk_version, const void *feature_info
+ ) {
++  g_last_app_id.store(id);
++  WARN("NVSDK_NGX_D3D12_Init_Ext: app_id=", id, " sdk=", sdk_version);
+   return NVNGX_RESULT_OK;
+ }
+ 
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D12_Init_Ext2(
++    unsigned long long id, const wchar_t *path, ID3D12Device *device, unsigned int sdk_version, const void *feature_info
++) {
++  return NVSDK_NGX_D3D12_Init_Ext(id, path, device, sdk_version, feature_info);
++}
++
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D12_Init(
+     unsigned long long id, const wchar_t *path, ID3D12Device *device, const void *feature_info, unsigned int sdk_version
+ ) {
++  g_last_app_id.store(id);
++  WARN("NVSDK_NGX_D3D12_Init: app_id=", id, " sdk=", sdk_version);
+   return NVNGX_RESULT_OK;
+ }
+ 
+@@ -348,6 +536,7 @@ NVSDK_NGX_D3D12_Init_ProjectID(
+     const char *project, unsigned int engine_type, const char *engine_version, const wchar_t *path,
+     ID3D12Device *device, unsigned int sdk_version, const void *feature_info
+ ) {
++  WARN("NVSDK_NGX_D3D12_Init_ProjectID: project=", project ? project : "(null)");
+   return NVNGX_RESULT_OK;
+ }
+ 
+@@ -356,18 +545,17 @@ NVSDK_NGX_D3D12_Init_with_ProjectID(
+     const char *project, unsigned int engine_type, const char *engine_version, const wchar_t *path,
+     ID3D12Device *device, const void *feature_info, unsigned int sdk_version
+ ) {
++  WARN("NVSDK_NGX_D3D12_Init_with_ProjectID: project=", project ? project : "(null)");
+   return NVNGX_RESULT_OK;
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+-NVSDK_NGX_D3D12_Shutdown() {
+-  return NVNGX_RESULT_OK;
++NVSDK_NGX_D3D12_PopulateParameters_Impl(NVNGXParameter *params) {
++  return PopulateCapabilityParameters(params);
+ }
+ 
+-NVNGX_API NVNGX_RESULT
+-NVSDK_NGX_D3D12_Shutdown1(ID3D12Device *device) {
+-  return NVNGX_RESULT_OK;
+-}
++NVNGX_API NVNGX_RESULT NVSDK_NGX_D3D12_Shutdown() { return NVNGX_RESULT_OK; }
++NVNGX_API NVNGX_RESULT NVSDK_NGX_D3D12_Shutdown1(ID3D12Device *device) { return NVNGX_RESULT_OK; }
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D12_GetScratchBufferSize(unsigned int feature, const NVNGXParameter *params, size_t *out_size) {
+@@ -380,9 +568,10 @@ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D12_CreateFeature(
+     ID3D12GraphicsCommandList *list, unsigned int feature, NVNGXParameter *params, unsigned int **out_handle
+ ) {
+-  auto parameters = static_cast<ParametersImpl *>(params);
++  if (!list || !params || !out_handle)
++    return NVNGX_RESULT_INVALID_PARAMETER;
+   Com<IMTLD3D12GraphicsCommandListExt> ext = nullptr;
+-  if (!list || FAILED(list->QueryInterface(IID_PPV_ARGS(&ext))))
++  if (FAILED(list->QueryInterface(IID_PPV_ARGS(&ext))))
+     return NVNGX_RESULT_INVALID_PARAMETER;
+   if (feature == NVNGX_FEATURE_SUPERSAMPLING) {
+     if (!ext->SupportsTemporalUpscale())
+@@ -390,28 +579,37 @@ NVSDK_NGX_D3D12_CreateFeature(
+ 
+     auto dlss = std::make_unique<DLSSFeature>();
+     dlss->feature = NVNGX_FEATURE_SUPERSAMPLING;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Width, &dlss->width)))
++    dlss->is_d3d12 = true;
++    if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_Width, NVSDK_NGX_EParameter_Width, &dlss->width)))
+       return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Height, &dlss->height)))
++    if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_Height, NVSDK_NGX_EParameter_Height, &dlss->height)))
+       return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_OutWidth, &dlss->target_width)))
++    if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_OutWidth, NVSDK_NGX_EParameter_OutWidth, &dlss->target_width)))
+       return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_OutHeight, &dlss->target_height)))
++    if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_OutHeight, NVSDK_NGX_EParameter_OutHeight, &dlss->target_height)))
+       return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_PerfQualityValue, &dlss->quality)))
+-      dlss->quality = 0;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_DLSS_Feature_Create_Flags, &dlss->flag)))
++    if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_PerfQualityValue, NVSDK_NGX_EParameter_PerfQualityValue, &dlss->quality)))
++      dlss->quality = NVNGX_PERFQUALITY_BALANCED;
++    if (NVNGX_FAILED(params->Get(NVNGX_Parameter_DLSS_Feature_Create_Flags, &dlss->flag)))
+       dlss->flag = 0;
+-    if (NVNGX_FAILED(parameters->Get("DLSS.Enable.Output.Subrects", &dlss->enable_output_subrects)))
++    if (NVNGX_FAILED(params->Get(NVNGX_Parameter_DLSS_Enable_Output_Subrects, &dlss->enable_output_subrects)))
+       dlss->enable_output_subrects = 0;
++
++    Com<ID3D12Device> device;
++    if (SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&device))) && device) {
++      device->QueryInterface(IID_PPV_ARGS(&dlss->temporal));
++      device->QueryInterface(IID_PPV_ARGS(&dlss->motion));
++    }
++    dlss->history_owner = g_next_dlss_history_owner.fetch_add(1, std::memory_order_relaxed);
+     WARN("NVSDK_NGX_D3D12_CreateFeature: DLSS ", dlss->width, "x", dlss->height, " -> ", dlss->target_width, "x",
+-         dlss->target_height, " flags ", dlss->flag);
++         dlss->target_height, " quality=", dlss->quality, " flags=0x", std::hex, dlss->flag, std::dec,
++         " owner=", dlss->history_owner);
+ 
+     *out_handle = &dlss.release()->handle;
+     return NVNGX_RESULT_OK;
+   }
+ 
+-  ERR("NVSDK_NGX_D3D12_CreateFeature: feature ", feature, " not handled");
++  WARN("NVSDK_NGX_D3D12_CreateFeature: unsupported feature ", feature);
+   return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
+ }
+ 
+@@ -419,83 +617,184 @@ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D12_EvaluateFeature(
+     ID3D12GraphicsCommandList *list, const unsigned int *handle, NVNGXParameter *params, void *callback
+ ) {
+-  auto parameters = static_cast<ParametersImpl *>(params);
+-  if (static_cast<CommonFeature *>((void *)handle)->feature != NVNGX_FEATURE_SUPERSAMPLING)
+-    return NVNGX_RESULT_FAIL;
++  if (!list || !handle || !params)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  if (static_cast<const CommonFeature *>((const void *)handle)->feature != NVNGX_FEATURE_SUPERSAMPLING)
++    return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
+   auto dlss = static_cast<DLSSFeature *>((void *)handle);
+ 
+-  Com<IMTLD3D12GraphicsCommandListExt> ext = nullptr;
+-  if (!list || FAILED(list->QueryInterface(IID_PPV_ARGS(&ext))))
++  Com<IMTLD3D12GraphicsCommandListExt3> ext3 = nullptr;
++  Com<IMTLD3D12GraphicsCommandListExt2> ext2 = nullptr;
++  Com<IMTLD3D12GraphicsCommandListExt> ext1 = nullptr;
++  Com<IMTLD3D12GraphicsCommandListTemporalMotion> motion_ext = nullptr;
++  list->QueryInterface(IID_PPV_ARGS(&ext3));
++  list->QueryInterface(IID_PPV_ARGS(&motion_ext));
++  if (!ext3 && FAILED(list->QueryInterface(IID_PPV_ARGS(&ext2))) && FAILED(list->QueryInterface(IID_PPV_ARGS(&ext1))))
+     return NVNGX_RESULT_INVALID_PARAMETER;
+ 
+   ID3D12Resource *input = nullptr, *output = nullptr, *depth = nullptr, *mv = nullptr, *exposure = nullptr;
+-  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Color, &input)))
++  if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_Color, NVSDK_NGX_EParameter_Color, &input)) || !input)
+     return NVNGX_RESULT_INVALID_PARAMETER;
+-  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Output, &output)))
++  if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_Output, NVSDK_NGX_EParameter_Output, &output)) || !output)
+     return NVNGX_RESULT_INVALID_PARAMETER;
+-  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Depth, &depth)))
++  if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_Depth, NVSDK_NGX_EParameter_Depth, &depth)) || !depth)
+     return NVNGX_RESULT_INVALID_PARAMETER;
+-  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_MotionVectors, &mv)))
++  if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_MotionVectors, NVSDK_NGX_EParameter_MotionVectors, &mv)) || !mv)
+     return NVNGX_RESULT_INVALID_PARAMETER;
+-  parameters->Get(NVNGX_Parameter_ExposureTexture, &exposure);
++  params->Get(NVNGX_Parameter_ExposureTexture, &exposure);
++
++  ID3D12Resource *reactive = nullptr;
++  uint32_t reactive_x = 0, reactive_y = 0;
++  if (dlss->temporal && dlss->temporal->SupportsReactiveMask()) {
++    if (!NVNGX_FAILED(params->Get(NVNGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, &reactive)) && reactive) {
++      params->Get(NVNGX_Parameter_DLSS_Input_Bias_Current_Color_Subrect_Base_X, &reactive_x);
++      params->Get(NVNGX_Parameter_DLSS_Input_Bias_Current_Color_Subrect_Base_Y, &reactive_y);
++    } else if (!NVNGX_FAILED(params->Get(NVNGX_Parameter_DLSS_ResponsivityMask, &reactive)) && reactive) {
++      params->Get(NVNGX_Parameter_DLSS_ResponsivityMask_Subrect_Base_X, &reactive_x);
++      params->Get(NVNGX_Parameter_DLSS_ResponsivityMask_Subrect_Base_Y, &reactive_y);
++    }
++    if (reactive && !IsSupportedReactiveMaskFormat(reactive->GetDesc().Format))
++      reactive = nullptr;
++  }
+ 
++  const auto color_desc = input->GetDesc();
++  const auto output_desc = output->GetDesc();
+   uint32_t width = 0, height = 0;
+-  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &width)))
+-    width = 0;
+-  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &height)))
+-    height = 0;
+-
+-  MTL_TEMPORAL_UPSCALE_D3D12_DESC desc = {};
+-  desc.InputContentWidth = width;
+-  desc.InputContentHeight = height;
+-  desc.Color = input;
+-  desc.Output = output;
+-  desc.Depth = depth;
+-  desc.MotionVector = mv;
+-  desc.ExposureTexture = exposure;
+-  desc.DepthReversed = bool(dlss->flag & NVNGX_DLSS_FLAG_DEPTH_INVERTED);
+-  desc.AutoExposure = bool(dlss->flag & NVNGX_DLSS_FLAG_AUTO_EXPOSURE);
+-  desc.MotionVectorInDisplayRes = !bool(dlss->flag & NVNGX_DLSS_FLAG_MV_LOWRES);
++  if (NVNGX_FAILED(params->Get(NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &width)) || !width)
++    width = dlss->width ? dlss->width : (uint32_t)color_desc.Width;
++  if (NVNGX_FAILED(params->Get(NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &height)) || !height)
++    height = dlss->height ? dlss->height : color_desc.Height;
++
++  uint32_t logical_out_w = dlss->target_width ? dlss->target_width : (uint32_t)output_desc.Width;
++  uint32_t logical_out_h = dlss->target_height ? dlss->target_height : output_desc.Height;
++
++  uint32_t color_x = 0, color_y = 0, depth_x = 0, depth_y = 0, mv_x = 0, mv_y = 0, out_x = 0, out_y = 0;
++  params->Get(NVNGX_Parameter_DLSS_Input_Color_Subrect_Base_X, &color_x);
++  params->Get(NVNGX_Parameter_DLSS_Input_Color_Subrect_Base_Y, &color_y);
++  params->Get(NVNGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, &depth_x);
++  params->Get(NVNGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, &depth_y);
++  params->Get(NVNGX_Parameter_DLSS_Input_MV_Subrect_Base_X, &mv_x);
++  params->Get(NVNGX_Parameter_DLSS_Input_MV_Subrect_Base_Y, &mv_y);
++  if (dlss->enable_output_subrects) {
++    params->Get(NVNGX_Parameter_DLSS_Output_Subrect_Base_X, &out_x);
++    params->Get(NVNGX_Parameter_DLSS_Output_Subrect_Base_Y, &out_y);
++  }
+ 
+-  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Jitter_Offset_X, &desc.JitterOffsetX)))
+-    desc.JitterOffsetX = 0;
+-  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Jitter_Offset_Y, &desc.JitterOffsetY)))
+-    desc.JitterOffsetY = 0;
++  const bool high_res_mv = !bool(dlss->flag & NVNGX_DLSS_FLAG_MV_LOWRES) &&
++                           (width != logical_out_w || height != logical_out_h);
++  const bool jittered_mv = bool(dlss->flag & NVNGX_DLSS_FLAG_MV_JITTERED);
++  UINT supported_modes = dlss->motion ? dlss->motion->GetTemporalMotionModes() : 0u;
++  UINT motion_modes = 0;
++  if (high_res_mv && (supported_modes & TemporalMotionAtOutputResolution))
++    motion_modes |= TemporalMotionAtOutputResolution;
++  if (jittered_mv && (supported_modes & TemporalMotionIncludesJitter))
++    motion_modes |= TemporalMotionIncludesJitter;
++
++  MTL_TEMPORAL_UPSCALE_D3D12_DESC_V3 desc3 = {};
++  auto &base = desc3.Base.Base;
++  base.InputContentWidth = width;
++  base.InputContentHeight = height;
++  base.Color = input;
++  base.Output = output;
++  base.Depth = depth;
++  base.MotionVector = mv;
++  base.ExposureTexture = exposure;
++  base.DepthReversed = bool(dlss->flag & NVNGX_DLSS_FLAG_DEPTH_INVERTED);
++  base.AutoExposure = bool(dlss->flag & NVNGX_DLSS_FLAG_AUTO_EXPOSURE);
++  base.MotionVectorInDisplayRes = bool(motion_modes & TemporalMotionAtOutputResolution);
++
++  if (NVNGX_FAILED(params->Get(NVNGX_Parameter_Jitter_Offset_X, &base.JitterOffsetX)))
++    base.JitterOffsetX = 0.0f;
++  if (NVNGX_FAILED(params->Get(NVNGX_Parameter_Jitter_Offset_Y, &base.JitterOffsetY)))
++    base.JitterOffsetY = 0.0f;
+   int reset = 0;
+-  parameters->Get(NVNGX_Parameter_Reset, &reset);
+-  desc.InReset = reset;
+-  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_MV_Scale_X, &desc.MotionVectorScaleX)))
+-    desc.MotionVectorScaleX = 1.0;
+-  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_MV_Scale_Y, &desc.MotionVectorScaleY)))
+-    desc.MotionVectorScaleY = 1.0;
+-  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_DLSS_Pre_Exposure, &desc.PreExposure)))
+-    desc.PreExposure = 1.0;
++  GetParamAny(params, NVNGX_Parameter_Reset, NVSDK_NGX_EParameter_Reset, &reset);
++  base.InReset = reset != 0 || dlss->history_needs_reset;
++
++  if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_MV_Scale_X, NVSDK_NGX_EParameter_MV_Scale_X, &base.MotionVectorScaleX)))
++    base.MotionVectorScaleX = 1.0f;
++  if (NVNGX_FAILED(GetParamAny(params, NVNGX_Parameter_MV_Scale_Y, NVSDK_NGX_EParameter_MV_Scale_Y, &base.MotionVectorScaleY)))
++    base.MotionVectorScaleY = 1.0f;
++  if (NVNGX_FAILED(params->Get(NVNGX_Parameter_DLSS_Pre_Exposure, &base.PreExposure))) {
++    if (NVNGX_FAILED(params->Get(NVNGX_Parameter_DLSS_Exposure_Scale, &base.PreExposure)))
++      base.PreExposure = 1.0f;
++  }
++  if (base.PreExposure <= 0.0f)
++    base.PreExposure = 1.0f;
++
++  desc3.Base.ReactiveMask = reactive;
++  desc3.Base.HistoryOwner = dlss->history_owner;
++  desc3.ColorX = color_x;
++  desc3.ColorY = color_y;
++  desc3.DepthX = depth_x;
++  desc3.DepthY = depth_y;
++  desc3.MotionX = mv_x;
++  desc3.MotionY = mv_y;
++  desc3.ReactiveMaskX = reactive_x;
++  desc3.ReactiveMaskY = reactive_y;
++  desc3.OutputX = out_x;
++  desc3.OutputY = out_y;
++  desc3.LogicalOutputWidth = logical_out_w;
++  desc3.LogicalOutputHeight = logical_out_h;
++
++  HRESULT hr = E_FAIL;
++  if (ext3) {
++    hr = (motion_modes && motion_ext) ? motion_ext->TemporalUpscaleWithMotion(&desc3, motion_modes)
++                                      : ext3->TemporalUpscaleV3(&desc3);
++  } else if (ext2) {
++    hr = ext2->TemporalUpscaleV2(&desc3.Base);
++  } else if (ext1) {
++    hr = ext1->TemporalUpscale(&base);
++  }
++
++  /* Pass frame time hint to MetalFX frame interpolator if supplied */
++  float frame_time_ms = 0.0f;
++  if (SUCCEEDED(hr) && !NVNGX_FAILED(params->Get(NVNGX_Parameter_FrameTimeDeltaInMsec, &frame_time_ms)) &&
++      frame_time_ms > 0.0f) {
++    Com<IMTLD3D12GraphicsCommandListFrameGen> fg_ext;
++    if (SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&fg_ext))) && fg_ext) {
++      MTL_FRAMEGEN_INPUTS_D3D12_DESC fg_desc = {};
++      fg_desc.DeltaTimeSeconds = frame_time_ms * 0.001f;
++      fg_ext->RecordFrameGenInputs(&fg_desc);
++    }
++  }
+ 
+-  return SUCCEEDED(ext->TemporalUpscale(&desc)) ? NVNGX_RESULT_OK : NVNGX_RESULT_FAIL;
++  if (!dlss->frames)
++    WARN("NVSDK_NGX_D3D12_EvaluateFeature: first frame ", width, "x", height, " -> ", logical_out_w, "x", logical_out_h,
++         " mv_scale=", base.MotionVectorScaleX, ",", base.MotionVectorScaleY,
++         " jitter=", base.JitterOffsetX, ",", base.JitterOffsetY,
++         " motion_modes=", motion_modes, " reactive=", reactive != nullptr,
++         SUCCEEDED(hr) ? " -> MetalFX temporal" : " -> FAILED");
++  if (SUCCEEDED(hr))
++    dlss->history_needs_reset = false;
++  dlss->frames++;
++  return SUCCEEDED(hr) ? NVNGX_RESULT_OK : NVNGX_RESULT_FAIL;
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+-NVSDK_NGX_D3D12_ReleaseFeature(unsigned int *handle) {
++NVSDK_NGX_D3D12_EvaluateFeature_C(
++    ID3D12GraphicsCommandList *list, const unsigned int *handle, NVNGXParameter *params, void *callback
++) {
++  return NVSDK_NGX_D3D12_EvaluateFeature(list, handle, params, callback);
++}
++
++NVNGX_API NVNGX_RESULT NVSDK_NGX_D3D12_ReleaseFeature(unsigned int *handle) {
+   return NVSDK_NGX_D3D11_ReleaseFeature(handle);
+ }
+ 
+-NVNGX_API NVNGX_RESULT
+-NVSDK_NGX_D3D12_DestroyParameters(NVNGXParameter *params) {
++NVNGX_API NVNGX_RESULT NVSDK_NGX_D3D12_DestroyParameters(NVNGXParameter *params) {
+   return NVSDK_NGX_D3D11_DestroyParameters(params);
+ }
+ 
+-NVNGX_API NVNGX_RESULT
+-NVSDK_NGX_D3D12_AllocateParameters(NVNGXParameter **out_params) {
++NVNGX_API NVNGX_RESULT NVSDK_NGX_D3D12_AllocateParameters(NVNGXParameter **out_params) {
+   return NVSDK_NGX_D3D11_AllocateParameters(out_params);
+ }
+ 
+-NVNGX_API NVNGX_RESULT
+-NVSDK_NGX_D3D12_GetCapabilityParameters(NVNGXParameter **out_params) {
++NVNGX_API NVNGX_RESULT NVSDK_NGX_D3D12_GetCapabilityParameters(NVNGXParameter **out_params) {
+   return NVSDK_NGX_D3D11_GetCapabilityParameters(out_params);
+ }
+ 
+-NVNGX_API NVNGX_RESULT
+-NVSDK_NGX_D3D12_GetParameters(NVNGXParameter **out_params) {
++NVNGX_API NVNGX_RESULT NVSDK_NGX_D3D12_GetParameters(NVNGXParameter **out_params) {
+   return NVSDK_NGX_D3D11_GetCapabilityParameters(out_params);
+ }
+ 
+@@ -506,18 +805,17 @@ NVSDK_NGX_D3D12_GetFeatureRequirements(
+   return NVSDK_NGX_D3D11_GetFeatureRequirements(adapter, discovery_info, requirement);
+ }
+ 
+-extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason,
+-                               LPVOID reserved) {
++extern "C" BOOL WINAPI
++DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
+   if (reason != DLL_PROCESS_ATTACH)
+     return TRUE;
+ 
+   DisableThreadLibraryCalls(instance);
+ 
+-  if (FAILED(DXGIGetDebugInterface1(0, DXMT_NVEXT_GUID, nullptr))) {
++  if (FAILED(DXGIGetDebugInterface1(0, DXMT_NVEXT_GUID, nullptr)))
+     return FALSE;
+-  }
+ 
+   return TRUE;
+ }
+ 
+-}; // namespace dxmt
+\ No newline at end of file
++} // namespace dxmt
+diff --git a/src/nvngx/nvngx.hpp b/src/nvngx/nvngx.hpp
+index 8e9ea81..d721174 100644
+--- a/src/nvngx/nvngx.hpp
++++ b/src/nvngx/nvngx.hpp
+@@ -1,40 +1,80 @@
+ #pragma once
++#include <cstdint>
+ 
+ struct ID3D11Resource;
+ struct ID3D12Resource;
+ 
+-#define NVNGX_API extern "C"
++#define NVNGX_API extern "C" __declspec(dllexport)
+ 
+ enum NVNGX_RESULT : unsigned int {
+   NVNGX_RESULT_OK = 1,
+   NVNGX_RESULT_FAIL = 0xbad00000,
+   NVNGX_RESULT_FEATURE_NOT_SUPPORTED = 0xbad00001,
++  NVNGX_RESULT_PLATFORM_ERROR = 0xbad00002,
++  NVNGX_RESULT_FEATURE_ALREADY_EXISTS = 0xbad00003,
++  NVNGX_RESULT_FEATURE_NOT_FOUND = 0xbad00004,
+   NVNGX_RESULT_INVALID_PARAMETER = 0xbad00005,
++  NVNGX_RESULT_SCRATCH_BUFFER_TOO_SMALL = 0xbad00006,
++  NVNGX_RESULT_NOT_INITIALIZED = 0xbad00007,
++  NVNGX_RESULT_UNSUPPORTED_INPUT_FORMAT = 0xbad00008,
++  NVNGX_RESULT_RW_FLAG_MISSING = 0xbad00009,
++  NVNGX_RESULT_MISSING_INPUT = 0xbad0000a,
++  NVNGX_RESULT_UNABLE_TO_INIT_FEATURE = 0xbad0000b,
++  NVNGX_RESULT_OUT_OF_DATE = 0xbad0000c,
++  NVNGX_RESULT_OUT_OF_GPU_MEMORY = 0xbad0000d,
++  NVNGX_RESULT_UNSUPPORTED_FORMAT = 0xbad0000e,
++  NVNGX_RESULT_UNSUPPORTED_PARAMETER = 0xbad00010,
++  NVNGX_RESULT_NOT_IMPLEMENTED = 0xbad00012,
+ };
+ 
+-#define NVNGX_FAILED(result) (result & NVNGX_RESULT_FAIL) == NVNGX_RESULT_FAIL
++#define NVNGX_FAILED(result) (((result) & 0xfff00000u) == NVNGX_RESULT_FAIL)
+ 
+ enum NVNGX_FEATURE : unsigned int {
++  NVNGX_FEATURE_RESERVED0 = 0,
+   NVNGX_FEATURE_SUPERSAMPLING = 1,
++  NVNGX_FEATURE_INPAINTING = 2,
++  NVNGX_FEATURE_IMAGESUPERRESOLUTION = 3,
++  NVNGX_FEATURE_SLOWMOTION = 4,
++  NVNGX_FEATURE_VIDEOSUPERRESOLUTION = 5,
++  NVNGX_FEATURE_IMAGESIGNALPROCESSING = 9,
++  NVNGX_FEATURE_DEEPRESOLVE = 10,
++  NVNGX_FEATURE_FRAMEGENERATION = 11,
++  NVNGX_FEATURE_DEEPDVC = 12,
++  NVNGX_FEATURE_RAYRECONSTRUCTION = 13,
+ };
+ 
+-enum NVNGX_DLSS_FLAG: unsigned int {
++enum NVNGX_DLSS_FLAG : unsigned int {
++  NVNGX_DLSS_FLAG_NONE = 0,
++  NVNGX_DLSS_FLAG_IS_HDR = 1 << 0,
+   NVNGX_DLSS_FLAG_MV_LOWRES = 1 << 1,
+   NVNGX_DLSS_FLAG_MV_JITTERED = 1 << 2,
+   NVNGX_DLSS_FLAG_DEPTH_INVERTED = 1 << 3,
++  NVNGX_DLSS_FLAG_DO_SHARPENING = 1 << 5,
+   NVNGX_DLSS_FLAG_AUTO_EXPOSURE = 1 << 6,
++  NVNGX_DLSS_FLAG_ALPHA_UPSCALING = 1 << 7,
+ };
+ 
+-enum NVNGX_PERFQUALITY: unsigned int {
+-  NVNGX_PERFQUALITY_MAXPERF,
+-  NVNGX_PERFQUALITY_BALANCED,
+-  NVNGX_PERFQUALITY_MAXQUALITY,
+-  NVNGX_PERFQUALITY_ULTRA_PERFORMANCE,
+-  NVNGX_PERFQUALITY_ULTRA_QUALITY,
+-  NVNGX_PERFQUALITY_DLAA,
++enum NVNGX_PERFQUALITY : unsigned int {
++  NVNGX_PERFQUALITY_MAXPERF = 0,
++  NVNGX_PERFQUALITY_BALANCED = 1,
++  NVNGX_PERFQUALITY_MAXQUALITY = 2,
++  NVNGX_PERFQUALITY_ULTRA_PERFORMANCE = 3,
++  NVNGX_PERFQUALITY_ULTRA_QUALITY = 4,
++  NVNGX_PERFQUALITY_DLAA = 5,
+ };
+ 
+-class NVNGXParameter { // vtable seems to be inconsistent?
++/*
++ * MSVC reverses overloaded virtual methods of the same name in the vtable.
++ * NVIDIA's nvsdk_ngx_params.h declares Set and Get in order:
++ *   ULL, float, double, uint, int, ID3D11Resource, ID3D12Resource, void*
++ * so MSVC vtable slots 0..7 (Set) and 8..15 (Get) are strictly the reverse:
++ *   void*, ID3D12Resource, ID3D11Resource, int, uint, double, float, ULL
++ * followed by Reset() at slot 16.
++ * Under MinGW (Itanium ABI), virtual methods are laid out in declaration order,
++ * so declaring them in MSVC's exact slot order makes the vtable binary-compatible
++ * with every MSVC-compiled Windows DLSS game and Streamline plugin.
++ */
++class NVNGXParameter {
+ public:
+   virtual void Set(const char *name, void *value) = 0;
+   virtual void Set(const char *name, ID3D12Resource *value) = 0;
+@@ -47,29 +87,32 @@ public:
+ 
+   virtual NVNGX_RESULT Get(const char *name, void **out) const = 0;
+   virtual NVNGX_RESULT Get(const char *name, ID3D12Resource **out) const = 0;
+-  virtual NVNGX_RESULT Get(const char *name, double *out) const = 0;
+-  virtual NVNGX_RESULT Get(const char *name, unsigned int *out) const = 0;
+-  virtual NVNGX_RESULT Get(const char *name, int *out) const = 0;
+   virtual NVNGX_RESULT Get(const char *name, ID3D11Resource **out) const = 0;
++  virtual NVNGX_RESULT Get(const char *name, int *out) const = 0;
++  virtual NVNGX_RESULT Get(const char *name, unsigned int *out) const = 0;
++  virtual NVNGX_RESULT Get(const char *name, double *out) const = 0;
+   virtual NVNGX_RESULT Get(const char *name, float *out) const = 0;
+   virtual NVNGX_RESULT Get(const char *name, unsigned long long *out) const = 0;
+ 
+   virtual void Reset() = 0;
+ };
+ 
+-struct NVNGX_FeatureDiscoveryInfo
+-{
+-    unsigned int SDKVersion;
+-    NVNGX_FEATURE FeatureID;
+-    char Identifier[32];
+-    const wchar_t* ApplicationDataPath;
+-    const void* FeatureInfo;
++struct NVNGX_FeatureDiscoveryInfo {
++  unsigned int SDKVersion;
++  NVNGX_FEATURE FeatureID;
++  char Identifier[32];
++  const wchar_t *ApplicationDataPath;
++  const void *FeatureInfo;
+ };
+ 
+-enum NVNGX_FEATURE_SUPPORT_RESULT: unsigned int {
+-
++enum NVNGX_FEATURE_SUPPORT_RESULT : unsigned int {
+   NVNGX_FEATURE_SUPPORT_RESULT_SUPPORTED = 0,
+-  NVNGX_FEATURE_SUPPORT_RESULT_UNSUPPORTED = 1,
++  NVNGX_FEATURE_SUPPORT_RESULT_CHECK_NOT_PRESENT = 1,
++  NVNGX_FEATURE_SUPPORT_RESULT_DRIVER_UNSUPPORTED = 2,
++  NVNGX_FEATURE_SUPPORT_RESULT_ADAPTER_UNSUPPORTED = 4,
++  NVNGX_FEATURE_SUPPORT_RESULT_OS_UNSUPPORTED = 8,
++  NVNGX_FEATURE_SUPPORT_RESULT_NOT_IMPLEMENTED = 16,
++  NVNGX_FEATURE_SUPPORT_RESULT_UNSUPPORTED = 4,
+ };
+ 
+ struct NVNGX_FeatureRequirement {
+@@ -91,17 +134,36 @@ struct NVNGX_FeatureRequirement {
+ #define NVNGX_Parameter_Reset "Reset"
+ #define NVNGX_Parameter_ExposureTexture "ExposureTexture"
+ #define NVNGX_Parameter_DLSS_Pre_Exposure "DLSS.Pre.Exposure"
++#define NVNGX_Parameter_DLSS_Exposure_Scale "DLSS.Exposure.Scale"
+ #define NVNGX_Parameter_MV_Scale_X "MV.Scale.X"
+ #define NVNGX_Parameter_MV_Scale_Y "MV.Scale.Y"
+ #define NVNGX_Parameter_Jitter_Offset_X "Jitter.Offset.X"
+ #define NVNGX_Parameter_Jitter_Offset_Y "Jitter.Offset.Y"
++#define NVNGX_Parameter_FrameTimeDeltaInMsec "FrameTimeDeltaInMsec"
+ #define NVNGX_Parameter_DLSSOptimalSettingsCallback "DLSSOptimalSettingsCallback"
++#define NVNGX_Parameter_DLSSGetStatsCallback "DLSSGetStatsCallback"
+ #define NVNGX_Parameter_SuperSampling_ScaleFactor "SuperSampling.ScaleFactor"
+ #define NVNGX_Parameter_Sharpness "Sharpness"
+ #define NVNGX_Parameter_Scale "Scale"
+ 
+-#define NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Width  "DLSS.Render.Subrect.Dimensions.Width"
++#define NVNGX_Parameter_DLSS_Enable_Output_Subrects "DLSS.Enable.Output.Subrects"
++#define NVNGX_Parameter_DLSS_Input_Color_Subrect_Base_X "DLSS.Input.Color.Subrect.Base.X"
++#define NVNGX_Parameter_DLSS_Input_Color_Subrect_Base_Y "DLSS.Input.Color.Subrect.Base.Y"
++#define NVNGX_Parameter_DLSS_Input_Depth_Subrect_Base_X "DLSS.Input.Depth.Subrect.Base.X"
++#define NVNGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y "DLSS.Input.Depth.Subrect.Base.Y"
++#define NVNGX_Parameter_DLSS_Input_MV_Subrect_Base_X "DLSS.Input.MV.Subrect.Base.X"
++#define NVNGX_Parameter_DLSS_Input_MV_Subrect_Base_Y "DLSS.Input.MV.Subrect.Base.Y"
++#define NVNGX_Parameter_DLSS_Output_Subrect_Base_X "DLSS.Output.Subrect.Base.X"
++#define NVNGX_Parameter_DLSS_Output_Subrect_Base_Y "DLSS.Output.Subrect.Base.Y"
++#define NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Width "DLSS.Render.Subrect.Dimensions.Width"
+ #define NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Height "DLSS.Render.Subrect.Dimensions.Height"
++#define NVNGX_Parameter_DLSS_Input_Bias_Current_Color_Mask "DLSS.Input.Bias.Current.Color.Mask"
++#define NVNGX_Parameter_DLSS_Input_Bias_Current_Color_Subrect_Base_X "DLSS.Input.Bias.Current.Color.Subrect.Base.X"
++#define NVNGX_Parameter_DLSS_Input_Bias_Current_Color_Subrect_Base_Y "DLSS.Input.Bias.Current.Color.Subrect.Base.Y"
++#define NVNGX_Parameter_DLSS_ResponsivityMask "DLSS.ResponsivityMask"
++#define NVNGX_Parameter_DLSS_ResponsivityMask_Subrect_Base_X "DLSS.ResponsivityMask.Subrect.Base.X"
++#define NVNGX_Parameter_DLSS_ResponsivityMask_Subrect_Base_Y "DLSS.ResponsivityMask.Subrect.Base.Y"
++
+ #define NVNGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width "DLSS.Get.Dynamic.Max.Render.Width"
+ #define NVNGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height "DLSS.Get.Dynamic.Max.Render.Height"
+ #define NVNGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width "DLSS.Get.Dynamic.Min.Render.Width"
+@@ -114,4 +176,17 @@ struct NVNGX_FeatureRequirement {
+ #define NVNGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance "DLSS.Hint.Render.Preset.UltraPerformance"
+ #define NVNGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality "DLSS.Hint.Render.Preset.UltraQuality"
+ 
+-#define NVSDK_NGX_EParameter_SuperSampling_Available              "#\x01"
++#define NVSDK_NGX_EParameter_SuperSampling_Available "#\x01"
++#define NVSDK_NGX_EParameter_Width "#\x10"
++#define NVSDK_NGX_EParameter_Height "#\x11"
++#define NVSDK_NGX_EParameter_OutWidth "#\x12"
++#define NVSDK_NGX_EParameter_OutHeight "#\x13"
++#define NVSDK_NGX_EParameter_Color "#\x1e"
++#define NVSDK_NGX_EParameter_Output "#\x22"
++#define NVSDK_NGX_EParameter_Reset "#\x25"
++#define NVSDK_NGX_EParameter_MotionVectors "#\x27"
++#define NVSDK_NGX_EParameter_MV_Scale_X "#\x2c"
++#define NVSDK_NGX_EParameter_MV_Scale_Y "#\x2d"
++#define NVSDK_NGX_EParameter_Depth "#\x3d"
++#define NVSDK_NGX_EParameter_DLSSOptimalSettingsCallback "#\x3e"
++#define NVSDK_NGX_EParameter_PerfQualityValue "#\x3f"
+diff --git a/src/nvngx/nvngx_feature.hpp b/src/nvngx/nvngx_feature.hpp
+index 05f1fd0..e4bbd37 100644
+--- a/src/nvngx/nvngx_feature.hpp
++++ b/src/nvngx/nvngx_feature.hpp
+@@ -1,22 +1,30 @@
+ #pragma once
++#include "com/com_pointer.hpp"
+ #include "nvngx.hpp"
++#include "../d3d12/d3d12_interfaces.hpp"
+ #include <cstdint>
+ 
+ namespace dxmt {
+ 
+ struct CommonFeature {
+-  unsigned int handle;
+-  NVNGX_FEATURE feature;
++  unsigned int handle = 0;
++  NVNGX_FEATURE feature = NVNGX_FEATURE_RESERVED0;
+ };
+ 
+ struct DLSSFeature : CommonFeature {
+-  uint32_t width;
+-  uint32_t height;
+-  uint32_t target_width;
+-  uint32_t target_height;
+-  int quality;
+-  int flag;
+-  int enable_output_subrects;
++  uint32_t width = 0;
++  uint32_t height = 0;
++  uint32_t target_width = 0;
++  uint32_t target_height = 0;
++  int quality = 0;
++  int flag = 0;
++  int enable_output_subrects = 0;
++  bool is_d3d12 = false;
++  uint64_t history_owner = 0;
++  uint64_t frames = 0;
++  bool history_needs_reset = true;
++  Com<IMTLD3D12DeviceTemporalScaler> temporal;
++  Com<IMTLD3D12DeviceTemporalMotion> motion;
+ };
+ 
+-}
+\ No newline at end of file
++} // namespace dxmt

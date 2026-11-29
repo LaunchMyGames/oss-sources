@@ -1,0 +1,387 @@
+Subject: [PATCH] protonmac: host-granule WoW64 catalog geometry + Wine-polarity union
+
+Commit C3 of docs/fex-linear-aperture-plan-v2.md, WINE-ONLY, aperture still
+SPARSE. Makes the frozen WoW64 bootstrap catalog host-granule-correct and
+adopts Wine's own protection-union polarity, so C4's linear flip becomes a
+change to the ABI-header formula alone.
+
+protonmac_shadow_protect_guest_pages becomes a granule-at-a-time union: it OR's
+the VPROT bytes of every guest page sharing a host granule (discovered from the
+real host address, so one loop is correct in both layouts), converts once
+GUARD- and WRITEWATCH-dominant exactly as get_unix_prot does, never grants
+PROT_EXEC, and writes the merged byte back into every page_vprot entry so
+lookup_guest reports what the host enforces. Under sparse each 16 KiB slot holds
+one guest page, so this reduces to the historical per-page protect plus the
+now-honoured WRITEWATCH bit.
+
+Every catalog entry's host footprint is rounded to whole host granules via a new
+protonmac_shadow_governed_size(size) (inline, no struct field -- immune to a
+missed init and invisible to the finalize invariants, which stay bound by
+->size). prepare/release, the object/image/params vprot allocations, and the two
+image conflict predicates operate on the governed span; the pad page_vprot tail
+is zeroed and, under sparse, never read (lookup bounds by ->size). copy_* stay
+bound by ->size (iterating governed would over-read the staging view).
+
+The WoW64 initial-stack guard band moves to one Darwin host granule: pages 0..2
+uncommitted, page 3 the guard, and Tib.StackLimit at guest_base +
+PM_SHADOW_HOST_SLOT_SIZE_V1 -- so the linear granule union (C4) turns the whole
+16 KiB to PROT_NONE with no committed page demoted. All five StackLimit sites
+move in lockstep (canonicalize equality + write, the publish-transaction
+validator, the alloc offset, and the guard vprot block); FEX consumes StackLimit
+via inequalities only, so no FEX change. teb_offset (the WOW_TEB-within-block
+ABI constant) is deliberately untouched.
+
+A new self-check at finalize (protonmac_wow64_verify_catalog_protection_locked)
+asserts, read-only, that lookup_guest's reported protection equals the granule
+protection actually mprotected for every catalog entry -- identity under sparse,
+the guard for C4 -- failing closed via the existing poison path on mismatch.
+
+Sparse-neutral: real guest pages keep byte-identical host protection; the three
+intended deltas are the dormant WRITEWATCH strip, the transient pad, and the
+stack-guard geometry (StackLimit guest_base+0x2000 -> +0x4000, non-corrupting).
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 79d2a15..ca59310 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -803,6 +803,16 @@ static inline BOOL protonmac_shadow_host_span( SIZE_T page_count, SIZE_T *host_s
+     return TRUE;
+ }
+ 
++/* Host-granule footprint that governs `size` bytes of guest space.  A catalog
++ * entry's size is a 4 KiB multiple but not necessarily a host-page multiple;
++ * the pad above it shares the entry's 64 KiB guest reservation and, under a
++ * shared-granule layout, the same host page.  Same rounding as
++ * protonmac_wow64_seal_object_host_locked, host_page_mask. */
++static inline SIZE_T protonmac_shadow_governed_size( SIZE_T size )
++{
++    return ROUND_SIZE( 0, size, host_page_mask );
++}
++
+ /* Reverse mapping for a pointer already known to sit inside the aperture.
+  * FALSE when it lands in slot padding or the span leaves its guest page. */
+ static inline BOOL protonmac_shadow_reverse_address( uint64_t host_address, uint64_t span_size,
+@@ -818,29 +828,52 @@ static inline BOOL protonmac_shadow_reverse_address( uint64_t host_address, uint
+     return TRUE;
+ }
+ 
+-/* Apply catalog protection bytes for one bootstrap mapping.  Under the
+- * sparse layout every guest page owns its host slot, so pages are protected
+- * independently; a layout with shared host granules must replace this body
+- * with a granule-wide union in Wine's own polarity (vprot bytes merged,
+- * guard- and writewatch-dominant), not a permissive OR of computed prot. */
++/* Apply catalog protection one host granule at a time, in Wine's own polarity:
++ * OR the VPROT bytes of every guest page that shares a host granule, then
++ * convert once -- GUARD- and WRITEWATCH-dominant, exactly as get_unix_prot()
++ * does -- and never grant PROT_EXEC (guest pages are JITed, never run
++ * natively).  The granule is discovered from each page's real host address, so
++ * the same loop is correct in both layouts: the sparse slot layout gives one
++ * guest page per 16 KiB granule (this reduces to the historical per-page
++ * protect plus the now-honoured WRITEWATCH bit), and a shared-granule layout
++ * merges the host_page_size/page_size pages that co-occupy a granule with no
++ * further edit.  The merged byte is written back into every page_vprot entry of
++ * the granule so lookup_guest_locked reports exactly what the host enforces.
++ * Never OR computed prot: that inverts the guard polarity. */
+ static NTSTATUS protonmac_shadow_protect_guest_pages( ULONG_PTR guest_base, SIZE_T size,
+-                                                      const BYTE *page_vprot )
++                                                      BYTE *page_vprot )
+ {
+-    SIZE_T offset;
++    const SIZE_T governed_size = protonmac_shadow_governed_size( size );
++    SIZE_T offset = 0;
+ 
+-    for (offset = 0; offset < size; offset += PM_SHADOW_GUEST_PAGE_SIZE_V1)
++    while (offset < governed_size)
+     {
+-        const BYTE vprot = page_vprot[offset / PM_SHADOW_GUEST_PAGE_SIZE_V1];
+-        const uintptr_t host = protonmac_shadow_host_address( guest_base + offset );
++        const uintptr_t granule = protonmac_shadow_host_address( guest_base + offset ) &
++                                  ~(uintptr_t)(PM_SHADOW_HOST_SLOT_SIZE_V1 - 1);
++        SIZE_T next = offset, i;
++        BYTE merged = 0;
+         int prot = PROT_NONE;
+ 
+-        if ((vprot & VPROT_COMMITTED) && !(vprot & VPROT_GUARD))
++        /* Guest pages are contiguous in offset and monotone in host address in
++           every layout, so a forward scan closes each granule exactly. */
++        do {
++            merged |= page_vprot[next / PM_SHADOW_GUEST_PAGE_SIZE_V1];
++            next += PM_SHADOW_GUEST_PAGE_SIZE_V1;
++        } while (next < governed_size &&
++                 (protonmac_shadow_host_address( guest_base + next ) &
++                  ~(uintptr_t)(PM_SHADOW_HOST_SLOT_SIZE_V1 - 1)) == granule);
++
++        if ((merged & VPROT_COMMITTED) && !(merged & VPROT_GUARD))
+         {
+-            if (vprot & (VPROT_WRITE | VPROT_WRITECOPY)) prot = PROT_READ | PROT_WRITE;
+-            else if (vprot & (VPROT_READ | VPROT_EXEC)) prot = PROT_READ;
++            if (merged & (VPROT_READ | VPROT_EXEC)) prot = PROT_READ;
++            if (merged & (VPROT_WRITE | VPROT_WRITECOPY)) prot = PROT_READ | PROT_WRITE;
++            if (merged & VPROT_WRITEWATCH) prot &= ~PROT_WRITE;
+         }
+-        if (mprotect( (void *)host, PM_SHADOW_HOST_SLOT_SIZE_V1, prot ))
++        if (mprotect( (void *)granule, PM_SHADOW_HOST_SLOT_SIZE_V1, prot ))
+             return STATUS_ACCESS_DENIED;
++        for (i = offset; i < next; i += PM_SHADOW_GUEST_PAGE_SIZE_V1)
++            page_vprot[i / PM_SHADOW_GUEST_PAGE_SIZE_V1] = merged;
++        offset = next;
+     }
+     return STATUS_SUCCESS;
+ }
+@@ -1428,7 +1461,8 @@ static BOOL protonmac_wow64_guest_range_conflicts_locked( ULONG_PTR guest_base,
+     for (i = 0; i < protonmac_wow64_shadow_image_count; ++i)
+         if (protonmac_wow64_ranges_overlap( guest_base, size,
+                                             protonmac_wow64_shadow_images[i].guest_base,
+-                                            protonmac_wow64_shadow_images[i].size ))
++                                            protonmac_shadow_governed_size(
++                                                protonmac_wow64_shadow_images[i].size ) ))
+             return TRUE;
+     return FALSE;
+ }
+@@ -1456,7 +1490,8 @@ static BOOL protonmac_wow64_lowest_conflict_locked( ULONG_PTR guest_base, SIZE_T
+         const struct protonmac_wow64_shadow_image *image =
+             &protonmac_wow64_shadow_images[i];
+ 
+-        if (protonmac_wow64_ranges_overlap( guest_base, size, image->guest_base, image->size ))
++        if (protonmac_wow64_ranges_overlap( guest_base, size, image->guest_base,
++                                            protonmac_shadow_governed_size( image->size ) ))
+             lowest = min( lowest, image->guest_base );
+     }
+     if (lowest == ~(ULONG_PTR)0) return FALSE;
+@@ -1506,7 +1541,7 @@ static NTSTATUS protonmac_wow64_prepare_guest_slots_locked( ULONG_PTR guest_base
+        is caught while the sparse layout still forgives it. */
+     if (guest_base & (PM_SHADOW_HOST_SLOT_SIZE_V1 - 1))
+         return STATUS_INVALID_PARAMETER;
+-    page_count = size / PM_SHADOW_GUEST_PAGE_SIZE_V1;
++    page_count = protonmac_shadow_governed_size( size ) / PM_SHADOW_GUEST_PAGE_SIZE_V1;
+     if (!protonmac_shadow_host_span( page_count, &host_size ))
+         return STATUS_NO_MEMORY;
+     host = protonmac_shadow_host_address( guest_base );
+@@ -1568,7 +1603,7 @@ static NTSTATUS protonmac_wow64_add_snapshot_object_locked(
+     ULONG_PTR limit_high, ULONG_PTR *guest_base )
+ {
+     struct protonmac_wow64_shadow_object object = { kind };
+-    SIZE_T reserve_size, page_count;
++    SIZE_T reserve_size, page_count, governed_count;
+     ULONG_PTR base = 0;
+     NTSTATUS status;
+ 
+@@ -1583,8 +1618,10 @@ static NTSTATUS protonmac_wow64_add_snapshot_object_locked(
+         return STATUS_INVALID_DEVICE_STATE;
+ 
+     page_count = size / PM_SHADOW_GUEST_PAGE_SIZE_V1;
+-    if (!(object.page_vprot = malloc( page_count ))) return STATUS_NO_MEMORY;
++    governed_count = protonmac_shadow_governed_size( size ) / PM_SHADOW_GUEST_PAGE_SIZE_V1;
++    if (!(object.page_vprot = malloc( governed_count ))) return STATUS_NO_MEMORY;
+     memset( object.page_vprot, vprot, page_count );
++    memset( object.page_vprot + page_count, 0, governed_count - page_count );
+     if ((status = protonmac_wow64_find_free_guest_range_locked(
+              reserve_size, limit_high, &base )))
+         goto done;
+@@ -1649,7 +1686,7 @@ static NTSTATUS protonmac_wow64_canonicalize_initial_blocks_locked( TEB *teb )
+         !source_teb32 || stack->owner_teb != teb ||
+         peb_block->size != PROTONMAC_WOW64_BOOTSTRAP_BLOCK_SIZE ||
+         teb_block->size != PROTONMAC_WOW64_BOOTSTRAP_BLOCK_SIZE ||
+-        stack->size < 2 * PM_SHADOW_GUEST_PAGE_SIZE_V1 ||
++        stack->size < 2 * PM_SHADOW_HOST_SLOT_SIZE_V1 ||
+         main_image->guest_base > UINT32_MAX ||
+         main_image->size > UINT32_MAX - main_image->guest_base ||
+         params->guest_base > UINT32_MAX || params->size > UINT32_MAX - params->guest_base ||
+@@ -1660,7 +1697,7 @@ static NTSTATUS protonmac_wow64_canonicalize_initial_blocks_locked( TEB *teb )
+         wow_peb->ProcessParameters != params->guest_base ||
+         source_teb32->Tib.StackBase != stack->guest_base + stack->size ||
+         source_teb32->Tib.StackLimit != stack->guest_base +
+-                                         2 * PM_SHADOW_GUEST_PAGE_SIZE_V1 ||
++                                         PM_SHADOW_HOST_SLOT_SIZE_V1 ||
+         source_teb32->DeallocationStack != stack->guest_base)
+         return STATUS_INVALID_DEVICE_STATE;
+     if (peb_block->guest_base > UINT32_MAX - PM_SHADOW_GUEST_PAGE_SIZE_V1 ||
+@@ -1687,7 +1724,7 @@ static NTSTATUS protonmac_wow64_canonicalize_initial_blocks_locked( TEB *teb )
+     guest_teb32->Tib.ExceptionList = ~0u;
+     guest_teb32->Tib.StackBase = stack->guest_base + stack->size;
+     guest_teb32->Tib.StackLimit = stack->guest_base +
+-                                  2 * PM_SHADOW_GUEST_PAGE_SIZE_V1;
++                                  PM_SHADOW_HOST_SLOT_SIZE_V1;
+     guest_teb32->Tib.Self = guest_teb32_address;
+     guest_teb32->Peb = guest_peb32_address;
+     guest_teb32->ActivationContextStackPointer = activation_stack;
+@@ -1703,7 +1740,8 @@ static NTSTATUS protonmac_wow64_canonicalize_initial_blocks_locked( TEB *teb )
+ 
+ static NTSTATUS protonmac_wow64_release_guest_slots_locked( ULONG_PTR guest_base, SIZE_T size )
+ {
+-    const SIZE_T page_count = size / PM_SHADOW_GUEST_PAGE_SIZE_V1;
++    const SIZE_T page_count =
++        protonmac_shadow_governed_size( size ) / PM_SHADOW_GUEST_PAGE_SIZE_V1;
+     const uintptr_t host = protonmac_shadow_host_address( guest_base );
+     SIZE_T host_size;
+ 
+@@ -1841,7 +1879,7 @@ NTSTATUS virtual_protonmac_alloc_low_shadow( SIZE_T *size_ptr, ULONG protect,
+ {
+     struct protonmac_wow64_shadow_object object =
+         { PROTONMAC_WOW64_SHADOW_OBJECT_PARAMS };
+-    SIZE_T size, reserve_size, page_count;
++    SIZE_T size, reserve_size, page_count, governed_count;
+     ULONG_PTR base;
+     NTSTATUS status;
+     sigset_t sigset;
+@@ -1855,8 +1893,10 @@ NTSTATUS virtual_protonmac_alloc_low_shadow( SIZE_T *size_ptr, ULONG protect,
+         return STATUS_NO_MEMORY;
+     reserve_size = ROUND_SIZE( 0, size, granularity_mask );
+     page_count = size / PM_SHADOW_GUEST_PAGE_SIZE_V1;
+-    if (!(object.page_vprot = malloc( page_count ))) return STATUS_NO_MEMORY;
++    governed_count = protonmac_shadow_governed_size( size ) / PM_SHADOW_GUEST_PAGE_SIZE_V1;
++    if (!(object.page_vprot = malloc( governed_count ))) return STATUS_NO_MEMORY;
+     memset( object.page_vprot, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED, page_count );
++    memset( object.page_vprot + page_count, 0, governed_count - page_count );
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     if (protonmac_wow64_shadow_images_finalized || protonmac_wow64_shadow_catalog_poisoned)
+@@ -3932,14 +3972,17 @@ static NTSTATUS protonmac_wow64_snapshot_image_vprot_locked(
+     struct protonmac_wow64_shadow_image *image )
+ {
+     const SIZE_T page_count = image->size / PM_SHADOW_GUEST_PAGE_SIZE_V1;
++    const SIZE_T governed_count =
++        protonmac_shadow_governed_size( image->size ) / PM_SHADOW_GUEST_PAGE_SIZE_V1;
+     SIZE_T i;
+ 
+     if (!page_count || image->size % PM_SHADOW_GUEST_PAGE_SIZE_V1 || image->page_vprot)
+         return STATUS_INVALID_DEVICE_STATE;
+-    if (!(image->page_vprot = malloc( page_count ))) return STATUS_NO_MEMORY;
++    if (!(image->page_vprot = malloc( governed_count ))) return STATUS_NO_MEMORY;
+     for (i = 0; i < page_count; ++i)
+         image->page_vprot[i] = get_page_vprot(
+             (const char *)image->host_base + i * PM_SHADOW_GUEST_PAGE_SIZE_V1 );
++    memset( image->page_vprot + page_count, 0, governed_count - page_count );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -4081,6 +4124,10 @@ static NTSTATUS protonmac_wow64_register_shadow_image_locked( struct file_view *
+     return STATUS_SUCCESS;
+ }
+ 
++static NTSTATUS protonmac_wow64_verify_catalog_protection_locked( ULONG_PTR guest_base,
++                                                                  SIZE_T size,
++                                                                  const BYTE *page_vprot );
++
+ NTSTATUS virtual_protonmac_finalize_wow64_images( TEB *teb )
+ {
+     struct protonmac_wow64_shadow_object *object;
+@@ -4203,6 +4250,18 @@ NTSTATUS virtual_protonmac_finalize_wow64_images( TEB *teb )
+         for (i = 0; !status && i < protonmac_wow64_shadow_object_count; ++i)
+             status = protonmac_wow64_protect_object_locked(
+                 &protonmac_wow64_shadow_objects[i] );
++        /* C3 self-check: the published catalog must report exactly what the host
++           granule enforces (identity under sparse; the guard for the C4 union). */
++        for (i = 0; !status && i < protonmac_wow64_shadow_image_count; ++i)
++            status = protonmac_wow64_verify_catalog_protection_locked(
++                protonmac_wow64_shadow_images[i].guest_base,
++                protonmac_wow64_shadow_images[i].size,
++                protonmac_wow64_shadow_images[i].page_vprot );
++        for (i = 0; !status && i < protonmac_wow64_shadow_object_count; ++i)
++            status = protonmac_wow64_verify_catalog_protection_locked(
++                protonmac_wow64_shadow_objects[i].guest_base,
++                protonmac_wow64_shadow_objects[i].size,
++                protonmac_wow64_shadow_objects[i].page_vprot );
+         if (!status)
+             status = protonmac_wow64_prepare_bootstrap_descriptor_locked( teb );
+         if (!status)
+@@ -4698,6 +4757,48 @@ static PMShadowStatusV1 protonmac_wow64_shadow_lookup_guest_locked(
+     return PM_SHADOW_STATUS_OK_V1;
+ }
+ 
++/* Prove the catalog reports exactly what the host granule enforces.  For every
++ * real guest page, lookup_guest_locked's reported protection -- mapped back to
++ * a Unix prot -- must equal get_unix_prot(page_vprot[page]) without PROT_EXEC
++ * (guest pages never run natively) and, on a WRITEWATCH page, without the write
++ * the union deliberately strips.  Runs after the writeback, so page_vprot holds
++ * the merged granule byte; under sparse this is the identity, and it is the
++ * only in-process gate that ties lookup to the enforced protection. */
++static NTSTATUS protonmac_wow64_verify_catalog_protection_locked( ULONG_PTR guest_base,
++                                                                  SIZE_T size,
++                                                                  const BYTE *page_vprot )
++{
++    SIZE_T offset;
++
++    for (offset = 0; offset < size; offset += PM_SHADOW_GUEST_PAGE_SIZE_V1)
++    {
++        const BYTE vprot = page_vprot[offset / PM_SHADOW_GUEST_PAGE_SIZE_V1];
++        const int enforced = get_unix_prot( vprot ) & ~PROT_EXEC;
++        uintptr_t host = 0;
++        uint64_t available = 0;
++        uint32_t protection = 0;
++        int reported = PROT_NONE;
++        PMShadowStatusV1 lookup = protonmac_wow64_shadow_lookup_guest_locked(
++            guest_base + offset, &host, &available, &protection );
++
++        if (!(vprot & VPROT_COMMITTED))
++        {
++            if (lookup != PM_SHADOW_STATUS_UNMAPPED_V1) return STATUS_INVALID_DEVICE_STATE;
++            continue;
++        }
++        if (lookup != PM_SHADOW_STATUS_OK_V1 ||
++            host != protonmac_shadow_host_address( guest_base + offset ))
++            return STATUS_INVALID_DEVICE_STATE;
++        if (protection & (PM_SHADOW_PROTECTION_READ_V1 | PM_SHADOW_PROTECTION_WRITE_V1 |
++                          PM_SHADOW_PROTECTION_EXECUTE_V1))
++            reported |= PROT_READ;
++        if (protection & PM_SHADOW_PROTECTION_WRITE_V1) reported |= PROT_WRITE;
++        if (vprot & VPROT_WRITEWATCH) reported &= ~PROT_WRITE;
++        if (reported != enforced) return STATUS_INVALID_DEVICE_STATE;
++    }
++    return STATUS_SUCCESS;
++}
++
+ static BOOL protonmac_wow64_native_destination_is_writable_locked(
+     uintptr_t destination, SIZE_T size )
+ {
+@@ -5070,7 +5171,7 @@ NTSTATUS virtual_protonmac_publish_wow64_initial_stack( void *args )
+         stack_object->guest_base + stack_object->size !=
+             transaction->guest_stack_base ||
+         transaction->guest_stack_limit != stack_object->guest_base +
+-            2 * PM_SHADOW_GUEST_PAGE_SIZE_V1 ||
++            PM_SHADOW_HOST_SLOT_SIZE_V1 ||
+         transaction->guest_stack_limit < stack_object->guest_base ||
+         transaction->guest_stack_limit > transaction->guest_stack_base ||
+         transaction->guest_write_address < transaction->guest_stack_limit ||
+@@ -8604,7 +8705,7 @@ NTSTATUS virtual_protonmac_alloc_wow64_stack( TEB *owner_teb, INITIAL_TEB *stack
+     ULONG_PTR guest_base = 0;
+     NTSTATUS status;
+     sigset_t sigset;
+-    SIZE_T size, page_count, stack_limit_offset;
++    SIZE_T size, page_count, governed_count, stack_limit_offset;
+ 
+     if (!protonmac_shadow_enabled) return STATUS_NOT_SUPPORTED;
+     if (!owner_teb || !stack) return STATUS_INVALID_PARAMETER;
+@@ -8616,19 +8717,25 @@ NTSTATUS virtual_protonmac_alloc_wow64_stack( TEB *owner_teb, INITIAL_TEB *stack
+     if (size > ~(SIZE_T)0 - granularity_mask) return STATUS_NO_MEMORY;
+     size = ROUND_SIZE( 0, size, granularity_mask );
+     page_count = size / PM_SHADOW_GUEST_PAGE_SIZE_V1;
+-    stack_limit_offset = guard_page ? 2 * PM_SHADOW_GUEST_PAGE_SIZE_V1 : 0;
++    governed_count = protonmac_shadow_governed_size( size ) / PM_SHADOW_GUEST_PAGE_SIZE_V1;
++    stack_limit_offset = guard_page ? PM_SHADOW_HOST_SLOT_SIZE_V1 : 0;
+     if (!size || size > UINT32_MAX || stack_limit_offset > size)
+         return STATUS_NO_MEMORY;
+-    if (!(object.page_vprot = malloc( page_count ))) return STATUS_NO_MEMORY;
++    if (!(object.page_vprot = malloc( governed_count ))) return STATUS_NO_MEMORY;
+     memset( object.page_vprot, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED, page_count );
++    memset( object.page_vprot + page_count, 0, governed_count - page_count );
+     if (guard_page)
+     {
+-        /* Darwin's 16 KiB host granule must not widen Windows' logical stack
+-         * guard.  The high source stays RW/NX; only the frozen 4 KiB catalog
+-         * records page zero and the single guard page.  Growth is deliberately
+-         * unavailable while translated capabilities remain zero. */
++        /* mprotect's smallest unit is Darwin's 16 KiB host granule, so the
++         * Windows logical stack guard occupies one whole granule (four 4 KiB
++         * guest pages): pages zero..two uncommitted, page three the guard.
++         * StackLimit then sits at the first writable granule and no committed
++         * page is demoted.  Growth stays unavailable while translated
++         * capabilities remain zero. */
+         object.page_vprot[0] = 0;
+-        object.page_vprot[1] =
++        object.page_vprot[1] = 0;
++        object.page_vprot[2] = 0;
++        object.page_vprot[3] =
+             VPROT_READ | VPROT_WRITE | VPROT_COMMITTED | VPROT_GUARD;
+     }
+ 

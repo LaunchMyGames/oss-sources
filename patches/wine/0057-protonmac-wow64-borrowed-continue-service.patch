@@ -1,0 +1,108 @@
+From 589e4d5f8d03cde3f6555d35d1dbf40926b0d713 Mon Sep 17 00:00:00 2001
+From: ProtonMac <protonmac@local>
+Date: Fri, 28 Aug 2026 13:00:00 +0000
+Subject: [PATCH] wow64: Publish borrowed Continue service policy
+
+Expose a small versioned policy query for FEX's active execution-borrow path.
+It identifies only the actual wow64_NtContinue and wow64_NtContinueEx entries
+by comparing their service-table thunk pointers, never by hard-coded syscall
+numbers.  Other services are returned as deny.
+---
+ dlls/wow64/syscall.c                                | 29 +++++++++++++++++++
+ dlls/wow64/wow64.spec                               |  1 +
+ include/wine/protonmac_wow64_borrowed_continue_v1.h | 17 +++++++++++
+ 3 files changed, 47 insertions(+)
+
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -35,6 +35,7 @@
+ #include "wine/protonmac_wow64_stack_transaction_v1.h"
+ #include "wine/protonmac_wow64_apc_v1.h"
+ #include "wine/protonmac_wow64_exception_v1.h"
++#include "wine/protonmac_wow64_borrowed_continue_v1.h"
+ #include "wine/protonmac_wow64_thread_activation_v1.h"
+ #include "wow64_private.h"
+ #include "wine/debug.h"
+@@ -2321,7 +2322,36 @@ NTSTATUS WINAPI ProtonMacWow64SystemServiceArgumentsSize( UINT num, ULONG *size
+     return STATUS_SUCCESS;
+ }
+ 
+ 
++/**********************************************************************
++ * ProtonMacWow64BorrowedContinuePolicyV1  (wow64.@)
++ *
++ * Identify only the two actual service-table thunks that can consume an
++ * active FEX execution borrow.  This intentionally compares the published
++ * thunk address instead of baking any syscall number into the ABI.
++ */
++NTSTATUS WINAPI ProtonMacWow64BorrowedContinuePolicyV1(
++    UINT num, struct FEXProtonMacWOW64BorrowedContinuePolicyV1 *policy )
++{
++    UINT id = num & 0xfff;
++    const SYSTEM_SERVICE_TABLE *table = &syscall_tables[(num >> 12) & 3];
++    syscall_thunk thunk;
++
++    if (!policy || policy->StructSize != sizeof(*policy) ||
++        policy->ABIVersion != FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_ABI_V1 ||
++        policy->Action || policy->Reserved)
++        return STATUS_INVALID_PARAMETER;
++    if (id >= table->ServiceLimit) return STATUS_INVALID_SYSTEM_SERVICE;
++    thunk = (syscall_thunk)table->ServiceTable[id];
++    policy->Action = FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_DENY_V1;
++    if (thunk == wow64_NtContinue)
++        policy->Action = FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_NTCONTINUE_V1;
++    else if (thunk == wow64_NtContinueEx)
++        policy->Action = FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_NTCONTINUEEX_V1;
++    return STATUS_SUCCESS;
++}
++
++
+ /**********************************************************************
+  *           cpu_simulate
+  */
+diff --git a/dlls/wow64/wow64.spec b/dlls/wow64/wow64.spec
+--- a/dlls/wow64/wow64.spec
++++ b/dlls/wow64/wow64.spec
+@@ -25,5 +25,6 @@
+ @ stub Wow64SuspendLocalThread
+ @ stdcall -norelay Wow64SystemServiceEx(long ptr)
+ @ stdcall ProtonMacWow64SystemServiceArgumentsSize(long ptr)
++@ stdcall ProtonMacWow64BorrowedContinuePolicyV1(long ptr)
+ @ stub Wow64ValidateUserCallTarget
+ @ stub Wow64ValidateUserCallTargetFilter
+diff --git a/include/Makefile.in b/include/Makefile.in
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1142,6 +1142,7 @@
+ 	wine/protonmac_shadow_mutable_v2.h \
+ 	wine/protonmac_wow64_internal_mutation_v1.h \
+ 	wine/protonmac_wow64_apc_v1.h \
++	wine/protonmac_wow64_borrowed_continue_v1.h \
+ 	wine/protonmac_wow64_thread_activation_v1.h \
+ 	wine/protonmac_wow64_thread_memory_v2.h \
+ 	wine/protonmac_wow64_unixcall_v1.h \
+diff --git a/include/wine/protonmac_wow64_borrowed_continue_v1.h b/include/wine/protonmac_wow64_borrowed_continue_v1.h
+new file mode 100644
+--- /dev/null
++++ b/include/wine/protonmac_wow64_borrowed_continue_v1.h
+@@ -0,0 +1,17 @@
++/* Keep byte-for-byte in sync with FEX Source/Windows/include/wine/protonmac_wow64_borrowed_continue_v1.h. */
++#pragma once
++
++#include <stdint.h>
++
++#define FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_ABI_V1 UINT32_C(1)
++#define FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_DENY_V1 UINT32_C(0)
++#define FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_NTCONTINUE_V1 UINT32_C(1)
++#define FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_NTCONTINUEEX_V1 UINT32_C(2)
++
++struct FEXProtonMacWOW64BorrowedContinuePolicyV1
++{
++    uint32_t StructSize;
++    uint32_t ABIVersion;
++    uint32_t Action;
++    uint32_t Reserved;
++};
+-- 
+2.47.3

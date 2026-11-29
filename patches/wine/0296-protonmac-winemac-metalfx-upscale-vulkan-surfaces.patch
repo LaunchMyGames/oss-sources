@@ -1,0 +1,365 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] winemac: upscale Vulkan surfaces with MetalFX
+
+  With display mode switches emulated (0667) a game that picks a low mode
+  renders at it and the Mac driver stretches the window to the screen.
+  Direct3D 11/12 games on DXMT are upscaled with MetalFX by DXMT itself.
+  Vulkan games (MoltenVK, and Direct3D games on DXVK) draw straight into
+  the CAMetalLayer's drawables, so Core Animation stretched them with
+  nearest-neighbour sampling.
+
+  WineMetalLayer now upscales for such renderers.  When the layer covers
+  more real pixels on screen than the drawable size the renderer set, the
+  layer keeps screen-sized drawables, reports the renderer's size from
+  drawableSize, and hands out a proxy drawable whose texture has the
+  renderer's size.  Presenting the proxy runs a MetalFX spatial scaler
+  into the real drawable and presents that.  The on-screen size is
+  re-read every 32 frames.  MetalFX is loaded at run time; without it, or
+  when the sizes match, the layer behaves as before.  Only Vulkan
+  surfaces opt in.  PROTONMAC_VULKAN_METALFX=0 turns it off.
+
+  Measured on a Mac mini M1, 1920x1080 display, core0306 plus this
+  driver, with a Vulkan probe that asks for 1280x720 and draws a
+  one-pixel grid: MoltenVK creates a 1280x720 swapchain, the driver logs
+  "MetalFX spatial for Vulkan: 1280x720 -> 1920x1080", 60 fps as before,
+  and the grid lines are even where the unpatched driver showed uneven
+  one- and two-pixel lines.  No game has been run on it yet.
+
+---
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -26,6 +26,8 @@
+ #import <QuartzCore/QuartzCore.h>
+ #include <dlfcn.h>
+ 
++#import <MetalFX/MetalFX.h>
++#include <dlfcn.h>
+ #import "cocoa_window.h"
+ 
+ #include "macdrv_cocoa.h"
+@@ -373,14 +375,42 @@
+     BOOL _requestedOpaque;
+     BOOL _glass;
+     WineWindow* _revealWindow; /* retained while its window waits for this layer's next frame */
++
++    /* ProtonMac: MetalFX upscaling for renderers that draw straight into the layer's drawables (MoltenVK).
++       While active the real drawables are screen-sized, the renderer gets a proxy drawable whose texture has
++       the size it asked for, and presenting the proxy scales that texture into the real drawable. */
++    BOOL _upscaleAllowed;
++    BOOL _upscaleActive;
++    BOOL _requestedFramebufferOnly;
++    CGSize _clientDrawableSize;
++    CGSize _upscaleTargetSize;
++    id _upscaler;                         /* id<MTLFXSpatialScaler> */
++    id<MTLTexture> _upscaleOutput;
++    id<MTLCommandQueue> _upscaleQueue;
++    NSMutableArray* _upscaleInputs;       /* pool of renderer-sized textures */
++    NSUInteger _upscaleNextInput;
++    unsigned int _upscaleCheck;
+ }
+ 
+     - (void) wine_setGlass:(BOOL)glass;
+     - (void) wine_revealWindowOnNextFrame:(WineWindow*)window;
++    - (void) wine_allowUpscaling;
++    - (void) wine_presentUpscaled:(id<MTLTexture>)input into:(id<CAMetalDrawable>)real atTime:(CFTimeInterval)time afterDuration:(CFTimeInterval)duration;
+ 
+ @end
+ 
+ 
++/* The drawable handed to the renderer while WineMetalLayer upscales. */
++@interface WineUpscaleDrawable : NSObject <CAMetalDrawable>
++{
++    WineMetalLayer* _layer;
++    id<CAMetalDrawable> _real;
++    id<MTLTexture> _texture;
++}
++    - (id) initWithLayer:(WineMetalLayer*)layer real:(id<CAMetalDrawable>)real texture:(id<MTLTexture>)texture;
++@end
++
++
+ @interface WineMetalView : WineBaseView
+ {
+     id<MTLDevice> _device;
+@@ -1091,9 +1121,187 @@
+     - (void) dealloc
+     {
+         [_revealWindow release];
++        [_upscaler release];
++        [_upscaleOutput release];
++        [_upscaleQueue release];
++        [_upscaleInputs release];
+         [super dealloc];
+     }
+ 
++    - (void) wine_allowUpscaling
++    {
++        const char *value = getenv("PROTONMAC_VULKAN_METALFX");
++        if (value && value[0] == '0' && !value[1]) return;
++        @synchronized(self)
++        {
++            _upscaleAllowed = YES;
++            _requestedFramebufferOnly = self.framebufferOnly;
++        }
++    }
++
++    /* The layer's size on screen in real pixels: under an emulated display mode the view is scaled, so the
++       layer's own bounds stay at the game's mode. */
++    - (CGSize) wine_screenPixelSize
++    {
++        CGRect onScreen = [self convertRect:self.bounds toLayer:nil];
++        CGFloat scale = self.contentsScale > 0 ? self.contentsScale : 1.0;
++        return CGSizeMake(floor(fabs(onScreen.size.width) * scale + 0.5), floor(fabs(onScreen.size.height) * scale + 0.5));
++    }
++
++    /* Decide whether to upscale for the renderer's drawable size and (re)build the scaler.  Caller holds the lock. */
++    - (void) wine_configureUpscaling
++    {
++        CGSize target = [self wine_screenPixelSize];
++        CGSize client = _clientDrawableSize;
++        BOOL want = _upscaleAllowed && client.width >= 64 && client.height >= 64 &&
++                    (target.width >= client.width + 8 || target.height >= client.height + 8);
++        Class descriptorClass = Nil;
++
++        if (want)
++        {
++            static dispatch_once_t once;
++            dispatch_once(&once, ^{ dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LAZY); });
++            descriptorClass = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
++            if (!descriptorClass || !self.device) want = NO;
++        }
++        if (want && _upscaleActive && CGSizeEqualToSize(target, _upscaleTargetSize) && _upscaler &&
++            [(id<MTLFXSpatialScaler>)_upscaler inputWidth] == (NSUInteger)client.width &&
++            [(id<MTLFXSpatialScaler>)_upscaler inputHeight] == (NSUInteger)client.height &&
++            [(id<MTLFXSpatialScaler>)_upscaler colorTextureFormat] == self.pixelFormat)
++            return;
++
++        [_upscaler release]; _upscaler = nil;
++        [_upscaleOutput release]; _upscaleOutput = nil;
++        [_upscaleInputs release]; _upscaleInputs = nil;
++        _upscaleActive = NO;
++        if (want)
++        {
++            MTLFXSpatialScalerDescriptor* desc = [[[descriptorClass alloc] init] autorelease];
++            MTLTextureDescriptor* td;
++            NSUInteger i;
++
++            target.width = MAX(target.width, client.width);
++            target.height = MAX(target.height, client.height);
++            desc.inputWidth = client.width;
++            desc.inputHeight = client.height;
++            desc.outputWidth = target.width;
++            desc.outputHeight = target.height;
++            desc.colorTextureFormat = self.pixelFormat;
++            desc.outputTextureFormat = self.pixelFormat;
++            desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
++            _upscaler = [desc newSpatialScalerWithDevice:self.device];
++            if (_upscaler)
++            {
++                td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:self.pixelFormat width:target.width height:target.height mipmapped:NO];
++                td.usage = [(id<MTLFXSpatialScaler>)_upscaler outputTextureUsage] | MTLTextureUsageShaderRead;
++                td.storageMode = MTLStorageModePrivate;
++                _upscaleOutput = [self.device newTextureWithDescriptor:td];
++                td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:self.pixelFormat width:client.width height:client.height mipmapped:NO];
++                td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | [(id<MTLFXSpatialScaler>)_upscaler colorTextureUsage];
++                td.storageMode = MTLStorageModePrivate;
++                _upscaleInputs = [[NSMutableArray alloc] init];
++                for (i = 0; i < 4; i++)
++                {
++                    id<MTLTexture> texture = [self.device newTextureWithDescriptor:td];
++                    if (texture) { [_upscaleInputs addObject:texture]; [texture release]; }
++                }
++                if (!_upscaleQueue) _upscaleQueue = [self.device newCommandQueue];
++            }
++            if (_upscaler && _upscaleOutput && [_upscaleInputs count] == 4 && _upscaleQueue)
++            {
++                _upscaleActive = YES;
++                _upscaleTargetSize = target;
++                [super setFramebufferOnly:NO];
++                [super setDrawableSize:target];
++                fprintf(stderr, "winemac: MetalFX spatial for Vulkan: %dx%d -> %dx%d\n", (int)client.width, (int)client.height, (int)target.width, (int)target.height);
++                return;
++            }
++            [_upscaler release]; _upscaler = nil;
++            [_upscaleOutput release]; _upscaleOutput = nil;
++            [_upscaleInputs release]; _upscaleInputs = nil;
++        }
++        if ([super framebufferOnly] != _requestedFramebufferOnly) [super setFramebufferOnly:_requestedFramebufferOnly];
++        if (client.width > 0 && client.height > 0 && !CGSizeEqualToSize([super drawableSize], client)) [super setDrawableSize:client];
++    }
++
++    - (void) setDrawableSize:(CGSize)size
++    {
++        @synchronized(self)
++        {
++            if (!_upscaleAllowed) { [super setDrawableSize:size]; return; }
++            _clientDrawableSize = size;
++            [self wine_configureUpscaling];
++        }
++    }
++
++    - (CGSize) drawableSize
++    {
++        @synchronized(self)
++        {
++            if (_upscaleActive) return _clientDrawableSize;
++        }
++        return [super drawableSize];
++    }
++
++    - (void) setFramebufferOnly:(BOOL)framebufferOnly
++    {
++        @synchronized(self)
++        {
++            _requestedFramebufferOnly = framebufferOnly;
++            if (_upscaleActive) return;
++        }
++        [super setFramebufferOnly:framebufferOnly];
++    }
++
++    - (BOOL) framebufferOnly
++    {
++        @synchronized(self)
++        {
++            if (_upscaleActive) return _requestedFramebufferOnly;
++        }
++        return [super framebufferOnly];
++    }
++
++    - (void) setPixelFormat:(MTLPixelFormat)pixelFormat
++    {
++        [super setPixelFormat:pixelFormat];
++        @synchronized(self)
++        {
++            if (_upscaleAllowed && _clientDrawableSize.width > 0) [self wine_configureUpscaling];
++        }
++    }
++
++    - (void) wine_presentUpscaled:(id<MTLTexture>)input into:(id<CAMetalDrawable>)real atTime:(CFTimeInterval)time afterDuration:(CFTimeInterval)duration
++    {
++        @synchronized(self)
++        {
++            id<MTLFXSpatialScaler> scaler = (id<MTLFXSpatialScaler>)_upscaler;
++            id<MTLCommandBuffer> cmd;
++            id<MTLBlitCommandEncoder> blit;
++            id<MTLTexture> target = real.texture;
++
++            if (!real) return;
++            if (!scaler || !_upscaleOutput || !target || target.width != _upscaleOutput.width || target.height != _upscaleOutput.height ||
++                input.width != scaler.inputWidth || input.height != scaler.inputHeight || !(cmd = [_upscaleQueue commandBuffer]))
++            {
++                [real present]; /* the layer was reconfigured under this frame: show the drawable as is */
++                return;
++            }
++            scaler.colorTexture = input;
++            scaler.outputTexture = _upscaleOutput;
++            [scaler encodeToCommandBuffer:cmd];
++            blit = [cmd blitCommandEncoder];
++            [blit copyFromTexture:_upscaleOutput sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
++                       sourceSize:MTLSizeMake(target.width, target.height, 1)
++                        toTexture:target destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
++            [blit endEncoding];
++            if (time > 0) [cmd presentDrawable:real atTime:time];
++            else if (duration > 0) [cmd presentDrawable:real afterMinimumDuration:duration];
++            else [cmd presentDrawable:real];
++            [cmd commit];
++        }
++    }
++
+     /* Called on the main thread when the window is ordered onto the screen while this layer
+        still shows its last frame from before (or none).  The renderer's next frame reveals it. */
+     - (void) wine_revealWindowOnNextFrame:(WineWindow*)window
+@@ -1132,6 +1340,19 @@
+             else
+                 presented();
+         }
++        if (_upscaleAllowed && drawable)
++        {
++            @synchronized(self)
++            {
++                /* The window can change size without the renderer touching the drawable size. */
++                if (!(++_upscaleCheck & 31)) [self wine_configureUpscaling];
++                if (_upscaleActive && drawable.texture.width == _upscaleOutput.width && drawable.texture.height == _upscaleOutput.height)
++                {
++                    id<MTLTexture> input = [_upscaleInputs objectAtIndex:_upscaleNextInput++ % [_upscaleInputs count]];
++                    return [[[WineUpscaleDrawable alloc] initWithLayer:self real:drawable texture:input] autorelease];
++                }
++            }
++        }
+         return drawable;
+     }
+ 
+@@ -1146,6 +1367,40 @@
+ @end
+ 
+ 
++@implementation WineUpscaleDrawable
++
++    - (id) initWithLayer:(WineMetalLayer*)layer real:(id<CAMetalDrawable>)real texture:(id<MTLTexture>)texture
++    {
++        self = [super init];
++        if (self)
++        {
++            _layer = [layer retain];
++            _real = [real retain];
++            _texture = [texture retain];
++        }
++        return self;
++    }
++
++    - (void) dealloc
++    {
++        [_layer release];
++        [_real release];
++        [_texture release];
++        [super dealloc];
++    }
++
++    - (id<MTLTexture>) texture { return _texture; }
++    - (CAMetalLayer*) layer { return _layer; }
++    - (void) present { [_layer wine_presentUpscaled:_texture into:_real atTime:0 afterDuration:0]; }
++    - (void) presentAtTime:(CFTimeInterval)presentationTime { [_layer wine_presentUpscaled:_texture into:_real atTime:presentationTime afterDuration:0]; }
++    - (void) presentAfterMinimumDuration:(CFTimeInterval)duration { [_layer wine_presentUpscaled:_texture into:_real atTime:0 afterDuration:duration]; }
++    - (void) addPresentedHandler:(MTLDrawablePresentedHandler)block { [_real addPresentedHandler:block]; }
++    - (CFTimeInterval) presentedTime { return [_real presentedTime]; }
++    - (NSUInteger) drawableID { return [_real drawableID]; }
++
++@end
++
++
+ @implementation WineMetalView
+ 
+     - (id) initWithFrame:(NSRect)frame device:(id<MTLDevice>)device
+@@ -4438,6 +4693,13 @@
+ macdrv_metal_swapchain macdrv_create_offscreen_swapchain(void* hwnd, CGRect bounds)
+ {
+     return (macdrv_metal_swapchain)[[CAContextSwapChain alloc] initWithHwnd:hwnd bounds:bounds];
++}
++
++/* ProtonMac: let a layer upscale with MetalFX for a renderer that draws into its drawables (Vulkan). */
++void macdrv_metal_layer_allow_upscaling(macdrv_metal_layer l)
++{
++    CALayer* layer = (CALayer*)l;
++    if ([layer isKindOfClass:[WineMetalLayer class]]) [(WineMetalLayer*)layer wine_allowUpscaling];
+ }
+ 
+ macdrv_metal_layer macdrv_swapchain_get_layer(macdrv_metal_swapchain swapchain)
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -532,6 +532,7 @@
+ extern macdrv_metal_swapchain macdrv_create_view_swapchain(macdrv_view v);
+ extern macdrv_metal_swapchain macdrv_create_offscreen_swapchain(void* hwnd, CGRect bounds);
+ extern macdrv_metal_layer macdrv_swapchain_get_layer(macdrv_metal_swapchain swapchain);
++extern void macdrv_metal_layer_allow_upscaling(macdrv_metal_layer l);
+ extern void macdrv_destroy_swapchain(macdrv_metal_swapchain swapchain);
+ extern void macdrv_window_create_ca_layer_host_view(macdrv_window w, unsigned int context_id);
+ extern void macdrv_window_release_ca_layer_host_view(macdrv_window w, unsigned int context_id);
+--- a/dlls/winemac.drv/vulkan.c
++++ b/dlls/winemac.drv/vulkan.c
+@@ -59,6 +59,7 @@
+         create_info_host.pNext = NULL;
+         create_info_host.flags = 0; /* reserved */
+         create_info_host.pLayer = macdrv_swapchain_get_layer(surface->metal_swapchain);
++        macdrv_metal_layer_allow_upscaling(macdrv_swapchain_get_layer(surface->metal_swapchain));
+ 
+         res = instance->p_vkCreateMetalSurfaceEXT(instance->host.instance, &create_info_host, NULL /* allocator */, handle);
+     }

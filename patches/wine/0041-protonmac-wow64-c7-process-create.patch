@@ -1,0 +1,170 @@
+diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
+index 897379d104e156c86699d11ba6744323f9011858..52dc2ddf5eeb2d7490d19b37ad1b5c960d7da5a3 100644
+--- a/dlls/wow64/process.c
++++ b/dlls/wow64/process.c
+@@ -72,24 +72,72 @@ static BOOL is_process_id_wow64( const CLIENT_ID *id )
+ }
+ 
+ 
+-static RTL_USER_PROCESS_PARAMETERS *process_params_32to64( RTL_USER_PROCESS_PARAMETERS **params,
+-                                                           RTL_USER_PROCESS_PARAMETERS32 *params32 )
++static NTSTATUS process_params_32to64( RTL_USER_PROCESS_PARAMETERS **params,
++                                       RTL_USER_PROCESS_PARAMETERS32 *params32 )
+ {
+     UNICODE_STRING image, dllpath, curdir, cmdline, title, desktop, shell, runtime;
++    void *environment = NULL, *package_dependency_data = NULL;
+     RTL_USER_PROCESS_PARAMETERS *ret;
++    NTSTATUS status;
+ 
+     *params = NULL;
+-    if (RtlCreateProcessParametersEx( &ret, unicode_str_32to64( &image, &params32->ImagePathName ),
+-                                      unicode_str_32to64( &dllpath, &params32->DllPath ),
+-                                      unicode_str_32to64( &curdir, &params32->CurrentDirectory.DosPath ),
+-                                      unicode_str_32to64( &cmdline, &params32->CommandLine ),
+-                                      ULongToPtr( params32->Environment ),
+-                                      unicode_str_32to64( &title, &params32->WindowTitle ),
+-                                      unicode_str_32to64( &desktop, &params32->Desktop ),
+-                                      unicode_str_32to64( &shell, &params32->ShellInfo ),
+-                                      unicode_str_32to64( &runtime, &params32->RuntimeInfo ),
+-                                      PROCESS_PARAMS_FLAG_NORMALIZED ))
+-        return NULL;
++    if (!params32) return STATUS_INVALID_PARAMETER;
++    params32 = protonmac_wow64_native_ptr( params32, sizeof(*params32),
++                                           PROTONMAC_WOW64_GUEST_ACCESS_READ );
++    if (!params32) return STATUS_ACCESS_VIOLATION;
++    if (params32->Size < sizeof(*params32) || params32->AllocationSize < params32->Size)
++        return STATUS_INVALID_PARAMETER;
++
++#define CONVERT_PROCESS_STRING(name, field) \
++    do \
++    { \
++        if (!unicode_str_32to64( &(name), &(field) ) && \
++            ((field).Buffer || (field).Length || (field).MaximumLength)) \
++            return STATUS_ACCESS_VIOLATION; \
++    } while (0)
++
++    CONVERT_PROCESS_STRING( image, params32->ImagePathName );
++    CONVERT_PROCESS_STRING( dllpath, params32->DllPath );
++    CONVERT_PROCESS_STRING( curdir, params32->CurrentDirectory.DosPath );
++    CONVERT_PROCESS_STRING( cmdline, params32->CommandLine );
++    CONVERT_PROCESS_STRING( title, params32->WindowTitle );
++    CONVERT_PROCESS_STRING( desktop, params32->Desktop );
++    CONVERT_PROCESS_STRING( shell, params32->ShellInfo );
++    CONVERT_PROCESS_STRING( runtime, params32->RuntimeInfo );
++#undef CONVERT_PROCESS_STRING
++
++    if (params32->Environment)
++    {
++        const WCHAR *source;
++        WCHAR *copy;
++
++        if (params32->EnvironmentSize < 2 * sizeof(WCHAR) ||
++            params32->EnvironmentSize > 16 * 1024 * 1024 ||
++            (params32->EnvironmentSize & (sizeof(WCHAR) - 1)))
++            return STATUS_INVALID_PARAMETER;
++        source = protonmac_wow64_guest_ptr( ULongToPtr( params32->Environment ),
++                                            params32->EnvironmentSize,
++                                            PROTONMAC_WOW64_GUEST_ACCESS_READ );
++        if (!source) return STATUS_ACCESS_VIOLATION;
++        if (source[params32->EnvironmentSize / sizeof(WCHAR) - 1] ||
++            source[params32->EnvironmentSize / sizeof(WCHAR) - 2])
++            return STATUS_INVALID_PARAMETER;
++        copy = Wow64AllocateTemp( params32->EnvironmentSize );
++        memcpy( copy, source, params32->EnvironmentSize );
++        environment = copy;
++    }
++    else if (params32->EnvironmentSize) return STATUS_INVALID_PARAMETER;
++
++    if (params32->PackageDependencyData &&
++        !(package_dependency_data = protonmac_wow64_guest_ptr(
++            ULongToPtr( params32->PackageDependencyData ), sizeof(ULONG),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ )))
++        return STATUS_ACCESS_VIOLATION;
++
++    status = RtlCreateProcessParametersEx( &ret, &image, &dllpath, &curdir, &cmdline,
++                                           environment, &title, &desktop, &shell, &runtime,
++                                           PROCESS_PARAMS_FLAG_NORMALIZED );
++    if (status) return status;
+ 
+     ret->DebugFlags            = params32->DebugFlags;
+     ret->ConsoleHandle         = LongToHandle( params32->ConsoleHandle );
+@@ -107,11 +155,11 @@ static RTL_USER_PROCESS_PARAMETERS *process_params_32to64( RTL_USER_PROCESS_PARA
+     ret->dwFlags               = params32->dwFlags;
+     ret->wShowWindow           = params32->wShowWindow;
+     ret->EnvironmentVersion    = params32->EnvironmentVersion;
+-    ret->PackageDependencyData = ULongToPtr( params32->PackageDependencyData );
++    ret->PackageDependencyData = package_dependency_data;
+     ret->ProcessGroupId        = params32->ProcessGroupId;
+     ret->LoaderThreads         = params32->LoaderThreads;
+     *params = ret;
+-    return ret;
++    return STATUS_SUCCESS;
+ }
+ 
+ 
+@@ -559,6 +607,7 @@ NTSTATUS WINAPI wow64_NtCreateUserProcess( UINT *args )
+     PS_ATTRIBUTE_LIST32 *attr32 = get_ptr( &args );
+ 
+     struct object_attr64 process_attr, thread_attr;
++    OBJECT_ATTRIBUTES *process_attr64, *thread_attr64;
+     RTL_USER_PROCESS_PARAMETERS *params;
+     PS_CREATE_INFO info;
+     PS_ATTRIBUTE_LIST *attr;
+@@ -566,18 +615,47 @@ NTSTATUS WINAPI wow64_NtCreateUserProcess( UINT *args )
+ 
+     NTSTATUS status;
+ 
+-    /* The full process-parameter environment and attribute graphs are
+-     * variable-sized guest structures.  The mutable bridge deliberately
+-     * refuses this operation until those graphs are copied under one bounded
+-     * lease instead of returning any logical pointer to native code. */
+-    if (protonmac_shadow_required) return STATUS_NOT_SUPPORTED;
++    if (protonmac_shadow_required)
++    {
++        process_handle_ptr = protonmac_wow64_guest_ptr(
++            process_handle_ptr, sizeof(*process_handle_ptr),
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        thread_handle_ptr = protonmac_wow64_guest_ptr(
++            thread_handle_ptr, sizeof(*thread_handle_ptr),
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        info32 = protonmac_wow64_guest_ptr(
++            info32, sizeof(*info32),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ |
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!process_handle_ptr || !thread_handle_ptr || !info32)
++            return STATUS_ACCESS_VIOLATION;
++    }
++
+     *process_handle_ptr = *thread_handle_ptr = 0;
++    if (info32->Size != sizeof(*info32) || info32->State != PsCreateInitialState)
++        return STATUS_INVALID_PARAMETER;
++    memset( &info, 0, sizeof(info) );
++    info.Size = sizeof(info);
++    info.State = info32->State;
++    info.InitState.InitFlags = info32->InitState.InitFlags;
++    info.InitState.AdditionalFileAccess = info32->InitState.AdditionalFileAccess;
++
++    process_attr64 = objattr_32to64( &process_attr, process_attr32 );
++    thread_attr64 = objattr_32to64( &thread_attr, thread_attr32 );
++    if ((process_attr32 && (!process_attr64 || process_attr64->Length != sizeof(*process_attr64))) ||
++        (thread_attr32 && (!thread_attr64 || thread_attr64->Length != sizeof(*thread_attr64))))
++        return STATUS_ACCESS_VIOLATION;
++    if ((status = process_params_32to64( &params, params32 ))) return status;
++    attr = ps_attributes_32to64( &attr, attr32 );
++    if (!attr)
++    {
++        RtlDestroyProcessParameters( params );
++        return attr32 ? STATUS_ACCESS_VIOLATION : STATUS_INVALID_PARAMETER;
++    }
++
+     status = NtCreateUserProcess( &process_handle, &thread_handle, process_access, thread_access,
+-                                  objattr_32to64( &process_attr, process_attr32 ),
+-                                  objattr_32to64( &thread_attr, thread_attr32 ),
+-                                  process_flags, thread_flags,
+-                                  process_params_32to64( &params, params32),
+-                                  &info, ps_attributes_32to64( &attr, attr32 ));
++                                  process_attr64, thread_attr64, process_flags, thread_flags,
++                                  params, &info, attr );
+     put_handle( process_handle_ptr, process_handle );
+     put_handle( thread_handle_ptr, thread_handle );
+     put_ps_create_info( info32, &info );

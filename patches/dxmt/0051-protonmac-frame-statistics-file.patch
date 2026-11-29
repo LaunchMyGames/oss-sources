@@ -1,0 +1,397 @@
+Subject: [PATCH] protonmac: optional frame statistics hook ABI
+
+Expose thin LGPL frame-statistics hooks in winemetal and swapchains
+that delegate to an optional external libprotonmac_telemetry.dylib via
+dlopen and return disabled (0) when absent.
+---
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 7be20c8..c83a88a 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -9,6 +9,7 @@
+ #include "dxmt_context.hpp"
+ #include "dxmt_hud_state.hpp"
+ #include "dxmt_protonmac_stats.hpp"
++#include "dxmt_protonmac_frame_file.hpp"
+ #include "dxmt_statistics.hpp"
+ #include "dxmt_presenter.hpp"
+ #include "log/log.hpp"
+@@ -489,6 +490,7 @@ public:
+   STDMETHODCALLTYPE
+   ResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format,
+                 UINT flags) final {
++    frame_file_.restart(); /* ProtonMac: the interval across a resize is not a frame */
+     /* BufferCount ignored */
+     if (Width == 0 || Height == 0) {
+       wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
+@@ -665,6 +667,8 @@ public:
+         scale = props.screen_scale; /* the panel's own pixels, not the half-resolution desktop */
+       uint32_t target_width = (uint32_t)(props.bounds_width * scale + 0.5);
+       uint32_t target_height = (uint32_t)(props.bounds_height * scale + 0.5);
++      layer_width_ = target_width;
++      layer_height_ = target_height;
+       if (target_width > width || target_height > height) {
+         output_width_ = std::max(target_width, width);
+         output_height_ = std::max(target_height, height);
+@@ -845,6 +849,8 @@ public:
+     if (should_exit_fs)
+       SetFullscreenState(FALSE, nullptr);
+ 
++    frame_file_.begin();
++
+     std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
+ 
+     RefitToLayer();
+@@ -853,6 +859,7 @@ public:
+     if (hr == DXGI_STATUS_OCCLUDED) {
+       // flush commands without presenting
+       device_context_->Commit();
++      frame_file_.restart();
+       return hr;
+     }
+ 
+@@ -908,6 +915,9 @@ public:
+ 
+     cmd_queue.PresentBoundary();
+ 
++    /* ProtonMac: one frame for the per-executable frame statistics file */
++    frame_file_.end(backbuffer_desc_.Width, backbuffer_desc_.Height, layer_width_, layer_height_, upscale, false);
++
+     return hr;
+   };
+ 
+@@ -1223,6 +1233,8 @@ private:
+   uint32_t refit_counter_ = 0;
+   uint32_t output_width_ = 0, output_height_ = 0;
+   uint32_t last_logged_output_width_ = ~0u, last_logged_output_height_ = ~0u;
++  uint32_t layer_width_ = 0, layer_height_ = 0; /* the layer's pixels as FitOutputSize last saw them (fit mode) */
++  ProtonMacFrameFile frame_file_{11};
+ };
+ 
+ HRESULT
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 3e1e34b..ddc1b1e 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -20,6 +20,7 @@
+ #include "util_env.hpp"
+ #include "d3d12_command_allocator.hpp"
+ #include "d3d12_interfaces.hpp"
++#include "dxmt_protonmac_frame_file.hpp"
+ #include "thread.hpp"
+ #include <mutex>
+ #include <vector>
+@@ -1642,6 +1643,8 @@ public:
+       }
+     }
+ 
++    protonmac_note_temporal_upscale(pDesc->InputContentWidth, pDesc->InputContentHeight); /* frame statistics file */
++
+     allocator_->InvalidateCurrentPass();
+     auto pass = allocator_->AllocatePass<TemporalUpscaleEncoderData>();
+     pass->type = EncoderType::TemporalUpscale;
+diff --git a/src/d3d12/d3d12_swapchain.cpp b/src/d3d12/d3d12_swapchain.cpp
+index 828eb05..80693ea 100644
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "d3d12_device.hpp"
+ #include "d3d12_framegen.hpp"
++#include "dxmt_protonmac_frame_file.hpp"
+ #include "dxgi_interfaces.h"
+ #include "dxgi_object.hpp"
+ #include "dxmt_hud_state.hpp"
+@@ -149,6 +150,8 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
+   uint32_t output_width_ = 0, output_height_ = 0;
+   uint32_t last_logged_output_width_ = ~0u, last_logged_output_height_ = ~0u;
+   uint32_t refit_counter_ = 0;
++  uint32_t layer_width_ = 0, layer_height_ = 0; /* the layer's pixels as FitOutputSize last saw them */
++  ProtonMacFrameFile frame_file_{12};
+   Rc<SpatialScaler> metalfx_scaler_;
+   WMT::Reference<WMT::Texture> upscaled_;
+   std::unique_ptr<FrameGenerator> framegen_; /* ProtonMac: only with DXMT_METALFX_FRAME_INTERPOLATION=1 */
+@@ -521,6 +524,7 @@ public:
+   HRESULT
+   STDMETHODCALLTYPE
+   ResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format, UINT flags) final {
++    frame_file_.restart(); /* ProtonMac: the interval across a resize is not a frame */
+     if (Width == 0 || Height == 0) {
+       wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
+     } else {
+@@ -641,6 +645,8 @@ public:
+       scale = props.screen_scale;
+     uint32_t target_width = (uint32_t)(props.bounds_width * scale + 0.5);
+     uint32_t target_height = (uint32_t)(props.bounds_height * scale + 0.5);
++    layer_width_ = target_width;
++    layer_height_ = target_height;
+     if (target_width > desc_.Width || target_height > desc_.Height) {
+       output_width_ = std::max(target_width, desc_.Width);
+       output_height_ = std::max(target_height, desc_.Height);
+@@ -831,6 +837,8 @@ public:
+         preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0
+     );
+ 
++    frame_file_.begin();
++
+     RefitToLayer();
+ 
+     auto &backbuffer = backbuffers_[presentation_count_ % backbuffers_.size()];
+@@ -839,6 +847,14 @@ public:
+ 
+     presentation_count_ += 1;
+ 
++    /* ProtonMac: one frame for the per-executable frame statistics file.  With frame interpolation this is
++       still one per Present of the game: the pacer thread's presents never come through here. */
++    if (hr == S_OK)
++      frame_file_.end(desc_.Width, desc_.Height, layer_width_, layer_height_, metalfx_scaler_ != nullptr,
++                      framegen_ != nullptr);
++    else
++      frame_file_.restart();
++
+     return hr;
+   };
+ 
+diff --git a/src/dxmt/dxmt_protonmac_frame_file.hpp b/src/dxmt/dxmt_protonmac_frame_file.hpp
+new file mode 100644
+index 0000000..7db81e6
+--- /dev/null
++++ b/src/dxmt/dxmt_protonmac_frame_file.hpp
+@@ -0,0 +1,76 @@
++#pragma once
++
++// ProtonMac: the swap chain side of the per-executable frame statistics file the launcher reads
++// (<cache dir>/ProtonMac/frame-stats/<exe>.json; optional libprotonmac_telemetry.dylib keeps the histograms and
++// writes it). One object per swap chain: two clock reads and one unix call per Present, nothing else.
++// A frame is the interval between two Presents of the same swap chain on the game's thread, so frames
++// MetalFX frame interpolation generates are never counted.
++
++#include "dxmt_protonmac_stats.hpp"
++#include "winemetal.h"
++#include <atomic>
++
++namespace dxmt {
++
++// The input size of the last MetalFX temporal upscale (XeSS, DLSS) recorded since the previous Present,
++// width << 32 | height; 0 = none. A game that upscales itself has a full-size back buffer, so this is the
++// only place its real render size shows.
++inline std::atomic<uint64_t> g_protonmac_temporal_input{0};
++
++inline void
++protonmac_note_temporal_upscale(uint32_t input_width, uint32_t input_height) {
++  g_protonmac_temporal_input.store(((uint64_t)input_width << 32) | input_height, std::memory_order_relaxed);
++}
++
++class ProtonMacFrameFile {
++public:
++  explicit ProtonMacFrameFile(uint32_t api) { sample_.api = api; }
++
++  ~ProtonMacFrameFile() {
++    if (enabled_ && presented_)
++      WMTFrameStatsFlush();
++  }
++
++  // first thing in a Present that will show a frame
++  void
++  begin() {
++    if (enabled_)
++      enter_ns_ = protonmac_now_ns();
++  }
++
++  // the next Present does not end a frame (resized back buffer, occluded or failed Present)
++  void
++  restart() {
++    previous_ns_ = 0;
++  }
++
++  // last thing in that Present. output = the layer's pixels when known, else 0
++  void
++  end(uint32_t render_width, uint32_t render_height, uint32_t output_width, uint32_t output_height,
++      bool metalfx_spatial, bool frame_generation) {
++    if (!enabled_)
++      return;
++    uint64_t temporal = g_protonmac_temporal_input.exchange(0, std::memory_order_relaxed);
++    sample_.interval_ns = previous_ns_ ? enter_ns_ - previous_ns_ : 0;
++    sample_.present_ns = protonmac_now_ns() - enter_ns_;
++    sample_.render_width = render_width;
++    sample_.render_height = render_height;
++    sample_.output_width = output_width ? output_width : render_width;
++    sample_.output_height = output_height ? output_height : render_height;
++    sample_.flags = (metalfx_spatial ? WMT_FRAME_STATS_METALFX_SPATIAL : 0) |
++                    (temporal ? WMT_FRAME_STATS_TEMPORAL_UPSCALER : 0) |
++                    (frame_generation ? WMT_FRAME_STATS_FRAME_GENERATION : 0);
++    sample_.scaler_input_width = (uint32_t)(temporal >> 32);
++    sample_.scaler_input_height = (uint32_t)temporal;
++    previous_ns_ = enter_ns_;
++    presented_ = true;
++    enabled_ = WMTFrameStatsPresent(&sample_) != 0;
++  }
++
++private:
++  WMTFrameStatsSample sample_{};
++  uint64_t enter_ns_ = 0, previous_ns_ = 0;
++  bool enabled_ = true, presented_ = false;
++};
++
++} // namespace dxmt
+diff --git a/src/winemetal/unix/frame_stats.h b/src/winemetal/unix/frame_stats.h
+new file mode 100644
+index 0000000..fa6b5ed
+--- /dev/null
++++ b/src/winemetal/unix/frame_stats.h
+@@ -0,0 +1,30 @@
++/*
++ * ProtonMac Shared ABI v1 — Optional per-executable frame statistics hook.
++ *
++ * Delegates to libprotonmac_telemetry.dylib when present; returns 0 (disabled)
++ * when the external telemetry library is absent.
++ */
++#ifndef FRAME_STATS_H
++#define FRAME_STATS_H
++
++#include "pipeline_record.h"
++#include "../winemetal.h"
++
++_Static_assert(sizeof(struct WMTFrameStatsSample) == sizeof(struct pm_frame_stats_sample_v1), "WMTFrameStatsSample ABI");
++
++static inline int
++wmt_frame_stats_present(const struct WMTFrameStatsSample *sample, uint64_t busy_ns) {
++  const pm_telemetry_api_v1 *api = pm_telemetry_api();
++  if (!api || !api->frame_stats_present)
++    return 0;
++  return api->frame_stats_present((const struct pm_frame_stats_sample_v1 *)sample, busy_ns);
++}
++
++static inline void
++wmt_frame_stats_flush(void) {
++  const pm_telemetry_api_v1 *api = pm_telemetry_api();
++  if (api && api->frame_stats_flush)
++    api->frame_stats_flush();
++}
++
++#endif
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 81cd8e9..6a1979f 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -24,6 +24,7 @@
+ #include "../airconv_thunks.h"
+ #include "protonmac_framegen_abi.h"
+ #include "pipeline_record.h"
++#include "frame_stats.h"
+ 
+ typedef int NTSTATUS;
+ #define STATUS_SUCCESS 0
+@@ -4004,6 +4005,17 @@ _WMTSetProcessName(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++/* ProtonMac: per-executable frame statistics hook (delegates to optional libprotonmac_telemetry.dylib) */
++static NTSTATUS
++_WMTFrameStats(void *obj) {
++  struct unixcall_frame_stats *params = obj;
++  if (params->flush)
++    wmt_frame_stats_flush();
++  else
++    params->ret_enabled = (uint32_t)wmt_frame_stats_present(&params->sample, UINT64_MAX);
++  return STATUS_SUCCESS;
++}
++
+ const void *__wine_unix_call_funcs[] = {
+     &_NSObject_retain,
+     &_NSObject_release,
+@@ -4167,6 +4179,7 @@ const void *__wine_unix_call_funcs[] = {
+     &_WMTFrameGen_present,
+     &_WMTFrameGen_noop,
+     &_WMTSetProcessName,
++    &_WMTFrameStats,
+ };
+ 
+ #ifndef DXMT_NATIVE
+@@ -4333,6 +4346,7 @@ const void *__wine_unix_call_wow64_funcs[] = {
+     &_WMTFrameGen_present,
+     &_WMTFrameGen_noop,
+     &_WMTSetProcessName,
++    &_WMTFrameStats,
+ };
+ #endif
+ 
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 6217e47..0d7870c 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2339,6 +2339,28 @@ struct DXIL2MSL_RESULT;
+  * the unix side forwards it to optional DXIL converter and telemetry hooks. */
+ WINEMETAL_API void WMTSetProcessName(const char *name);
+ 
++/* ProtonMac: optional per-executable frame statistics hook (libprotonmac_telemetry.dylib).
++ * d3d11.dll and d3d12.dll call WMTFrameStatsPresent once per Present that shows a frame. */
++enum WMTFrameStatsFlags {
++  WMT_FRAME_STATS_METALFX_SPATIAL = 1,
++  WMT_FRAME_STATS_TEMPORAL_UPSCALER = 2,
++  WMT_FRAME_STATS_FRAME_GENERATION = 4,
++};
++
++struct WMTFrameStatsSample {
++  uint64_t interval_ns;
++  uint64_t present_ns;
++  uint32_t api;
++  uint32_t flags;
++  uint32_t render_width, render_height;
++  uint32_t output_width, output_height;
++  uint32_t scaler_input_width, scaler_input_height;
++};
++
++/* returns 0 when statistics are off or telemetry hook is absent */
++WINEMETAL_API int WMTFrameStatsPresent(const struct WMTFrameStatsSample *sample);
++WINEMETAL_API void WMTFrameStatsFlush(void);
++
+ WINEMETAL_API int DXILCompile(const struct DXIL2MSL_ARGS *args, struct DXIL2MSL_RESULT *result);
+ WINEMETAL_API void DXILFree(struct DXIL2MSL_RESULT *result);
+ 
+diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
+index 7462846..5d7cef5 100644
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1562,6 +1562,24 @@ WMTSetProcessName(const char *name) {
+   UNIX_CALL(161, &params);
+ }
+ 
++WINEMETAL_API int
++WMTFrameStatsPresent(const struct WMTFrameStatsSample *sample) {
++  struct unixcall_frame_stats params;
++  params.sample = *sample;
++  params.flush = 0;
++  params.ret_enabled = 0;
++  UNIX_CALL(162, &params);
++  return (int)params.ret_enabled;
++}
++
++WINEMETAL_API void
++WMTFrameStatsFlush(void) {
++  struct unixcall_frame_stats params;
++  memset(&params, 0, sizeof(params));
++  params.flush = 1;
++  UNIX_CALL(162, &params);
++}
++
+ WINEMETAL_API int
+ DXILCompile(const struct DXIL2MSL_ARGS *args, struct DXIL2MSL_RESULT *result) {
+   struct unixcall_dxil_compile params;
+diff --git a/src/winemetal/winemetal_thunks.h b/src/winemetal/winemetal_thunks.h
+index d18db0d..f454f6d 100644
+--- a/src/winemetal/winemetal_thunks.h
++++ b/src/winemetal/winemetal_thunks.h
+@@ -348,6 +348,12 @@ struct unixcall_setprocessname {
+   char name[160];
+ };
+ 
++struct unixcall_frame_stats {
++  struct WMTFrameStatsSample sample; /* no pointers: the same layout for 32-bit callers */
++  uint32_t flush;                    /* 1: write the file now, sample unused */
++  uint32_t ret_enabled;
++};
++
+ struct unixcall_bootstrap {
+   char name[128];
+   uint32_t mach_port;

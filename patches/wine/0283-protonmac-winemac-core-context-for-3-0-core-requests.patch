@@ -1,0 +1,62 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] winemac.drv: give 3.0/3.1 core-profile requests a 3.2 core context
+
+  macOS has no OpenGL 3.0 or 3.1 context: only legacy 2.1, or a 3.2+ core
+  profile that macOS serves as 4.1.  macdrv_wglCreateContextAttribsARB
+  refuses every 3.0/3.1 request ("Profile version 3.0 not supported").
+
+  SDL asks for exactly MAJOR 3 / MINOR 0 / PROFILE_MASK CORE when an app sets
+  SDL_GL_CONTEXT_PROFILE_CORE with version 3.0.  Endless Sky (404410) does
+  this (+wgl trace, sweep 2026-11-08).  It then falls back to its
+  "experimental OpenGL 2" path, whose shaders fail to compile, and never
+  paints.  Its GL3 shaders take their #version from the context's
+  GL_SHADING_LANGUAGE_VERSION (410 on macOS), so a core context is all it
+  needs.
+
+  A 3.0/3.1 request that explicitly asks for the core profile, or for a
+  forward-compatible context, wants no deprecated features.  Give it the
+  3.2 core context; Wine 0647 already serves 3.2+ core requests without the
+  forward-compatible flag.  Plain 3.0/3.1 requests, which may use deprecated
+  features, are still refused.  wined3d asks for 4.4, 3.2 and 1.0 only, so
+  it is unaffected.
+
+---
+--- a/dlls/winemac.drv/opengl.c
++++ b/dlls/winemac.drv/opengl.c
+@@ -2109,7 +2109,7 @@
+     struct macdrv_context *context;
+     const int *iptr;
+     int major = 1, minor = 0, profile = WGL_CONTEXT_CORE_PROFILE_BIT_ARB, flags = 0;
+-    BOOL core = FALSE;
++    BOOL core = FALSE, explicit_core_profile = FALSE;
+     GLint renderer_id = 0;
+ 
+     TRACE("format %d, share_context %p, attrib_list %p\n", format, share_context, attrib_list);
+@@ -2151,6 +2151,7 @@
+                     return FALSE;
+                 }
+                 profile = value;
++                explicit_core_profile = (value == WGL_CONTEXT_CORE_PROFILE_BIT_ARB);
+                 break;
+ 
+             default:
+@@ -2158,6 +2159,19 @@
+                 RtlSetLastWin32Error(ERROR_INVALID_PARAMETER);
+                 return FALSE;
+         }
++    }
++
++    /* ProtonMac (Wine 0656): macOS has no 3.0 or 3.1 context, only legacy 2.1 or a 3.2+ core profile.  A 3.0/3.1
++       request that asks for the core profile or for a forward-compatible context wants no deprecated features, so
++       give it the 3.2 core context (which macOS serves as 4.1).  SDL sends exactly this for
++       SDL_GL_CONTEXT_PROFILE_CORE with version 3.0: Endless Sky fell back to a broken GL 2 path.  Plain 3.0/3.1
++       requests, which may use deprecated features, are still refused. */
++    if (major == 3 && minor >= 0 && minor <= 1 &&
++        (explicit_core_profile || (flags & WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB)))
++    {
++        TRACE("creating a 3.2 core context for a %u.%u %s request\n", major, minor,
++              explicit_core_profile ? "core-profile" : "forward-compatible");
++        minor = 2;
+     }
+ 
+     if ((major == 3 && (minor == 2 || minor == 3)) ||

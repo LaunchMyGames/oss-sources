@@ -1,0 +1,2526 @@
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 425a629..2c1e466 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1,103 +1,104 @@
+ /*
+  * Win32 virtual memory functions
+  *
+  * Copyright 1997, 2002, 2020 Alexandre Julliard
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+  * License as published by the Free Software Foundation; either
+  * version 2.1 of the License, or (at your option) any later version.
+  *
+  * This library is distributed in the hope that it will be useful,
+  * but WITHOUT ANY WARRANTY; without even the implied warranty of
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  * Lesser General Public License for more details.
+  *
+  * You should have received a copy of the GNU Lesser General Public
+  * License along with this library; if not, write to the Free Software
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+ #if 0
+ #pragma makedep unix
+ #endif
+ 
+ #include "config.h"
+ 
+ #include <assert.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <limits.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <stdlib.h>
+ #include <time.h>
+ #include <signal.h>
+ #include <sys/types.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+ #include <sys/mman.h>
+ #include <sys/ioctl.h>
+ #ifdef HAVE_SYS_SYSINFO_H
+ # include <sys/sysinfo.h>
+ #endif
+ #ifdef HAVE_SYS_SYSCALL_H
+ # include <sys/syscall.h>
+ #endif
+ #ifdef HAVE_SYS_SYSCTL_H
+ # include <sys/sysctl.h>
+ #endif
+ #ifdef HAVE_SYS_PARAM_H
+ # include <sys/param.h>
+ #endif
+ #ifdef HAVE_SYS_QUEUE_H
+ # include <sys/queue.h>
+ #endif
+ #ifdef HAVE_SYS_USER_H
+ # include <sys/user.h>
+ #endif
+ #ifdef HAVE_LIBPROCSTAT_H
+ # include <libprocstat.h>
+ #endif
+ #include <unistd.h>
+ #include <dlfcn.h>
+ #ifdef HAVE_VALGRIND_VALGRIND_H
+ # include <valgrind/valgrind.h>
+ #endif
+ #if defined(__APPLE__)
+ #define host_page_size mac_host_page_size
+ # include <mach/mach_init.h>
+ # include <mach/mach_vm.h>
+ # include <mach/task.h>
+ # include <mach/thread_state.h>
+ # include <mach/vm_map.h>
+ #undef host_page_size
+ #endif
+ 
+ #if defined(HAVE_LINUX_USERFAULTFD_H) && defined(HAVE_LINUX_FS_H) && !defined(__ANDROID__)
+ # include <linux/userfaultfd.h>
+ # include <linux/fs.h>
+ #if defined(UFFD_FEATURE_WP_ASYNC) && defined(PM_SCAN_WP_MATCHING)
+ #define USE_UFFD_WRITEWATCH
+ #endif
+ #endif
+ 
+ #include "ntstatus.h"
+ #include "windef.h"
+ #include "winnt.h"
+ #include "winternl.h"
+ #include "ddk/wdm.h"
+ #include "wine/list.h"
+ #include "wine/protonmac_shadow_address_v1.h"
+ #include "wine/protonmac_shadow_copy_v2.h"
+ #include "wine/protonmac_shadow_mutable_v2.h"
+ #include "wine/protonmac_shadow_logical_protection_v1.h"
+ #include "wine/protonmac_wow64_bootstrap_v1.h"
+ #include "wine/protonmac_wow64_dispatch_v1.h"
+ #include "wine/protonmac_wow64_stack_transaction_v1.h"
+ #include "wine/protonmac_wow64_thread_memory_v2.h"
+ #include "wine/protonmac_wow64_gdi_shared_v1.h"
++#include "wine/protonmac_wow64_dc_attr_v1.h"
+ #include "wine/protonmac_wow64_opengl_lifecycle_v1.h"
+ #include "wine/protonmac_wow64_macdrv_lifecycle_v1.h"
+ 
+@@ -302,23 +303,24 @@ static UINT32 protonmac_wow64_dispatcher_publication_count;
+ static UINT32 protonmac_wow64_initial_stack_transaction_count;
+ 
+ #define PROTONMAC_WOW64_BOOTSTRAP_IMAGE_LIMIT 32
+ #define PROTONMAC_WOW64_BOOTSTRAP_OBJECT_LIMIT 16
+-#define PROTONMAC_WOW64_BOOTSTRAP_OBJECT_COUNT 7
++#define PROTONMAC_WOW64_BOOTSTRAP_OBJECT_COUNT 8
+ #define PROTONMAC_WOW64_BOOTSTRAP_BLOCK_SIZE 0x4000
+ 
+ enum protonmac_wow64_shadow_object_kind
+ {
+     PROTONMAC_WOW64_SHADOW_OBJECT_PARAMS = 1,
+     PROTONMAC_WOW64_SHADOW_OBJECT_STACK32,
+     PROTONMAC_WOW64_SHADOW_OBJECT_PEB32_BLOCK,
+     PROTONMAC_WOW64_SHADOW_OBJECT_TEB32_BLOCK,
+     PROTONMAC_WOW64_SHADOW_OBJECT_APISET,
+     PROTONMAC_WOW64_SHADOW_OBJECT_BOP,
+-    PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED
++    PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED,
++    PROTONMAC_WOW64_SHADOW_OBJECT_DC_ATTR
+ };
+ 
+ /* The existing image descriptors remain specialised because their PE
+  * protection metadata is installed by the image loader.  This second,
+  * guest-keyed catalog is the substrate for non-image bootstrap objects.
+  * Every host_view is ordinary high Wine storage; guest_base is only a
+  * logical address in the sparse aperture. */
+@@ -2831,24 +2833,24 @@ static struct protonmac_wow64_shadow_object *protonmac_wow64_find_object_kind_lo
+ 
+ static BOOL protonmac_wow64_bootstrap_prerequisites_locked(void)
+ {
+-    unsigned int counts[PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED + 1] = { 0 };
++    unsigned int counts[PROTONMAC_WOW64_SHADOW_OBJECT_DC_ATTR + 1] = { 0 };
+     unsigned int i;
+ 
+     if (!protonmac_wow64_shadow_image_count ||
+         protonmac_wow64_shadow_object_count != PROTONMAC_WOW64_BOOTSTRAP_OBJECT_COUNT)
+         return FALSE;
+     for (i = 0; i < protonmac_wow64_shadow_object_count; ++i)
+     {
+         const enum protonmac_wow64_shadow_object_kind kind =
+             protonmac_wow64_shadow_objects[i].kind;
+ 
+         if (kind < PROTONMAC_WOW64_SHADOW_OBJECT_PARAMS ||
+-            kind > PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED)
++            kind > PROTONMAC_WOW64_SHADOW_OBJECT_DC_ATTR)
+             return FALSE;
+         ++counts[kind];
+     }
+     for (i = PROTONMAC_WOW64_SHADOW_OBJECT_PARAMS;
+-         i <= PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED; ++i)
++         i <= PROTONMAC_WOW64_SHADOW_OBJECT_DC_ATTR; ++i)
+         if (counts[i] != 1) return FALSE;
+     return TRUE;
+ }
+@@ -3383,51 +3385,62 @@ static NTSTATUS protonmac_wow64_add_snapshot_object_locked(
+ done:
+     free( object.page_vprot );
+     return status;
+ }
+ 
+-/* The GDI table is the aperture backing itself.  It has no high staging
+- * allocation: win32u.so writes the native aperture alias directly, so a
+- * bootstrap copy or later source refresh would make guest readers stale. */
+-static NTSTATUS protonmac_wow64_add_gdi_shared_object_locked( ULONG_PTR *guest_base )
++/* These client-visible native pools are aperture backing itself.  They have
++ * no high staging allocation: win32u.so writes the native aperture aliases
++ * directly, so a bootstrap copy or later source refresh would make guest
++ * readers stale.  Keep the admitted kind/size pairs closed here. */
++static NTSTATUS protonmac_wow64_add_aperture_object_locked(
++    enum protonmac_wow64_shadow_object_kind kind, ULONG_PTR *guest_base )
+ {
+-    struct protonmac_wow64_shadow_object object =
+-        { PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED };
+-    const SIZE_T size = PM_WOW64_GDI_SHARED_SIZE_V1;
+-    const SIZE_T reserve_size = ROUND_SIZE( 0, size, granularity_mask );
+-    const SIZE_T page_count = size / PM_SHADOW_GUEST_PAGE_SIZE_V1;
+-    const SIZE_T governed_count = protonmac_shadow_governed_size( size ) /
+-                                      PM_SHADOW_GUEST_PAGE_SIZE_V1;
++    struct protonmac_wow64_shadow_object object = { kind };
++    SIZE_T size, reserve_size, page_count, governed_count;
+     ULONG_PTR base;
+     NTSTATUS status;
+ 
++    switch (kind)
++    {
++    case PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED:
++        size = PM_WOW64_GDI_SHARED_SIZE_V1;
++        break;
++    case PROTONMAC_WOW64_SHADOW_OBJECT_DC_ATTR:
++        size = PM_WOW64_DC_ATTR_SIZE_V1;
++        break;
++    default:
++        return STATUS_INVALID_PARAMETER;
++    }
++    reserve_size = ROUND_SIZE( 0, size, granularity_mask );
++    page_count = size / PM_SHADOW_GUEST_PAGE_SIZE_V1;
++    governed_count = protonmac_shadow_governed_size( size ) /
++                     PM_SHADOW_GUEST_PAGE_SIZE_V1;
+     if (!guest_base || size & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1) ||
+         !reserve_size || reserve_size > UINT32_MAX ||
+-        protonmac_wow64_find_object_kind_locked(
+-            PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED ))
++        protonmac_wow64_find_object_kind_locked( kind ))
+         return STATUS_INVALID_DEVICE_STATE;
+     if (!(object.page_vprot = malloc( governed_count ))) return STATUS_NO_MEMORY;
+     memset( object.page_vprot, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED, page_count );
+     memset( object.page_vprot + page_count, 0, governed_count - page_count );
+     if ((status = protonmac_wow64_find_free_guest_range_locked( reserve_size, UINT32_MAX, &base )))
+         goto done;
+     if (!base || (base & granularity_mask) || base > UINT32_MAX ||
+         reserve_size > UINT32_MAX - base)
+     {
+         status = STATUS_NO_MEMORY;
+         goto done;
+     }
+     if ((status = protonmac_wow64_prepare_guest_slots_locked( base, size )))
+         goto done;
+ 
+     object.guest_base = base;
+     object.size = size;
+     object.reserve_size = reserve_size;
+     if ((status = protonmac_wow64_insert_object_locked( &object )))
+     {
+         if (protonmac_wow64_release_guest_slots_locked( base, size ))
+             status = STATUS_ACCESS_DENIED;
+         goto done;
+     }
+     object.page_vprot = NULL;
+     *guest_base = base;
+     status = STATUS_SUCCESS;
+@@ -3436,105 +3449,129 @@ done:
+     return status;
+ }
+ 
++static NTSTATUS protonmac_wow64_add_gdi_shared_object_locked( ULONG_PTR *guest_base )
++{
++    return protonmac_wow64_add_aperture_object_locked(
++        PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED, guest_base );
++}
++
++static NTSTATUS protonmac_wow64_add_dc_attr_object_locked( ULONG_PTR *guest_base )
++{
++    return protonmac_wow64_add_aperture_object_locked(
++        PROTONMAC_WOW64_SHADOW_OBJECT_DC_ATTR, guest_base );
++}
++
+ static BOOL protonmac_wow64_object_has_vprot_locked(
+     const struct protonmac_wow64_shadow_object *object, BYTE expected );
+ 
+ static NTSTATUS protonmac_wow64_canonicalize_initial_blocks_locked( TEB *teb )
+ {
+     struct protonmac_wow64_shadow_object *params, *stack, *peb_block;
+-    struct protonmac_wow64_shadow_object *teb_block, *apiset, *gdi_shared;
++    struct protonmac_wow64_shadow_object *teb_block, *apiset, *gdi_shared, *dc_attr;
+     struct protonmac_wow64_shadow_image *main_image;
+     ULONG guest_peb32_address, guest_teb32_address;
+     ULONG activation_stack, frame_list_cache;
+     PEB32 *guest_peb32;
+     TEB32 *guest_teb32;
+     PEB64 *guest_peb64;
+     ULONG64 *guest_teb64_peb;
+     WOW_TEB *source_teb32;
+ 
+     params = protonmac_wow64_find_object_kind_locked(
+         PROTONMAC_WOW64_SHADOW_OBJECT_PARAMS );
+     stack = protonmac_wow64_find_object_kind_locked(
+         PROTONMAC_WOW64_SHADOW_OBJECT_STACK32 );
+     peb_block = protonmac_wow64_find_object_kind_locked(
+         PROTONMAC_WOW64_SHADOW_OBJECT_PEB32_BLOCK );
+     teb_block = protonmac_wow64_find_object_kind_locked(
+         PROTONMAC_WOW64_SHADOW_OBJECT_TEB32_BLOCK );
+     apiset = protonmac_wow64_find_object_kind_locked(
+         PROTONMAC_WOW64_SHADOW_OBJECT_APISET );
+     gdi_shared = protonmac_wow64_find_object_kind_locked(
+         PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED );
++    dc_attr = protonmac_wow64_find_object_kind_locked(
++        PROTONMAC_WOW64_SHADOW_OBJECT_DC_ATTR );
+     main_image = protonmac_wow64_find_host_image_locked( peb->ImageBaseAddress );
+     source_teb32 = get_wow_teb( teb );
+-    if (!params || !stack || !peb_block || !teb_block || !apiset || !gdi_shared || !main_image ||
++    if (!params || !stack || !peb_block || !teb_block || !apiset || !gdi_shared || !dc_attr || !main_image ||
+         !source_teb32 || stack->owner_teb != teb ||
+         peb_block->size != PROTONMAC_WOW64_BOOTSTRAP_BLOCK_SIZE ||
+         teb_block->size != PROTONMAC_WOW64_BOOTSTRAP_BLOCK_SIZE ||
+         stack->size < 2 * PM_SHADOW_HOST_SLOT_SIZE_V1 ||
+         main_image->guest_base > UINT32_MAX ||
+         main_image->size > UINT32_MAX - main_image->guest_base ||
+         params->guest_base > UINT32_MAX || params->size > UINT32_MAX - params->guest_base ||
+         stack->guest_base > UINT32_MAX || stack->size > UINT32_MAX - stack->guest_base ||
+         apiset->guest_base > UINT32_MAX || apiset->size > UINT32_MAX - apiset->guest_base ||
+         !gdi_shared->guest_base || (gdi_shared->guest_base & granularity_mask) ||
+         gdi_shared->guest_base > UINT32_MAX ||
+         gdi_shared->size != PM_WOW64_GDI_SHARED_SIZE_V1 ||
+         gdi_shared->reserve_size != ROUND_SIZE( 0, gdi_shared->size, granularity_mask ) ||
+         gdi_shared->size > PM_SHADOW_IDENTITY_FLOOR_V1 - gdi_shared->guest_base ||
+         gdi_shared->host_base || gdi_shared->host_view || gdi_shared->owner_teb ||
+         gdi_shared->owns_host_view || gdi_shared->host_sealed ||
+         !protonmac_wow64_object_has_vprot_locked(
+             gdi_shared, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED ))
+         return STATUS_NOT_MAPPED_VIEW;
++    if (!dc_attr->guest_base || (dc_attr->guest_base & granularity_mask) ||
++        dc_attr->guest_base > UINT32_MAX ||
++        dc_attr->size != PM_WOW64_DC_ATTR_SIZE_V1 ||
++        dc_attr->reserve_size != ROUND_SIZE( 0, dc_attr->size, granularity_mask ) ||
++        dc_attr->size > PM_SHADOW_IDENTITY_FLOOR_V1 - dc_attr->guest_base ||
++        dc_attr->host_base || dc_attr->host_view || dc_attr->owner_teb ||
++        dc_attr->owns_host_view || dc_attr->host_sealed ||
++        !protonmac_wow64_object_has_vprot_locked(
++            dc_attr, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED ))
++        return STATUS_NOT_MAPPED_VIEW;
+     if (wow_peb->ImageBaseAddress != main_image->guest_base ||
+         wow_peb->ProcessParameters != params->guest_base ||
+         source_teb32->Tib.StackBase != stack->guest_base + stack->size ||
+         source_teb32->Tib.StackLimit != stack->guest_base +
+                                          PM_SHADOW_HOST_SLOT_SIZE_V1 ||
+         source_teb32->DeallocationStack != stack->guest_base)
+         return STATUS_INVALID_DEVICE_STATE;
+     if (peb_block->guest_base > UINT32_MAX - PM_SHADOW_GUEST_PAGE_SIZE_V1 ||
+         teb_block->guest_base > UINT32_MAX - teb_offset)
+         return STATUS_NO_MEMORY;
+ 
+     guest_peb32_address = peb_block->guest_base + PM_SHADOW_GUEST_PAGE_SIZE_V1;
+     guest_teb32_address = teb_block->guest_base + teb_offset;
+     guest_peb32 = protonmac_wow64_guest_span_locked( guest_peb32_address,
+                                                       sizeof(*guest_peb32) );
+     guest_teb32 = protonmac_wow64_guest_span_locked( guest_teb32_address,
+                                                       sizeof(*guest_teb32) );
+     guest_peb64 = protonmac_wow64_guest_span_locked( peb_block->guest_base,
+                                                       sizeof(*guest_peb64) );
+     guest_teb64_peb = protonmac_wow64_guest_span_locked(
+         teb_block->guest_base + offsetof( TEB64, Peb ), sizeof(*guest_teb64_peb) );
+     if (!guest_peb32 || !guest_teb32 || !guest_peb64 || !guest_teb64_peb)
+         return STATUS_NO_MEMORY;
+ 
+     /* Only the detached aperture snapshots are canonicalized.  The native
+      * PEB/PEB32 and TEB/TEB32 blocks remain live, writable Wine state. */
+     guest_peb32->ImageBaseAddress = main_image->guest_base;
+     guest_peb32->ProcessParameters = params->guest_base;
+     guest_peb32->ApiSetMap = apiset->guest_base;
+     guest_peb32->GdiSharedHandleTable = gdi_shared->guest_base;
+     guest_peb64->GdiSharedHandleTable = gdi_shared->guest_base;
+     *guest_teb64_peb = peb_block->guest_base;
+ 
+     activation_stack = guest_teb32_address + offsetof( TEB32, ActivationContextStack );
+     frame_list_cache = activation_stack +
+         offsetof( ACTIVATION_CONTEXT_STACK32, FrameListCache );
+     guest_teb32->Tib.ExceptionList = ~0u;
+     guest_teb32->Tib.StackBase = stack->guest_base + stack->size;
+     guest_teb32->Tib.StackLimit = stack->guest_base +
+                                   PM_SHADOW_HOST_SLOT_SIZE_V1;
+     guest_teb32->Tib.Self = guest_teb32_address;
+     guest_teb32->Peb = guest_peb32_address;
+     guest_teb32->ActivationContextStackPointer = activation_stack;
+     guest_teb32->ActivationContextStack.FrameListCache.Flink = frame_list_cache;
+     guest_teb32->ActivationContextStack.FrameListCache.Blink = frame_list_cache;
+     guest_teb32->StaticUnicodeString.Buffer = guest_teb32_address +
+                                                offsetof( TEB32, StaticUnicodeBuffer );
+     guest_teb32->DeallocationStack = stack->guest_base;
+     guest_teb32->GdiBatchCount = teb_block->guest_base;
+     guest_teb32->WowTebOffset = -teb_offset;
+     return STATUS_SUCCESS;
+ }
+@@ -6517,188 +6554,199 @@ static NTSTATUS protonmac_wow64_verify_catalog_protection_locked( ULONG_PTR gues
+ NTSTATUS virtual_protonmac_finalize_wow64_images( TEB *teb )
+ {
+     struct protonmac_wow64_shadow_object *object;
+     sigset_t sigset;
+     unsigned int i;
+     NTSTATUS status = STATUS_SUCCESS, cleanup_status;
+ 
+     if (!protonmac_shadow_enabled) return STATUS_NOT_SUPPORTED;
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     if (protonmac_wow64_shadow_catalog_poisoned)
+         status = STATUS_INVALID_DEVICE_STATE;
+     else if (!protonmac_wow64_shadow_images_finalized &&
+              !protonmac_wow64_bootstrap_prerequisites_locked())
+     {
+         status = STATUS_NOT_MAPPED_VIEW;
+         cleanup_status = protonmac_wow64_poison_shadow_catalog_locked();
+         if (cleanup_status) status = cleanup_status;
+     }
+     else if (!protonmac_wow64_shadow_images_finalized)
+     {
+         /* Validate every high staging descriptor before publishing any byte
+            or narrowing any aperture-slot protection. */
+         for (i = 0; i < protonmac_wow64_shadow_image_count; ++i)
+         {
+             struct protonmac_wow64_shadow_image *image = &protonmac_wow64_shadow_images[i];
+             struct file_view *view = find_view( image->host_base, image->size );
+ 
+             if (!view || view->base != image->host_base || view->size != image->size ||
+                 !(view->protect & VPROT_GUEST_EXEC_DATA))
+             {
+                 status = STATUS_INVALID_DEVICE_STATE;
+                 break;
+             }
+         }
+         for (i = 0; !status && i < protonmac_wow64_shadow_object_count; ++i)
+         {
+             object = &protonmac_wow64_shadow_objects[i];
+             if ((object->guest_base & granularity_mask) || !object->size ||
+                 (object->size & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1)) ||
+                 !object->reserve_size || (object->reserve_size & granularity_mask) ||
+                 object->size > object->reserve_size ||
+                 object->guest_base >= PM_SHADOW_IDENTITY_FLOOR_V1 ||
+                 object->reserve_size > PM_SHADOW_IDENTITY_FLOOR_V1 - object->guest_base ||
+                 (i && protonmac_wow64_shadow_objects[i - 1].guest_base +
+                           protonmac_wow64_shadow_objects[i - 1].reserve_size > object->guest_base))
+             {
+                 status = STATUS_INVALID_DEVICE_STATE;
+                 break;
+             }
+             if (object->kind == PROTONMAC_WOW64_SHADOW_OBJECT_PARAMS)
+             {
+                 if (object->host_base || object->host_view || object->owner_teb ||
+                     object->owns_host_view || object->host_sealed || !object->page_vprot)
+                     status = STATUS_INVALID_DEVICE_STATE;
+             }
+             else if (object->kind == PROTONMAC_WOW64_SHADOW_OBJECT_STACK32)
+             {
+                 struct file_view *view = find_view( object->host_base, object->size );
+ 
+                 if (!object->owner_teb || !object->owns_host_view || !object->host_view ||
+                     object->host_sealed || !object->page_vprot ||
+                     (ULONG_PTR)object->host_base < PROTONMAC_HOST_ALLOCATION_FLOOR ||
+                     view != object->host_view || view->base != object->host_base ||
+                     view->size != object->size || !(view->protect & VPROT_GUEST_EXEC_DATA))
+                     status = STATUS_INVALID_DEVICE_STATE;
+             }
+             else if (object->kind == PROTONMAC_WOW64_SHADOW_OBJECT_PEB32_BLOCK ||
+                      object->kind == PROTONMAC_WOW64_SHADOW_OBJECT_TEB32_BLOCK)
+             {
+                 if (object->host_base || object->host_view || object->owner_teb ||
+                     object->owns_host_view || object->host_sealed ||
+                     object->size != PROTONMAC_WOW64_BOOTSTRAP_BLOCK_SIZE ||
+                     object->reserve_size != granularity_mask + 1 ||
+                     !protonmac_wow64_object_has_vprot_locked(
+                         object, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED ))
+                     status = STATUS_INVALID_DEVICE_STATE;
+             }
+             else if (object->kind == PROTONMAC_WOW64_SHADOW_OBJECT_APISET)
+             {
+                 if (object->host_base || object->host_view || object->owner_teb ||
+                     object->owns_host_view || object->host_sealed ||
+                     object->reserve_size != ROUND_SIZE( 0, object->size,
+                                                          granularity_mask ) ||
+                     !protonmac_wow64_object_has_vprot_locked(
+                         object, VPROT_READ | VPROT_COMMITTED ))
+                     status = STATUS_INVALID_DEVICE_STATE;
+             }
+             else if (object->kind == PROTONMAC_WOW64_SHADOW_OBJECT_BOP)
+             {
+                 const BYTE *bop = protonmac_wow64_guest_span_locked(
+                     object->guest_base, 4 );
+ 
+                 if (object->host_base || object->host_view || object->owner_teb ||
+                     object->owns_host_view || object->host_sealed ||
+                     object->guest_base >= 0x80000000 ||
+                     object->size != PM_SHADOW_GUEST_PAGE_SIZE_V1 ||
+                     object->reserve_size != granularity_mask + 1 || !bop ||
+                     memcmp( bop, "\xcd\x2e\xcd\x2e", 4 ) ||
+                     !protonmac_wow64_object_has_vprot_locked(
+                         object, VPROT_READ | VPROT_EXEC | VPROT_COMMITTED ))
+                     status = STATUS_INVALID_DEVICE_STATE;
+             }
+             else if (object->kind == PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED)
+             {
+                 if (object->host_base || object->host_view || object->owner_teb ||
+                     object->owns_host_view || object->host_sealed ||
+                     object->size != PM_WOW64_GDI_SHARED_SIZE_V1 ||
+                     object->reserve_size != ROUND_SIZE( 0, object->size,
+                                                         granularity_mask ) ||
+                     !protonmac_wow64_object_has_vprot_locked(
+                         object, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED ))
+                     status = STATUS_INVALID_DEVICE_STATE;
+             }
++            else if (object->kind == PROTONMAC_WOW64_SHADOW_OBJECT_DC_ATTR)
++            {
++                if (object->host_base || object->host_view || object->owner_teb ||
++                    object->owns_host_view || object->host_sealed ||
++                    object->size != PM_WOW64_DC_ATTR_SIZE_V1 ||
++                    object->reserve_size != ROUND_SIZE( 0, object->size,
++                                                        granularity_mask ) ||
++                    !protonmac_wow64_object_has_vprot_locked(
++                        object, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED ))
++                    status = STATUS_INVALID_DEVICE_STATE;
++            }
+             else status = STATUS_INVALID_DEVICE_STATE;
+         }
+         for (i = 0; !status && i < protonmac_wow64_shadow_image_count; ++i)
+             status = protonmac_wow64_snapshot_image_vprot_locked(
+                 &protonmac_wow64_shadow_images[i] );
+         for (i = 0; !status && i < protonmac_wow64_shadow_object_count; ++i)
+             status = protonmac_wow64_snapshot_object_vprot_locked(
+                 &protonmac_wow64_shadow_objects[i] );
+         for (i = 0; !status && i < protonmac_wow64_shadow_image_count; ++i)
+             protonmac_wow64_copy_image_locked( &protonmac_wow64_shadow_images[i] );
+         for (i = 0; !status && i < protonmac_wow64_shadow_object_count; ++i)
+             protonmac_wow64_copy_object_locked( &protonmac_wow64_shadow_objects[i] );
+         for (i = 0; !status && i < protonmac_wow64_shadow_object_count; ++i)
+             status = protonmac_wow64_seal_object_host_locked(
+                 &protonmac_wow64_shadow_objects[i] );
+         for (i = 0; !status && i < protonmac_wow64_shadow_image_count; ++i)
+             status = protonmac_wow64_protect_image_locked( &protonmac_wow64_shadow_images[i] );
+         for (i = 0; !status && i < protonmac_wow64_shadow_object_count; ++i)
+             status = protonmac_wow64_protect_object_locked(
+                 &protonmac_wow64_shadow_objects[i] );
+         /* C3 self-check: the published catalog must report exactly what the host
+            granule enforces (identity under sparse; the guard for the C4 union). */
+         for (i = 0; !status && i < protonmac_wow64_shadow_image_count; ++i)
+             status = protonmac_wow64_verify_catalog_protection_locked(
+                 protonmac_wow64_shadow_images[i].guest_base,
+                 protonmac_wow64_shadow_images[i].size,
+                 protonmac_wow64_shadow_images[i].page_vprot );
+         for (i = 0; !status && i < protonmac_wow64_shadow_object_count; ++i)
+             status = protonmac_wow64_verify_catalog_protection_locked(
+                 protonmac_wow64_shadow_objects[i].guest_base,
+                 protonmac_wow64_shadow_objects[i].size,
+                 protonmac_wow64_shadow_objects[i].page_vprot );
+         if (!status) protonmac_wow64_seed_logical_protection_locked();
+         if (!status)
+             status = protonmac_wow64_prepare_bootstrap_descriptor_locked( teb );
+         if (!status)
+             status = protonmac_wow64_prepare_bop_descriptor_locked();
+         if (!status)
+         {
+             protonmac_wow64_bootstrap_generation = PROTONMAC_SHADOW_GENERATION;
+             for (i = 0; i < protonmac_wow64_shadow_image_count; ++i)
+             {
+                 protonmac_wow64_shadow_images[i].generation =
+                     protonmac_wow64_bootstrap_generation;
+                 protonmac_wow64_bootstrap_image_live[i] = TRUE;
+             }
+             protonmac_wow64_shadow_images_finalized = TRUE;
+             __atomic_store_n( &protonmac_wow64_bop_descriptor.catalog_generation,
+                               protonmac_wow64_bootstrap_generation, __ATOMIC_RELEASE );
+             __atomic_store_n( &protonmac_wow64_bootstrap_descriptor.catalog_generation,
+                               protonmac_wow64_bootstrap_generation, __ATOMIC_RELEASE );
+             /* virtual_mutex is already held; take epoch_mutex second so lease
+              * admission cannot observe ready before all mirror state exists. */
+             pthread_mutex_lock( &protonmac_wow64_mutable_epoch_mutex );
+             __atomic_store_n( &protonmac_wow64_mutable_ready, TRUE,
+                               __ATOMIC_RELEASE );
+             pthread_mutex_unlock( &protonmac_wow64_mutable_epoch_mutex );
+             TRACE_(module)( "finalized %u ProtonMac PE32 images and %u guest-keyed bootstrap objects at generation %llu\n",
+                             protonmac_wow64_shadow_image_count,
+                             protonmac_wow64_shadow_object_count,
+                             (unsigned long long)protonmac_wow64_bootstrap_generation );
+         }
+         else
+         {
+             cleanup_status = protonmac_wow64_poison_shadow_catalog_locked();
+             if (cleanup_status)
+             {
+                 ERR( "failed to revoke ProtonMac WoW64 shadow catalog after finalize failure\n" );
+                 exit(1);
+             }
+         }
+     }
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     return status;
+ }
+@@ -6733,88 +6781,90 @@ static BOOL protonmac_wow64_source_is_readable_locked( const void *source, SIZE_
+ NTSTATUS virtual_protonmac_complete_wow64_bootstrap( TEB *teb )
+ {
+ #ifdef _WIN64
+     const BYTE read_write = VPROT_READ | VPROT_WRITE | VPROT_COMMITTED;
+     const BYTE read_only = VPROT_READ | VPROT_COMMITTED;
+     API_SET_NAMESPACE *map = NULL;
+     WOW_TEB *wow_teb = NULL;
+     SIZE_T apiset_size = 0;
+     ULONG_PTR guest_base;
+     sigset_t sigset;
+     NTSTATUS status = STATUS_SUCCESS, cleanup_status;
+ 
+     if (!protonmac_shadow_enabled) return STATUS_NOT_SUPPORTED;
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     if (protonmac_wow64_shadow_catalog_poisoned)
+         status = STATUS_INVALID_DEVICE_STATE;
+     else if (protonmac_wow64_shadow_images_finalized)
+     {
+         if (!protonmac_wow64_bootstrap_prerequisites_locked())
+             status = STATUS_INVALID_DEVICE_STATE;
+     }
+     else
+     {
+         if (!teb || !peb || !wow_peb || !(wow_teb = get_wow_teb( teb )) ||
+             wow_peb != (PEB32 *)((char *)peb + PM_SHADOW_GUEST_PAGE_SIZE_V1) ||
+             wow_teb != (TEB32 *)((char *)teb + teb_offset) ||
+             page_size != PM_SHADOW_GUEST_PAGE_SIZE_V1 ||
+             teb_offset != 2 * PM_SHADOW_GUEST_PAGE_SIZE_V1 ||
+             !(map = peb->ApiSetMap) ||
+             !protonmac_wow64_initial_prerequisites_locked() ||
+             !protonmac_wow64_source_is_readable_locked(
+                 peb, PROTONMAC_WOW64_BOOTSTRAP_BLOCK_SIZE ) ||
+             !protonmac_wow64_source_is_readable_locked(
+                 teb, PROTONMAC_WOW64_BOOTSTRAP_BLOCK_SIZE ) ||
+             !protonmac_wow64_source_is_readable_locked( map, sizeof(*map) ) ||
+             map->Version != 6 || map->Size < sizeof(*map) ||
+             map->Size > ~(SIZE_T)0 - page_mask ||
+             !protonmac_wow64_source_is_readable_locked( map, map->Size ))
+             status = STATUS_INVALID_DEVICE_STATE;
+         else
+         {
+             apiset_size = ROUND_SIZE( 0, map->Size, page_mask );
+             if (!apiset_size || apiset_size > UINT32_MAX) status = STATUS_NO_MEMORY;
+         }
+         if (!status)
+             status = protonmac_wow64_add_gdi_shared_object_locked( &guest_base );
++        if (!status)
++            status = protonmac_wow64_add_dc_attr_object_locked( &guest_base );
+         if (!status)
+             status = protonmac_wow64_add_snapshot_object_locked(
+                 PROTONMAC_WOW64_SHADOW_OBJECT_PEB32_BLOCK, wow_peb,
+                 sizeof(*wow_peb), PM_SHADOW_GUEST_PAGE_SIZE_V1,
+                 PROTONMAC_WOW64_BOOTSTRAP_BLOCK_SIZE, read_write, UINT32_MAX,
+                 &guest_base );
+         if (!status)
+             status = protonmac_wow64_add_snapshot_object_locked(
+                 PROTONMAC_WOW64_SHADOW_OBJECT_TEB32_BLOCK, wow_teb,
+                 sizeof(*wow_teb), teb_offset,
+                 PROTONMAC_WOW64_BOOTSTRAP_BLOCK_SIZE, read_write, UINT32_MAX,
+                 &guest_base );
+         if (!status)
+             status = protonmac_wow64_add_snapshot_object_locked(
+                 PROTONMAC_WOW64_SHADOW_OBJECT_APISET, map, map->Size,
+                 0, apiset_size, read_only, UINT32_MAX, &guest_base );
+         if (!status)
+         {
+             static const BYTE bop_code[] = { 0xcd, 0x2e, 0xcd, 0x2e };
+             const BYTE read_execute = VPROT_READ | VPROT_EXEC | VPROT_COMMITTED;
+ 
+             status = protonmac_wow64_add_snapshot_object_locked(
+                 PROTONMAC_WOW64_SHADOW_OBJECT_BOP, bop_code, sizeof(bop_code),
+                 0, PM_SHADOW_GUEST_PAGE_SIZE_V1, read_execute, 0x7fffffff,
+                 &guest_base );
+         }
+         if (!status) status = protonmac_wow64_canonicalize_initial_blocks_locked( teb );
+     }
+     if (status && !protonmac_wow64_shadow_catalog_poisoned)
+     {
+         cleanup_status = protonmac_wow64_poison_shadow_catalog_locked();
+         if (cleanup_status) status = cleanup_status;
+     }
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     if (status) return status;
+     return virtual_protonmac_finalize_wow64_images( teb );
+ #else
+     if (!protonmac_shadow_enabled) return STATUS_NOT_SUPPORTED;
+     return STATUS_INVALID_DEVICE_STATE;
+ #endif
+ }
+@@ -6822,135 +6872,192 @@ NTSTATUS virtual_protonmac_complete_wow64_bootstrap( TEB *teb )
+ static BOOL protonmac_wow64_shadow_catalog_ready_locked(void)
+ {
+     const uint32_t expected_flags = PM_WOW64_BOOTSTRAP_INITIAL_THREAD_ONLY_V1 |
+                                     PM_WOW64_BOOTSTRAP_DUAL_VIEW_CANONICAL_V1 |
+                                     PM_WOW64_BOOTSTRAP_WOW64INFO_NATIVE_ONLY_V1;
+     uint64_t descriptor_generation, bop_generation;
+     unsigned int i;
+ 
+     descriptor_generation = __atomic_load_n(
+         &protonmac_wow64_bootstrap_descriptor.catalog_generation,
+         __ATOMIC_ACQUIRE );
+     bop_generation = __atomic_load_n(
+         &protonmac_wow64_bop_descriptor.catalog_generation,
+         __ATOMIC_ACQUIRE );
+     if (!protonmac_shadow_enabled || !protonmac_shadow_published ||
+         protonmac_wow64_shadow_catalog_poisoned ||
+         !protonmac_wow64_shadow_images_finalized ||
+         !protonmac_wow64_bootstrap_prerequisites_locked() ||
+         !protonmac_wow64_bootstrap_generation ||
+         descriptor_generation != protonmac_wow64_bootstrap_generation ||
+         bop_generation != protonmac_wow64_bootstrap_generation ||
+         protonmac_wow64_bootstrap_descriptor.struct_size !=
+             sizeof(protonmac_wow64_bootstrap_descriptor) ||
+         protonmac_wow64_bootstrap_descriptor.abi_version !=
+             PM_WOW64_BOOTSTRAP_ABI_VERSION_V1 ||
+         protonmac_wow64_bootstrap_descriptor.flags != expected_flags ||
+         protonmac_wow64_bop_descriptor.struct_size !=
+             sizeof(protonmac_wow64_bop_descriptor) ||
+         protonmac_wow64_bop_descriptor.abi_version !=
+             PM_WOW64_BOP_ABI_VERSION_V1 ||
+         protonmac_wow64_bop_descriptor.flags != PM_WOW64_BOP_FLAGS_REQUIRED_V1 ||
+         protonmac_wow64_bop_descriptor.code_size != 4 ||
+         !protonmac_wow64_bop_descriptor.guest_bop ||
+         protonmac_wow64_bop_descriptor.guest_bop >= 0x80000000 ||
+         protonmac_wow64_bop_descriptor.guest_bop_host <
+             PM_SHADOW_IDENTITY_FLOOR_V1 ||
+         protonmac_wow64_bop_descriptor.guest_page_size !=
+             PM_SHADOW_GUEST_PAGE_SIZE_V1 ||
+         protonmac_wow64_bop_descriptor.guest_reserve_size !=
+             granularity_mask + 1 || protonmac_wow64_bop_descriptor.reserved ||
+         protonmac_wow64_dispatcher_publication_count > 1 ||
+         protonmac_wow64_initial_stack_transaction_count > 1 ||
+         (protonmac_wow64_dispatcher_publication_count &&
+          protonmac_wow64_initial_stack_transaction_count) ||
+         (!protonmac_wow64_dispatcher_publication_count &&
+          !protonmac_wow64_initial_stack_transaction_count &&
+          protonmac_wow64_bootstrap_generation !=
+              PM_WOW64_DISPATCH_EXPECTED_GENERATION_V1) ||
+         ((protonmac_wow64_dispatcher_publication_count == 1 ||
+           protonmac_wow64_initial_stack_transaction_count == 1) &&
+          protonmac_wow64_bootstrap_generation !=
+              PM_WOW64_DISPATCH_FINAL_GENERATION_V1))
+         return FALSE;
+     if (protonmac_wow64_bootstrap_generation & 1) return FALSE;
+     for (i = 0; i < protonmac_wow64_shadow_image_count; ++i)
+         if (!protonmac_wow64_shadow_images[i].page_vprot) return FALSE;
+     for (i = 0; i < protonmac_wow64_shadow_object_count; ++i)
+     {
+         const struct protonmac_wow64_shadow_object *object =
+             &protonmac_wow64_shadow_objects[i];
+ 
+         if (!object->page_vprot) return FALSE;
+         if (object->kind == PROTONMAC_WOW64_SHADOW_OBJECT_STACK32 &&
+             !object->host_sealed)
+             return FALSE;
+         if (object->kind == PROTONMAC_WOW64_SHADOW_OBJECT_BOP &&
+             (object->guest_base != protonmac_wow64_bop_descriptor.guest_bop ||
+              !protonmac_wow64_object_has_vprot_locked(
+                  object, VPROT_READ | VPROT_EXEC | VPROT_COMMITTED )))
+             return FALSE;
+         if (object->kind == PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED &&
+             (!object->guest_base || object->guest_base >= PM_SHADOW_IDENTITY_FLOOR_V1 ||
+              (object->guest_base & granularity_mask) ||
+              object->host_base || object->host_view || object->owner_teb ||
+              object->owns_host_view || object->host_sealed ||
+              object->size != PM_WOW64_GDI_SHARED_SIZE_V1 ||
+              object->reserve_size != ROUND_SIZE( 0, object->size, granularity_mask ) ||
+              object->size > PM_SHADOW_IDENTITY_FLOOR_V1 - object->guest_base ||
+              !protonmac_wow64_object_has_vprot_locked(
+                  object, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED )))
+             return FALSE;
++        if (object->kind == PROTONMAC_WOW64_SHADOW_OBJECT_DC_ATTR &&
++            (!object->guest_base || object->guest_base >= PM_SHADOW_IDENTITY_FLOOR_V1 ||
++             (object->guest_base & granularity_mask) ||
++             object->host_base || object->host_view || object->owner_teb ||
++             object->owns_host_view || object->host_sealed ||
++             object->size != PM_WOW64_DC_ATTR_SIZE_V1 ||
++             object->reserve_size != ROUND_SIZE( 0, object->size, granularity_mask ) ||
++             object->size > PM_SHADOW_IDENTITY_FLOOR_V1 - object->guest_base ||
++             !protonmac_wow64_object_has_vprot_locked(
++                 object, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED )))
++            return FALSE;
+     }
+     return TRUE;
+ }
+ 
+ /* Native-only win32u accessor.  A normal Wine route reports unsupported;
+  * once C7 shadow mode was selected, an incomplete or mismatched catalog is a
+  * hard failure so win32u must not silently allocate a disconnected table. */
+ NTSTATUS virtual_protonmac_get_wow64_gdi_shared_v1( PMWOW64GdiSharedMemoryV1 *memory )
+ {
+     struct protonmac_wow64_shadow_object *object;
+     uintptr_t host;
+     NTSTATUS status = STATUS_INVALID_DEVICE_STATE;
+     sigset_t sigset;
+ 
+     if (!memory || memory->struct_size != sizeof(*memory) ||
+         memory->abi_version != PM_WOW64_GDI_SHARED_ABI_VERSION_V1 ||
+         memory->guest_address || memory->host_address || memory->size || memory->reserved)
+         return STATUS_INVALID_PARAMETER;
+     if (!protonmac_shadow_enabled || !is_wow64() || !wow_peb)
+         return STATUS_NOT_SUPPORTED;
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     object = protonmac_wow64_find_object_kind_locked(
+         PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED );
+     if (protonmac_wow64_shadow_catalog_ready_locked() && object &&
+         !object->host_base && !object->host_view && !object->owner_teb &&
+         !object->owns_host_view && !object->host_sealed &&
+         object->guest_base && object->guest_base < PM_SHADOW_IDENTITY_FLOOR_V1 &&
+         !(object->guest_base & granularity_mask) &&
+         object->size == PM_WOW64_GDI_SHARED_SIZE_V1 &&
+         object->reserve_size == ROUND_SIZE( 0, object->size, granularity_mask ) &&
+         object->size <= PM_SHADOW_IDENTITY_FLOOR_V1 - object->guest_base &&
+         protonmac_wow64_object_has_vprot_locked(
+             object, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED ))
+     {
+         host = protonmac_shadow_host_address( object->guest_base );
+         if (host >= protonmac_shadow_aperture_base &&
+             host <= protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1 &&
+             object->size <= protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1 - host)
+         {
+             memory->guest_address = object->guest_base;
+             memory->host_address = host;
+             memory->size = object->size;
+             status = STATUS_SUCCESS;
+         }
+     }
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     return status;
+ }
+ 
++/* Native-only win32u accessor for the process-lifetime DC_ATTR aperture
++ * backing.  The selected C7 path must use this fixed catalog object; it may
++ * not fall back to a disconnected low allocation. */
++NTSTATUS virtual_protonmac_get_wow64_dc_attr_v1( PMWOW64DcAttrMemoryV1 *memory )
++{
++    struct protonmac_wow64_shadow_object *object;
++    uintptr_t host;
++    NTSTATUS status = STATUS_INVALID_DEVICE_STATE;
++    sigset_t sigset;
++
++    if (!memory || memory->struct_size != sizeof(*memory) ||
++        memory->abi_version != PM_WOW64_DC_ATTR_ABI_VERSION_V1 ||
++        memory->guest_address || memory->host_address || memory->size || memory->reserved)
++        return STATUS_INVALID_PARAMETER;
++    if (!protonmac_shadow_enabled || !is_wow64() || !wow_peb)
++        return STATUS_NOT_SUPPORTED;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    object = protonmac_wow64_find_object_kind_locked(
++        PROTONMAC_WOW64_SHADOW_OBJECT_DC_ATTR );
++    if (protonmac_wow64_shadow_catalog_ready_locked() && object &&
++        !object->host_base && !object->host_view && !object->owner_teb &&
++        !object->owns_host_view && !object->host_sealed &&
++        object->guest_base && object->guest_base < PM_SHADOW_IDENTITY_FLOOR_V1 &&
++        !(object->guest_base & granularity_mask) &&
++        object->size == PM_WOW64_DC_ATTR_SIZE_V1 &&
++        object->reserve_size == ROUND_SIZE( 0, object->size, granularity_mask ) &&
++        object->size <= PM_SHADOW_IDENTITY_FLOOR_V1 - object->guest_base &&
++        protonmac_wow64_object_has_vprot_locked(
++            object, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED ))
++    {
++        host = protonmac_shadow_host_address( object->guest_base );
++        if (host >= protonmac_shadow_aperture_base &&
++            host <= protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1 &&
++            object->size <= protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1 - host)
++        {
++            memory->guest_address = object->guest_base;
++            memory->host_address = host;
++            memory->size = object->size;
++            status = STATUS_SUCCESS;
++        }
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return status;
++}
++
+ #if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
+ /* The native ARM64 WoW64 host has no ARM64EC code bitmap.  Admit its one JIT
+  * reserve only after the immutable low-address bootstrap catalog has been
+  * published.  This predicate is valid only while virtual_mutex is held. */
+diff --git a/dlls/win32u/dc.c b/dlls/win32u/dc.c
+index 70c510a..61aae7c 100644
+--- a/dlls/win32u/dc.c
++++ b/dlls/win32u/dc.c
+@@ -1,44 +1,47 @@
+ /*
+  * GDI Device Context functions
+  *
+  * Copyright 1993 Alexandre Julliard
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+  * License as published by the Free Software Foundation; either
+  * version 2.1 of the License, or (at your option) any later version.
+  *
+  * This library is distributed in the hope that it will be useful,
+  * but WITHOUT ANY WARRANTY; without even the implied warranty of
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  * Lesser General Public License for more details.
+  *
+  * You should have received a copy of the GNU Lesser General Public
+  * License along with this library; if not, write to the Free Software
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+ #if 0
+ #pragma makedep unix
+ #endif
+ 
+ #include <assert.h>
+ #include <stdarg.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <pthread.h>
+ 
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
+ #include "windef.h"
+ #include "winbase.h"
+ #include "wingdi.h"
+ #include "winreg.h"
+ #include "winnls.h"
+ #include "winternl.h"
+ #include "winerror.h"
+ #include "ntgdi_private.h"
+ 
+ #include "wine/opengl_driver.h"
+ #include "wine/debug.h"
++#include "wine/protonmac_wow64_dc_attr_v1.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(dc);
+ 
+@@ -67,64 +70,182 @@ static const struct gdi_obj_funcs dc_funcs =
+ static inline DC *get_dc_obj( HDC hdc )
+ {
+     DWORD type;
+     DC *dc = get_any_obj_ptr( hdc, &type );
+     if (!dc) return NULL;
+ 
+     switch (type)
+     {
+     case NTGDI_OBJ_DC:
+     case NTGDI_OBJ_MEMDC:
+     case NTGDI_OBJ_ENHMETADC:
+         return dc;
+     default:
+         GDI_ReleaseObj( hdc );
+         RtlSetLastWin32Error( ERROR_INVALID_HANDLE );
+         return NULL;
+     }
+ }
+ 
++/* C7 DC attributes live in an immutable mapping shared with the guest.  Slot
++ * ownership and free-list links are native side data, never guest bytes. */
++C_ASSERT( sizeof(DC_ATTR) == PM_WOW64_DC_ATTR_SLOT_SIZE_V1 );
++C_ASSERT( _Alignof(DC_ATTR) == 8 );
++C_ASSERT( GDI_MAX_HANDLE_COUNT == PM_WOW64_DC_ATTR_SLOT_COUNT_V1 );
++C_ASSERT( PM_WOW64_DC_ATTR_SIZE_V1 ==
++          (UINT64)PM_WOW64_DC_ATTR_SLOT_SIZE_V1 * PM_WOW64_DC_ATTR_SLOT_COUNT_V1 );
++
++static PMWOW64DcAttrMemoryV1 dc_attr_memory;
++static NTSTATUS dc_attr_pool_status = STATUS_PENDING;
++static UINT dc_attr_pool_next_unused;
++static UINT dc_attr_pool_free_head = UINT32_MAX;
++static UINT dc_attr_pool_next_free[PM_WOW64_DC_ATTR_SLOT_COUNT_V1];
++static BYTE dc_attr_pool_allocated[PM_WOW64_DC_ATTR_SLOT_COUNT_V1];
++
++/* Caller holds dc_attr_lock.  An invalid selected C7 route never falls back to
++ * a disconnected native allocation.  The published descriptor is process-lived. */
++static NTSTATUS init_dc_attr_pool_locked(void)
++{
++    PMWOW64DcAttrMemoryV1 memory =
++        { sizeof(memory), PM_WOW64_DC_ATTR_ABI_VERSION_V1 };
++    NTSTATUS status;
++
++    if (dc_attr_pool_status != STATUS_PENDING) return dc_attr_pool_status;
++    status = virtual_protonmac_get_wow64_dc_attr_v1( &memory );
++    if (!status)
++    {
++        if (memory.struct_size != sizeof(memory) ||
++            memory.abi_version != PM_WOW64_DC_ATTR_ABI_VERSION_V1 || memory.reserved ||
++            !memory.guest_address || memory.guest_address >= UINT64_C(0x100000000) ||
++            (memory.guest_address & 0xffff) ||
++            memory.size != PM_WOW64_DC_ATTR_SIZE_V1 ||
++            memory.size > UINT64_C(0x100000000) - memory.guest_address ||
++            !memory.host_address || (memory.host_address & 7) ||
++            memory.host_address > UINTPTR_MAX ||
++            memory.size > UINTPTR_MAX - memory.host_address)
++            status = STATUS_INVALID_DEVICE_STATE;
++        else dc_attr_memory = memory;
++    }
++    dc_attr_pool_status = status;
++    return status;
++}
++
++static BOOL dc_attr_pool_index_locked( const DC_ATTR *attr, UINT *index )
++{
++    UINT64 address = (UINT_PTR)attr, offset;
++    if (dc_attr_pool_status || address < dc_attr_memory.host_address) return FALSE;
++    offset = address - dc_attr_memory.host_address;
++    if (offset >= dc_attr_memory.size || offset % PM_WOW64_DC_ATTR_SLOT_SIZE_V1)
++        return FALSE;
++    *index = offset / PM_WOW64_DC_ATTR_SLOT_SIZE_V1;
++    return *index < dc_attr_pool_next_unused && dc_attr_pool_allocated[*index];
++}
++
++static NTSTATUS alloc_dc_attr_pool_locked( DC_ATTR **attr )
++{
++    UINT index;
++    NTSTATUS status = init_dc_attr_pool_locked();
++    *attr = NULL;
++    if (status) return status;
++    if (dc_attr_pool_free_head != UINT32_MAX)
++    {
++        index = dc_attr_pool_free_head;
++        if (index >= dc_attr_pool_next_unused || dc_attr_pool_allocated[index])
++            return STATUS_INVALID_DEVICE_STATE;
++        dc_attr_pool_free_head = dc_attr_pool_next_free[index];
++    }
++    else
++    {
++        if (dc_attr_pool_next_unused >= PM_WOW64_DC_ATTR_SLOT_COUNT_V1)
++            return STATUS_NO_MEMORY;
++        index = dc_attr_pool_next_unused++;
++    }
++    dc_attr_pool_allocated[index] = 1;
++    dc_attr_pool_next_free[index] = UINT32_MAX;
++    *attr = (DC_ATTR *)(UINT_PTR)(dc_attr_memory.host_address +
++            (UINT64)index * PM_WOW64_DC_ATTR_SLOT_SIZE_V1);
++    memset( *attr, 0, sizeof(**attr) );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS free_dc_attr_pool_locked( DC_ATTR *attr )
++{
++    UINT index;
++    NTSTATUS status = init_dc_attr_pool_locked();
++    if (status) return status;
++    if (!dc_attr_pool_index_locked( attr, &index )) return STATUS_INVALID_PARAMETER;
++    memset( attr, 0, sizeof(*attr) );
++    dc_attr_pool_allocated[index] = 0;
++    dc_attr_pool_next_free[index] = dc_attr_pool_free_head;
++    dc_attr_pool_free_head = index;
++    return STATUS_SUCCESS;
++}
++
++static void *dc_attr_client_pointer( DC_ATTR *attr )
++{
++    void *client = NULL;
++    UINT index;
++    NTSTATUS status;
++
++    pthread_mutex_lock( &dc_attr_lock );
++    status = init_dc_attr_pool_locked();
++    if (status == STATUS_NOT_SUPPORTED) client = attr;
++    else if (!status && dc_attr_pool_index_locked( attr, &index ))
++        client = (void *)(UINT_PTR)(dc_attr_memory.guest_address +
++                 (UINT64)index * PM_WOW64_DC_ATTR_SLOT_SIZE_V1);
++    pthread_mutex_unlock( &dc_attr_lock );
++    return client;
++}
++
+ /* alloc DC_ATTR from a pool of memory accessible from client */
+ static DC_ATTR *alloc_dc_attr(void)
+ {
+     struct dc_attr_bucket *bucket;
+     DC_ATTR *dc_attr = NULL;
++    NTSTATUS status;
+ 
+     pthread_mutex_lock( &dc_attr_lock );
++    status = alloc_dc_attr_pool_locked( &dc_attr );
++    if (status != STATUS_NOT_SUPPORTED)
++    {
++        if (status) ERR( "C7 DC attribute allocation failed: %08x\n", (unsigned int)status );
++        pthread_mutex_unlock( &dc_attr_lock );
++        return dc_attr;
++    }
+ 
+     LIST_FOR_EACH_ENTRY( bucket, &dc_attr_buckets, struct dc_attr_bucket, entry )
+     {
+         if (bucket->next_free)
+         {
+             dc_attr = bucket->next_free;
+             bucket->next_free = *(void **)bucket->next_free;
+             break;
+         }
+         if ((char *)bucket->next_unused - (char *)bucket->entries + sizeof(*dc_attr) <=
+             system_info.AllocationGranularity)
+         {
+             dc_attr = bucket->next_unused++;
+             break;
+         }
+     }
+ 
+     if (!dc_attr && (bucket = malloc( sizeof(*bucket) )))
+     {
+         SIZE_T size = system_info.AllocationGranularity;
+         bucket->entries = NULL;
+         if (!NtAllocateVirtualMemory( GetCurrentProcess(), (void **)&bucket->entries, zero_bits,
+                                       &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
+         {
+             bucket->next_free = NULL;
+             bucket->next_unused = bucket->entries + 1;
+             dc_attr = bucket->entries;
+             list_add_head( &dc_attr_buckets, &bucket->entry );
+         }
+         else free( bucket );
+     }
+ 
+     if (dc_attr) memset( dc_attr, 0, sizeof( *dc_attr ));
+ 
+     pthread_mutex_unlock( &dc_attr_lock );
+ 
+     return dc_attr;
+ }
+@@ -133,21 +254,29 @@ static DC_ATTR *alloc_dc_attr(void)
+ static void free_dc_attr( DC_ATTR *dc_attr )
+ {
+     struct dc_attr_bucket *bucket;
++    NTSTATUS status;
+ 
+     pthread_mutex_lock( &dc_attr_lock );
++    status = free_dc_attr_pool_locked( dc_attr );
++    if (status != STATUS_NOT_SUPPORTED)
++    {
++        if (status) ERR( "C7 DC attribute free failed: %08x\n", (unsigned int)status );
++        pthread_mutex_unlock( &dc_attr_lock );
++        return;
++    }
+ 
+     LIST_FOR_EACH_ENTRY( bucket, &dc_attr_buckets, struct dc_attr_bucket, entry )
+     {
+         if (bucket->entries > dc_attr || dc_attr >= bucket->next_unused) continue;
+         *(void **)dc_attr = bucket->next_free;
+         bucket->next_free = dc_attr;
+         break;
+     }
+ 
+     pthread_mutex_unlock( &dc_attr_lock );
+ }
+ 
+ 
+ /***********************************************************************
+  *           set_initial_dc_state
+  */
+@@ -201,48 +330,56 @@ static void set_initial_dc_state( DC *dc )
+ /***********************************************************************
+  *           alloc_dc_ptr
+  */
+ DC *alloc_dc_ptr( DWORD magic )
+ {
+     DC *dc;
++    void *client_attr;
+ 
+     if (!(dc = calloc( 1, sizeof(*dc) ))) return NULL;
+     if (!(dc->attr = alloc_dc_attr()))
+     {
+         free( dc );
+         return NULL;
+     }
+ 
++    if (!(client_attr = dc_attr_client_pointer( dc->attr )))
++    {
++        free_dc_attr( dc->attr );
++        free( dc );
++        return NULL;
++    }
++
+     dc->nulldrv.funcs       = &null_driver;
+     dc->physDev             = &dc->nulldrv;
+     dc->thread              = GetCurrentThreadId();
+     dc->refcount            = 1;
+     dc->hPen                = GDI_inc_ref_count( GetStockObject( BLACK_PEN ));
+     dc->hBrush              = GDI_inc_ref_count( GetStockObject( WHITE_BRUSH ));
+     dc->hFont               = GDI_inc_ref_count( GetStockObject( SYSTEM_FONT ));
+     dc->hPalette            = GetStockObject( DEFAULT_PALETTE );
+ 
+     set_initial_dc_state( dc );
+ 
+     if (!(dc->hSelf = alloc_gdi_handle( &dc->obj, magic, &dc_funcs )))
+     {
+         free_dc_attr( dc->attr );
+         free( dc );
+         return NULL;
+     }
+     dc->nulldrv.hdc = dc->hSelf;
+     dc->attr->hdc = HandleToUlong( dc->hSelf );
+-    set_gdi_client_ptr( dc->hSelf, dc->attr );
++    set_gdi_client_ptr( dc->hSelf, client_attr );
+ 
+     if (!font_driver.pCreateDC( &dc->physDev, NULL, NULL, NULL ))
+     {
+         free_dc_ptr( dc );
+         return NULL;
+     }
+     return dc;
+ }
+ 
+ 
+ 
+ /***********************************************************************
+  *           free_dc_state
+  */
+@@ -262,27 +399,28 @@ static void free_dc_state( DC *dc )
+ /***********************************************************************
+  *           free_dc_ptr
+  */
+ void free_dc_ptr( DC *dc )
+ {
+     assert( dc->refcount == 1 );
+ 
+     while (dc->physDev != &dc->nulldrv)
+     {
+         PHYSDEV physdev = dc->physDev;
+         dc->physDev = physdev->next;
+         physdev->funcs->pDeleteDC( physdev );
+     }
+     GDI_dec_ref_count( dc->hPen );
+     GDI_dec_ref_count( dc->hBrush );
+     GDI_dec_ref_count( dc->hFont );
+     if (dc->hBitmap && !dc->is_display) GDI_dec_ref_count( dc->hBitmap );
++    set_gdi_client_ptr( dc->hSelf, NULL );
+     free_gdi_handle( dc->hSelf );
+     free_dc_state( dc );
+ }
+ 
+ 
+ /***********************************************************************
+  *           get_dc_ptr
+  *
+  * Retrieve a DC pointer but release the GDI lock.
+  */
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 4e4d301..b13a4cf 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1,1278 +1,1279 @@
+ SOURCES = \
+ 	accctrl.h \
+ 	access.idl \
+ 	aclapi.h \
+ 	aclui.h \
+ 	activation.idl \
+ 	activaut.idl \
+ 	activdbg.idl \
+ 	activeds.h \
+ 	activscp.idl \
+ 	adserr.h \
+ 	adshlp.h \
+ 	advpub.h \
+ 	af_irda.h \
+ 	afunix.h \
+ 	amaudio.h \
+ 	amsi.idl \
+ 	amstream.idl \
+ 	amva.h \
+ 	amvideo.idl \
+ 	apisetcconv.h \
+ 	appcompatapi.h \
+ 	appmgmt.h \
+ 	appmodel.h \
+ 	appnotify.h \
+ 	asferr.h \
+ 	asptlb.idl \
+ 	asyncinfo.idl \
+ 	asynot.idl \
+ 	asysta.idl \
+ 	atlbase.h \
+ 	atlcom.h \
+ 	atldef.h \
+ 	atliface.idl \
+ 	atlthunk.h \
+ 	atlwin.h \
+ 	audevcod.h \
+ 	audioclient.idl \
+ 	audiopolicy.idl \
+ 	audiosessiontypes.h \
+ 	austream.idl \
+ 	authz.h \
+ 	aviriff.h \
+ 	avrt.h \
+ 	axcore.idl \
+ 	axextend.idl \
+ 	axextendenums.h \
+ 	basetsd.h \
+ 	basetyps.h \
+ 	bcrypt.h \
+ 	bdaiface.idl \
+ 	bdaiface_enums.h \
+ 	bdatypes.h \
+ 	binres.idl \
+ 	bits.idl \
+ 	bits1_5.idl \
+ 	bits2_0.idl \
+ 	bits2_5.idl \
+ 	bits3_0.idl \
+ 	bits5_0.idl \
+ 	bitsmsg.h \
+ 	bluetoothapis.h \
+ 	bluetoothleapis.h \
+ 	bthdef.h \
+ 	bthioctl.h \
+ 	bthledef.h \
+ 	bthsdpdef.h \
+ 	cderr.h \
+ 	cdosys.idl \
+ 	cfg.h \
+ 	cfgmgr32.h \
+ 	cguid.h \
+ 	chprst.idl \
+ 	cierror.h \
+ 	clusapi.h \
+ 	cmdbas.idl \
+ 	cmdpre.idl \
+ 	cmdprp.idl \
+ 	cmdstrm.idl \
+ 	cmdtxt.idl \
+ 	cmdwpr.idl \
+ 	cmnquery.idl \
+ 	codecapi.h \
+ 	colinf.idl \
+ 	colordlg.h \
+ 	colrst.idl \
+ 	combaseapi.h \
+ 	comcat.idl \
+ 	commctrl.h \
+ 	commctrl.rh \
+ 	commdlg.h \
+ 	common.ver \
+ 	commoncontrols.idl \
+ 	compobj.h \
+ 	compressapi.h \
+ 	comsvcs.idl \
+ 	concurrencysal.h \
+ 	config.h.in \
+ 	consoleapi.h \
+ 	control.idl \
+ 	cor.idl \
+ 	cordebug.idl \
+ 	corerror.h \
+ 	corhdr.h \
+ 	corsym.idl \
+ 	cpl.h \
+ 	crtrow.idl \
+ 	cryptdlg.h \
+ 	cryptuiapi.h \
+ 	cryptxml.h \
+ 	ctffunc.idl \
+ 	ctfutb.idl \
+ 	ctxtcall.idl \
+ 	custcntl.h \
+ 	cvconst.h \
+ 	cvttyp.idl \
+ 	d2d1.idl \
+ 	d2d1_1.idl \
+ 	d2d1_2.idl \
+ 	d2d1_3.idl \
+ 	d2d1effectauthor.idl \
+ 	d2d1effects.idl \
+ 	d2d1effects_1.idl \
+ 	d2d1effects_2.idl \
+ 	d2dbasetypes.h \
+ 	d2derr.h \
+ 	d3d.h \
+ 	d3d10.idl \
+ 	d3d10_1.idl \
+ 	d3d10_1shader.h \
+ 	d3d10effect.idl \
+ 	d3d10misc.h \
+ 	d3d10sdklayers.idl \
+ 	d3d10shader.idl \
+ 	d3d11.idl \
+ 	d3d11_1.idl \
+ 	d3d11_2.idl \
+ 	d3d11_3.idl \
+ 	d3d11_4.idl \
+ 	d3d11on12.idl \
+ 	d3d11sdklayers.idl \
+ 	d3d11shader.h \
+ 	d3d12.idl \
+ 	d3d12sdklayers.idl \
+ 	d3d12shader.idl \
+ 	d3d12video.idl \
+ 	d3d8.h \
+ 	d3d8caps.h \
+ 	d3d8types.h \
+ 	d3d9.h \
+ 	d3d9caps.h \
+ 	d3d9on12.idl \
+ 	d3d9types.h \
+ 	d3dcaps.h \
+ 	d3dcommon.idl \
+ 	d3dcompiler.h \
+ 	d3dhal.h \
+ 	d3dkmdt.h \
+ 	d3drm.h \
+ 	d3drmdef.h \
+ 	d3drmobj.h \
+ 	d3drmwin.h \
+ 	d3dtypes.h \
+ 	d3dukmdt.h \
+ 	d3dvec.inl \
+ 	d3dx10.h \
+ 	d3dx10async.h \
+ 	d3dx10core.h \
+ 	d3dx10math.h \
+ 	d3dx10mesh.h \
+ 	d3dx10tex.h \
+ 	d3dx11.h \
+ 	d3dx11async.h \
+ 	d3dx11core.idl \
+ 	d3dx11tex.h \
+ 	d3dx9.h \
+ 	d3dx9anim.h \
+ 	d3dx9core.h \
+ 	d3dx9effect.h \
+ 	d3dx9math.h \
+ 	d3dx9math.inl \
+ 	d3dx9mesh.h \
+ 	d3dx9shader.h \
+ 	d3dx9shape.h \
+ 	d3dx9tex.h \
+ 	d3dx9xof.h \
+ 	davclnt.h \
+ 	dbccmd.idl \
+ 	dbcses.idl \
+ 	dbdsad.idl \
+ 	dbgeng.h \
+ 	dbghelp.h \
+ 	dbinit.idl \
+ 	dbprop.idl \
+ 	dbs.idl \
+ 	dbsrst.idl \
+ 	dbt.h \
+ 	dciddi.h \
+ 	dciman.h \
+ 	dcommon.idl \
+ 	dcomp.idl \
+ 	dcompanimation.idl \
+ 	dcomptypes.idl \
+ 	dde.h \
+ 	dde.rh \
+ 	ddeml.h \
+ 	ddk/bthguid.h \
+ 	ddk/compstui.h \
+ 	ddk/csq.h \
+ 	ddk/d3dkmthk.h \
+ 	ddk/fltkernel.h \
+ 	ddk/hidclass.h \
+ 	ddk/hidpddi.h \
+ 	ddk/hidpi.h \
+ 	ddk/hidport.h \
+ 	ddk/hidsdi.h \
+ 	ddk/hidtypes.h \
+ 	ddk/mountmgr.h \
+ 	ddk/ndis.h \
+ 	ddk/ntddcdvd.h \
+ 	ddk/ntddk.h \
+ 	ddk/ntddser.h \
+ 	ddk/ntddtape.h \
+ 	ddk/ntifs.h \
+ 	ddk/usb.h \
+ 	ddk/usb100.h \
+ 	ddk/usb200.h \
+ 	ddk/usbdlib.h \
+ 	ddk/usbioctl.h \
+ 	ddk/usbiodef.h \
+ 	ddk/wdm.h \
+ 	ddk/winddi.h \
+ 	ddk/winddiui.h \
+ 	ddk/winsplp.h \
+ 	ddk/wsk.h \
+ 	ddraw.h \
+ 	ddrawgdi.h \
+ 	ddrawi.h \
+ 	ddstream.idl \
+ 	delayloadhandler.h \
+ 	devenum.idl \
+ 	devfiltertypes.h \
+ 	devguid.h \
+ 	devicetopology.idl \
+ 	devpkey.h \
+ 	devpropdef.h \
+ 	devquery.h \
+ 	devquerydef.h \
+ 	dhcpcsdk.h \
+ 	dhtmldid.h \
+ 	dhtmled.idl \
+ 	difxapi.h \
+ 	digitalv.h \
+ 	dimm.idl \
+ 	dinput.h \
+ 	dinputd.h \
+ 	directmanipulation.idl \
+ 	dispatcherqueue.idl \
+ 	dispdib.h \
+ 	dispex.idl \
+ 	dlgs.h \
+ 	dls1.h \
+ 	dls2.h \
+ 	dmdls.h \
+ 	dmerror.h \
+ 	dmksctrl.h \
+ 	dmo.h \
+ 	dmodshow.idl \
+ 	dmoreg.h \
+ 	dmort.h \
+ 	dmplugin.h \
+ 	dmusbuff.h \
+ 	dmusicc.h \
+ 	dmusicf.h \
+ 	dmusici.h \
+ 	dmusics.h \
+ 	docobj.idl \
+ 	docobjectservice.idl \
+ 	documenttarget.idl \
+ 	downloadmgr.idl \
+ 	dpaddr.h \
+ 	dpfilter.h \
+ 	dplay.h \
+ 	dplay8.h \
+ 	dplobby.h \
+ 	dplobby8.h \
+ 	dpnathlp.h \
+ 	dragdropinterop.idl \
+ 	driverspecs.h \
+ 	drmexternals.idl \
+ 	dsclient.h \
+ 	dsconf.h \
+ 	dsgetdc.h \
+ 	dshow.h \
+ 	dsound.h \
+ 	dsrole.h \
+ 	dvdif.idl \
+ 	dvdmedia.h \
+ 	dvoice.h \
+ 	dwmapi.h \
+ 	dwrite.idl \
+ 	dwrite_1.idl \
+ 	dwrite_2.idl \
+ 	dwrite_3.idl \
+ 	dxcore.h \
+ 	dxcore_interface.h \
+ 	dxdiag.h \
+ 	dxerr8.h \
+ 	dxerr9.h \
+ 	dxfile.h \
+ 	dxgi.idl \
+ 	dxgi1_2.idl \
+ 	dxgi1_3.idl \
+ 	dxgi1_4.idl \
+ 	dxgi1_5.idl \
+ 	dxgi1_6.idl \
+ 	dxgicommon.idl \
+ 	dxgidebug.idl \
+ 	dxgiformat.idl \
+ 	dxgitype.idl \
+ 	dxva.h \
+ 	dxva2api.idl \
+ 	dxvahd.idl \
+ 	dyngraph.idl \
+ 	endpointvolume.idl \
+ 	errhandlingapi.h \
+ 	errlup.idl \
+ 	errorrep.h \
+ 	errors.h \
+ 	errrec.idl \
+ 	evcode.h \
+ 	eventtoken.idl \
+ 	evntprov.h \
+ 	evntrace.h \
+ 	evr.idl \
+ 	evr9.idl \
+ 	excpt.h \
+ 	exdisp.idl \
+ 	exdispid.h \
+ 	exposeenums2managed.h \
+ 	fci.h \
+ 	fdi.h \
+ 	featurestagingapi.h \
+ 	fibersapi.h \
+ 	fileapi.h \
+ 	filter.idl \
+ 	fltdefs.h \
+ 	fontsub.h \
+ 	fusion.idl \
+ 	gameinput.idl \
+ 	gameux.idl \
+ 	gamingtcui.h \
+ 	gdiplus.h \
+ 	gdiplusbase.h \
+ 	gdipluscolor.h \
+ 	gdipluscolormatrix.h \
+ 	gdipluseffects.h \
+ 	gdiplusenums.h \
+ 	gdiplusflat.h \
+ 	gdiplusgpstubs.h \
+ 	gdiplusimaging.h \
+ 	gdiplusinit.h \
+ 	gdiplusmem.h \
+ 	gdiplusmetaheader.h \
+ 	gdipluspixelformats.h \
+ 	gdiplustypes.h \
+ 	getdts.idl \
+ 	guiddef.h \
+ 	hidusage.h \
+ 	highlevelmonitorconfigurationapi.h \
+ 	hlguids.h \
+ 	hlink.idl \
+ 	holographicspaceinterop.idl \
+ 	hrtfapoapi.idl \
+ 	hstring.idl \
+ 	htiface.idl \
+ 	htiframe.idl \
+ 	htmlhelp.h \
+ 	http.h \
+ 	httprequest.idl \
+ 	httprequestid.h \
+ 	i_cryptasn1tls.h \
+ 	iads.idl \
+ 	icftypes.idl \
+ 	icm.h \
+ 	icmpapi.h \
+ 	icodecapi.idl \
+ 	icu.h \
+ 	idispids.h \
+ 	ieautomation.idl \
+ 	iextag.idl \
+ 	ifdef.h \
+ 	ifmib.h \
+ 	iimgctx.idl \
+ 	imagehlp.h \
+ 	ime.h \
+ 	imm.h \
+ 	immdev.h \
+ 	imnact.idl \
+ 	imnxport.idl \
+ 	in6addr.h \
+ 	inaddr.h \
+ 	indexsrv.idl \
+ 	initguid.h \
+ 	inputpaneinterop.idl \
+ 	inputscope.idl \
+ 	inseng.idl \
+ 	inspectable.idl \
+ 	interactioncontext.h \
+ 	intsafe.h \
+ 	intshcut.h \
+ 	ioringapi.h \
+ 	ip2string.h \
+ 	ipexport.h \
+ 	iphlpapi.h \
+ 	ipifcons.h \
+ 	ipmib.h \
+ 	iprtrmib.h \
+ 	iptypes.h \
+ 	isguids.h \
+ 	ivectorchangedeventargs.idl \
+ 	kbd.h \
+ 	knownfolders.h \
+ 	ks.h \
+ 	ksguid.h \
+ 	ksmedia.h \
+ 	ksuuids.h \
+ 	libloaderapi.h \
+ 	lm.h \
+ 	lmaccess.h \
+ 	lmapibuf.h \
+ 	lmat.h \
+ 	lmbrowsr.h \
+ 	lmcons.h \
+ 	lmerr.h \
+ 	lmjoin.h \
+ 	lmmsg.h \
+ 	lmremutl.h \
+ 	lmserver.h \
+ 	lmshare.h \
+ 	lmstats.h \
+ 	lmuse.h \
+ 	lmuseflg.h \
+ 	lmwksta.h \
+ 	loadperf.h \
+ 	lowlevelmonitorconfigurationapi.h \
+ 	lzexpand.h \
+ 	mapi.h \
+ 	mapicode.h \
+ 	mapidefs.h \
+ 	mapiform.h \
+ 	mapiguid.h \
+ 	mapitags.h \
+ 	mapiutil.h \
+ 	mapival.h \
+ 	mapix.h \
+ 	mciavi.h \
+ 	mcx.h \
+ 	mediaerr.h \
+ 	mediaobj.idl \
+ 	medparam.idl \
+ 	memoryapi.h \
+ 	metahost.idl \
+ 	mfapi.h \
+ 	mfd3d12.idl \
+ 	mferror.h \
+ 	mfidl.idl \
+ 	mfmediaengine.idl \
+ 	mfobjects.idl \
+ 	mfplay.idl \
+ 	mfreadwrite.idl \
+ 	mftransform.idl \
+ 	mgmtapi.h \
+ 	midles.h \
+ 	mimeinfo.idl \
+ 	mimeole.idl \
+ 	minidumpapiset.h \
+ 	minmax.h \
+ 	minschannel.h \
+ 	minwinbase.h \
+ 	minwindef.h \
+ 	mlang.idl \
+ 	mmc.idl \
+ 	mmddk.h \
+ 	mmdeviceapi.idl \
+ 	mmreg.h \
+ 	mmstream.idl \
+ 	mmsystem.h \
+ 	mpeg2bits.h \
+ 	mpeg2data.idl \
+ 	mpeg2structs.idl \
+ 	mpegtype.idl \
+ 	mprapi.h \
+ 	mprerror.h \
+ 	msacm.h \
+ 	msacmdlg.h \
+ 	msacmdrv.h \
+ 	msado15_backcompat.idl \
+ 	msasn1.h \
+ 	mscat.h \
+ 	mscoree.idl \
+ 	msctf.idl \
+ 	msdadc.idl \
+ 	msdaguid.h \
+ 	msdasc.idl \
+ 	msdasql.h \
+ 	msdelta.h \
+ 	msdshape.h \
+ 	mshtmcid.h \
+ 	mshtmdid.h \
+ 	mshtmhst.idl \
+ 	mshtml.idl \
+ 	msi.h \
+ 	msidefs.h \
+ 	msident.idl \
+ 	msinkaut.idl \
+ 	msiquery.h \
+ 	msopc.idl \
+ 	mssip.h \
+ 	msstkppg.h \
+ 	mstask.idl \
+ 	mstcpip.h \
+ 	msvcrt/__bit_reference \
+ 	msvcrt/__config \
+ 	msvcrt/__debug \
+ 	msvcrt/__errc \
+ 	msvcrt/__functional_03 \
+ 	msvcrt/__functional_base \
+ 	msvcrt/__functional_base_03 \
+ 	msvcrt/__hash_table \
+ 	msvcrt/__locale \
+ 	msvcrt/__mutex_base \
+ 	msvcrt/__node_handle \
+ 	msvcrt/__split_buffer \
+ 	msvcrt/__sso_allocator \
+ 	msvcrt/__std_stream \
+ 	msvcrt/__string \
+ 	msvcrt/__threading_support \
+ 	msvcrt/__tree \
+ 	msvcrt/__tuple \
+ 	msvcrt/__undef_macros \
+ 	msvcrt/algorithm \
+ 	msvcrt/any \
+ 	msvcrt/array \
+ 	msvcrt/assert.h \
+ 	msvcrt/atomic \
+ 	msvcrt/bit \
+ 	msvcrt/bitset \
+ 	msvcrt/cassert \
+ 	msvcrt/ccomplex \
+ 	msvcrt/cctype \
+ 	msvcrt/cerrno \
+ 	msvcrt/cfenv \
+ 	msvcrt/cfloat \
+ 	msvcrt/charconv \
+ 	msvcrt/chrono \
+ 	msvcrt/cinttypes \
+ 	msvcrt/ciso646 \
+ 	msvcrt/climits \
+ 	msvcrt/clocale \
+ 	msvcrt/cmath \
+ 	msvcrt/codecvt \
+ 	msvcrt/compare \
+ 	msvcrt/complex \
+ 	msvcrt/complex.h \
+ 	msvcrt/condition_variable \
+ 	msvcrt/conio.h \
+ 	msvcrt/corecrt.h \
+ 	msvcrt/corecrt_io.h \
+ 	msvcrt/corecrt_malloc.h \
+ 	msvcrt/corecrt_math_defines.h \
+ 	msvcrt/corecrt_startup.h \
+ 	msvcrt/corecrt_stdio_config.h \
+ 	msvcrt/corecrt_wctype.h \
+ 	msvcrt/corecrt_wdirect.h \
+ 	msvcrt/corecrt_wio.h \
+ 	msvcrt/corecrt_wprocess.h \
+ 	msvcrt/corecrt_wstdio.h \
+ 	msvcrt/corecrt_wstdlib.h \
+ 	msvcrt/corecrt_wstring.h \
+ 	msvcrt/corecrt_wtime.h \
+ 	msvcrt/crtdbg.h \
+ 	msvcrt/crtdefs.h \
+ 	msvcrt/csetjmp \
+ 	msvcrt/csignal \
+ 	msvcrt/cstdarg \
+ 	msvcrt/cstdbool \
+ 	msvcrt/cstddef \
+ 	msvcrt/cstdint \
+ 	msvcrt/cstdio \
+ 	msvcrt/cstdlib \
+ 	msvcrt/cstring \
+ 	msvcrt/ctgmath \
+ 	msvcrt/ctime \
+ 	msvcrt/ctype.h \
+ 	msvcrt/cwchar \
+ 	msvcrt/cwctype \
+ 	msvcrt/deque \
+ 	msvcrt/direct.h \
+ 	msvcrt/dirent.h \
+ 	msvcrt/dos.h \
+ 	msvcrt/eh.h \
+ 	msvcrt/errno.h \
+ 	msvcrt/exception \
+ 	msvcrt/experimental/__config \
+ 	msvcrt/experimental/__memory \
+ 	msvcrt/experimental/algorithm \
+ 	msvcrt/experimental/coroutine \
+ 	msvcrt/experimental/deque \
+ 	msvcrt/experimental/filesystem \
+ 	msvcrt/experimental/forward_list \
+ 	msvcrt/experimental/functional \
+ 	msvcrt/experimental/iterator \
+ 	msvcrt/experimental/list \
+ 	msvcrt/experimental/map \
+ 	msvcrt/experimental/memory_resource \
+ 	msvcrt/experimental/propagate_const \
+ 	msvcrt/experimental/regex \
+ 	msvcrt/experimental/set \
+ 	msvcrt/experimental/simd \
+ 	msvcrt/experimental/string \
+ 	msvcrt/experimental/type_traits \
+ 	msvcrt/experimental/unordered_map \
+ 	msvcrt/experimental/unordered_set \
+ 	msvcrt/experimental/utility \
+ 	msvcrt/experimental/vector \
+ 	msvcrt/fcntl.h \
+ 	msvcrt/fenv.h \
+ 	msvcrt/filesystem \
+ 	msvcrt/float.h \
+ 	msvcrt/forward_list \
+ 	msvcrt/fpieee.h \
+ 	msvcrt/fstream \
+ 	msvcrt/functional \
+ 	msvcrt/future \
+ 	msvcrt/initializer_list \
+ 	msvcrt/intrin.h \
+ 	msvcrt/inttypes.h \
+ 	msvcrt/io.h \
+ 	msvcrt/iomanip \
+ 	msvcrt/ios \
+ 	msvcrt/iosfwd \
+ 	msvcrt/iostream \
+ 	msvcrt/istream \
+ 	msvcrt/iterator \
+ 	msvcrt/limits \
+ 	msvcrt/limits.h \
+ 	msvcrt/list \
+ 	msvcrt/locale \
+ 	msvcrt/locale.h \
+ 	msvcrt/malloc.h \
+ 	msvcrt/map \
+ 	msvcrt/math.h \
+ 	msvcrt/mbctype.h \
+ 	msvcrt/mbstring.h \
+ 	msvcrt/memory \
+ 	msvcrt/memory.h \
+ 	msvcrt/mutex \
+ 	msvcrt/new \
+ 	msvcrt/new.h \
+ 	msvcrt/numeric \
+ 	msvcrt/optional \
+ 	msvcrt/ostream \
+ 	msvcrt/process.h \
+ 	msvcrt/queue \
+ 	msvcrt/random \
+ 	msvcrt/ratio \
+ 	msvcrt/regex \
+ 	msvcrt/scoped_allocator \
+ 	msvcrt/search.h \
+ 	msvcrt/set \
+ 	msvcrt/setjmp.h \
+ 	msvcrt/share.h \
+ 	msvcrt/shared_mutex \
+ 	msvcrt/signal.h \
+ 	msvcrt/span \
+ 	msvcrt/sstream \
+ 	msvcrt/stack \
+ 	msvcrt/stdarg.h \
+ 	msvcrt/stdbool.h \
+ 	msvcrt/stddef.h \
+ 	msvcrt/stdexcept \
+ 	msvcrt/stdint.h \
+ 	msvcrt/stdio.h \
+ 	msvcrt/stdlib.h \
+ 	msvcrt/streambuf \
+ 	msvcrt/string \
+ 	msvcrt/string.h \
+ 	msvcrt/string_view \
+ 	msvcrt/strstream \
+ 	msvcrt/sys/locking.h \
+ 	msvcrt/sys/stat.h \
+ 	msvcrt/sys/timeb.h \
+ 	msvcrt/sys/types.h \
+ 	msvcrt/sys/unistd.h \
+ 	msvcrt/sys/utime.h \
+ 	msvcrt/system_error \
+ 	msvcrt/thread \
+ 	msvcrt/time.h \
+ 	msvcrt/tuple \
+ 	msvcrt/type_traits \
+ 	msvcrt/typeindex \
+ 	msvcrt/typeinfo \
+ 	msvcrt/uchar.h \
+ 	msvcrt/unistd.h \
+ 	msvcrt/unordered_map \
+ 	msvcrt/unordered_set \
+ 	msvcrt/utility \
+ 	msvcrt/vadefs.h \
+ 	msvcrt/valarray \
+ 	msvcrt/variant \
+ 	msvcrt/vcruntime_exception.h \
+ 	msvcrt/vcruntime_new.h \
+ 	msvcrt/vcruntime_typeinfo.h \
+ 	msvcrt/vector \
+ 	msvcrt/version \
+ 	msvcrt/wchar.h \
+ 	msvcrt/wctype.h \
+ 	msvcrt/xlocinfo \
+ 	mswsock.h \
+ 	msxml.idl \
+ 	msxml2.idl \
+ 	msxml2did.h \
+ 	msxml6.idl \
+ 	msxml6did.h \
+ 	msxmldid.h \
+ 	mtxdm.h \
+ 	mulres.idl \
+ 	multimon.h \
+ 	namespaceapi.h \
+ 	natupnp.idl \
+ 	nb30.h \
+ 	ncrypt.h \
+ 	ndattrib.idl \
+ 	ndfapi.h \
+ 	ndrtypes.h \
+ 	netcfgx.idl \
+ 	netcon.idl \
+ 	netevent.h \
+ 	netfw.idl \
+ 	netioapi.h \
+ 	netiodef.h \
+ 	netlistmgr.idl \
+ 	newdev.h \
+ 	nldef.h \
+ 	npapi.h \
+ 	nserror.h \
+ 	nspapi.h \
+ 	ntddcdrm.h \
+ 	ntddkbd.h \
+ 	ntddmou.h \
+ 	ntddndis.h \
+ 	ntddscsi.h \
+ 	ntddstor.h \
+ 	ntddvdeo.h \
+ 	ntdef.h \
+ 	ntdsapi.h \
+ 	ntgdi.h \
+ 	ntioring_x.h \
+ 	ntlsa.h \
+ 	ntquery.h \
+ 	ntsecapi.h \
+ 	ntsecpkg.h \
+ 	ntstatus.h \
+ 	ntuser.h \
+ 	ntverp.h.in \
+ 	oaidl.idl \
+ 	objbase.h \
+ 	objectarray.idl \
+ 	objidl.idl \
+ 	objidlbase.idl \
+ 	objsafe.idl \
+ 	objsel.h \
+ 	ocidl.idl \
+ 	ocmm.idl \
+ 	odbcinst.h \
+ 	ole2.h \
+ 	ole2ver.h \
+ 	oleacc.idl \
+ 	oleauto.h \
+ 	olectl.h \
+ 	oledb.idl \
+ 	oledberr.h \
+ 	oledlg.h \
+ 	oleidl.idl \
+ 	opcbase.idl \
+ 	opcobjectmodel.idl \
+ 	opcparturi.idl \
+ 	opnrst.idl \
+ 	optary.idl \
+ 	patchapi.h \
+ 	pathcch.h \
+ 	pdh.h \
+ 	pdhmsg.h \
+ 	peninputpanel.idl \
+ 	perflib.h \
+ 	perhist.idl \
+ 	physicalmonitorenumerationapi.h \
+ 	pktdef.h \
+ 	poppack.h \
+ 	powersetting.h \
+ 	powrprof.h \
+ 	prntvpt.h \
+ 	processthreadsapi.h \
+ 	profinfo.h \
+ 	proofofpossessioncookieinfo.idl \
+ 	propidl.idl \
+ 	propkey.h \
+ 	propkeydef.h \
+ 	propsys.idl \
+ 	propvarutil.h \
+ 	prsht.h \
+ 	psapi.h \
+ 	pshpack1.h \
+ 	pshpack2.h \
+ 	pshpack4.h \
+ 	pshpack8.h \
+ 	pstore.idl \
+ 	qedit.idl \
+ 	qos2.h \
+ 	ras.h \
+ 	rasdlg.h \
+ 	raserror.h \
+ 	realtimeapiset.h \
+ 	reason.h \
+ 	regstr.h \
+ 	relogger.idl \
+ 	restartmanager.h \
+ 	restrictederrorinfo.idl \
+ 	richedit.h \
+ 	richole.idl \
+ 	rmxfguid.h \
+ 	rmxftmpl.x \
+ 	roapi.h \
+ 	robuffer.idl \
+ 	roerrorapi.h \
+ 	rometadata.h \
+ 	rometadataapi.idl \
+ 	rometadataresolution.h \
+ 	roparameterizediid.idl \
+ 	row.idl \
+ 	rowchg.idl \
+ 	rowpos.idl \
+ 	rowpsc.idl \
+ 	rpc.h \
+ 	rpcasync.h \
+ 	rpcdce.h \
+ 	rpcdcep.h \
+ 	rpcndr.h \
+ 	rpcnterr.h \
+ 	rpcproxy.h \
+ 	rpcsal.h \
+ 	rstbas.idl \
+ 	rstchg.idl \
+ 	rstcridx.idl \
+ 	rstfnd.idl \
+ 	rstidn.idl \
+ 	rstind.idl \
+ 	rstinf.idl \
+ 	rstloc.idl \
+ 	rstnot.idl \
+ 	rstscr.idl \
+ 	rstupd.idl \
+ 	rstvw.idl \
+ 	rstxsc.idl \
+ 	rtlsupportapi.h \
+ 	rtscom.idl \
+ 	rtutils.h \
+ 	rtworkq.idl \
+ 	sal.h \
+ 	sapi.idl \
+ 	sapiaut.idl \
+ 	sapiddk.idl \
+ 	scarderr.h \
+ 	schannel.h \
+ 	schemadef.h \
+ 	schnlsp.h \
+ 	sddl.h \
+ 	sdkddkver.h \
+ 	secext.h \
+ 	security.h \
+ 	sensapi.h \
+ 	sensevts.idl \
+ 	servprov.idl \
+ 	sesprp.idl \
+ 	setupapi.h \
+ 	sfc.h \
+ 	shcore.h \
+ 	shdeprecated.idl \
+ 	shdispid.h \
+ 	shellapi.h \
+ 	shellscalingapi.h \
+ 	sherrors.h \
+ 	shimgdata.idl \
+ 	shldisp.idl \
+ 	shlguid.h \
+ 	shlobj.h \
+ 	shlwapi.h \
+ 	shobjidl.idl \
+ 	shobjidl_core.idl \
+ 	shtypes.idl \
+ 	sipbase.h \
+ 	slerror.h \
+ 	slpublic.h \
+ 	snmp.h \
+ 	socketapi.h \
+ 	softpub.h \
+ 	spatialaudioclient.idl \
+ 	specstrings.h \
+ 	specstrings_strict.h \
+ 	sperror.h \
+ 	sql.h \
+ 	sqlext.h \
+ 	sqltypes.h \
+ 	sqlucode.h \
+ 	srcrst.idl \
+ 	srrestoreptapi.h \
+ 	sspi.h \
+ 	stamp-h.in \
+ 	stgprop.h \
+ 	sti.h \
+ 	storage.h \
+ 	strmif.idl \
+ 	strongname.h \
+ 	strsafe.h \
+ 	structuredquerycondition.idl \
+ 	svrapi.h \
+ 	synchapi.h \
+ 	sysinfoapi.h \
+ 	systemmediatransportcontrolsinterop.idl \
+ 	t2embapi.h \
+ 	tapi.h \
+ 	taskschd.idl \
+ 	tbs.h \
+ 	tchar.h \
+ 	tcpestats.h \
+ 	tcpmib.h \
+ 	tdh.h \
+ 	textserv.h \
+ 	textstor.idl \
+ 	threadpoolapiset.h \
+ 	thumbcache.idl \
+ 	timezoneapi.h \
+ 	tlhelp32.h \
+ 	tlogstg.idl \
+ 	tmschema.h \
+ 	tom.idl \
+ 	tpcshrd.idl \
+ 	traffic.h \
+ 	transact.idl \
+ 	trnjoi.idl \
+ 	trnlcl.idl \
+ 	trnobj.idl \
+ 	twain.h \
+ 	txcoord.idl \
+ 	txdtc.idl \
+ 	udpmib.h \
+ 	uianimation.idl \
+ 	uiautomation.h \
+ 	uiautomationclient.idl \
+ 	uiautomationcore.idl \
+ 	uiautomationcoreapi.h \
+ 	uiribbon.idl \
+ 	uiviewsettingsinterop.idl \
+ 	unexposeenums2managed.h \
+ 	unknwn.idl \
+ 	urlhist.idl \
+ 	urlmon.idl \
+ 	userenv.h \
+ 	usp10.h \
+ 	uuids.h \
+ 	uxtheme.h \
+ 	vdmdbg.h \
+ 	ver.h \
+ 	verrsrc.h \
+ 	vfw.h \
+ 	vfwmsgs.h \
+ 	videoacc.idl \
+ 	virtdisk.h \
+ 	vmr9.idl \
+ 	vmrender.idl \
+ 	vsbackup.idl \
+ 	vss.idl \
+ 	vsstyle.h \
+ 	vssym32.h \
+ 	vswriter.idl \
+ 	vwchp.idl \
+ 	vwflt.idl \
+ 	wbemcli.idl \
+ 	wbemdisp.idl \
+ 	wbemprov.idl \
+ 	wct.h \
+ 	wdbgexts.h \
+ 	weakreference.idl \
+ 	webservices.h \
+ 	websocket.h \
+ 	werapi.h \
+ 	wfext.h \
+ 	wia.h \
+ 	wia_lh.idl \
+ 	wia_xp.idl \
+ 	wiadef.h \
+ 	wimgapi.h \
+ 	winapifamily.h \
+ 	winbase.h \
+ 	winber.h \
+ 	wincodec.idl \
+ 	wincodecsdk.idl \
+ 	wincon.h \
+ 	wincontypes.h \
+ 	wincred.h \
+ 	wincrypt.h \
+ 	windef.h \
+ 	windns.h \
+ 	windot11.h \
+ 	windows.applicationmodel.activation.idl \
+ 	windows.applicationmodel.background.idl \
+ 	windows.applicationmodel.core.idl \
+ 	windows.applicationmodel.datatransfer.dragdrop.core.idl \
+ 	windows.applicationmodel.datatransfer.dragdrop.idl \
+ 	windows.applicationmodel.datatransfer.idl \
+ 	windows.applicationmodel.idl \
+ 	windows.data.json.idl \
+ 	windows.data.xml.dom.idl \
+ 	windows.devices.bluetooth.advertisement.idl \
+ 	windows.devices.bluetooth.genericattributeprofile.idl \
+ 	windows.devices.bluetooth.idl \
+ 	windows.devices.bluetooth.rfcomm.idl \
+ 	windows.devices.enumeration.idl \
+ 	windows.devices.geolocation.idl \
+ 	windows.devices.haptics.idl \
+ 	windows.devices.input.idl \
+ 	windows.devices.power.idl \
+ 	windows.devices.radios.idl \
+ 	windows.devices.usb.idl \
+ 	windows.foundation.collections.idl \
+ 	windows.foundation.idl \
+ 	windows.foundation.metadata.idl \
+ 	windows.foundation.numerics.idl \
+ 	windows.gaming.input.custom.idl \
+ 	windows.gaming.input.forcefeedback.idl \
+ 	windows.gaming.input.idl \
+ 	windows.gaming.ui.idl \
+ 	windows.globalization.idl \
+ 	windows.graphics.capture.idl \
+ 	windows.graphics.capture.interop.idl \
+ 	windows.graphics.directx.direct3d11.idl \
+ 	windows.graphics.directx.direct3d11.interop.idl \
+ 	windows.graphics.directx.idl \
+ 	windows.graphics.display.idl \
+ 	windows.graphics.effects.idl \
+ 	windows.graphics.holographic.idl \
+ 	windows.graphics.idl \
+ 	windows.graphics.imaging.idl \
+ 	windows.h \
+ 	windows.management.deployment.idl \
+ 	windows.media.capture.idl \
+ 	windows.media.closedcaptioning.idl \
+ 	windows.media.core.idl \
+ 	windows.media.devices.idl \
+ 	windows.media.effects.idl \
+ 	windows.media.faceanalysis.idl \
+ 	windows.media.idl \
+ 	windows.media.mediaproperties.idl \
+ 	windows.media.playback.idl \
+ 	windows.media.render.idl \
+ 	windows.media.speechrecognition.idl \
+ 	windows.media.speechsynthesis.idl \
+ 	windows.media.transcoding.idl \
+ 	windows.networking.connectivity.idl \
+ 	windows.networking.idl \
+ 	windows.networking.sockets.idl \
+ 	windows.perception.idl \
+ 	windows.perception.spatial.idl \
+ 	windows.perception.spatial.surfaces.idl \
+ 	windows.security.authentication.onlineid.idl \
+ 	windows.security.authorization.appcapabilityaccess.idl \
+ 	windows.security.credentials.idl \
+ 	windows.security.credentials.ui.idl \
+ 	windows.security.cryptography.core.idl \
+ 	windows.security.cryptography.idl \
+ 	windows.security.enterprisedata.idl \
+ 	windows.security.exchangeactivesyncprovisioning.idl \
+ 	windows.security.isolation.idl \
+ 	windows.storage.fileproperties.idl \
+ 	windows.storage.idl \
+ 	windows.storage.search.idl \
+ 	windows.storage.streams.idl \
+ 	windows.system.idl \
+ 	windows.system.power.idl \
+ 	windows.system.profile.idl \
+ 	windows.system.profile.systemmanufacturers.idl \
+ 	windows.system.threading.idl \
+ 	windows.system.userprofile.idl \
+ 	windows.ui.composition.idl \
+ 	windows.ui.composition.interop.idl \
+ 	windows.ui.core.idl \
+ 	windows.ui.idl \
+ 	windows.ui.input.idl \
+ 	windows.ui.notifications.idl \
+ 	windows.ui.text.core.idl \
+ 	windows.ui.text.idl \
+ 	windows.ui.viewmanagement.core.idl \
+ 	windows.ui.viewmanagement.idl \
+ 	windows.ui.windowmanagement.idl \
+ 	windows.ui.xaml.hosting.desktopwindowxamlsource.idl \
+ 	windows.ui.xaml.idl \
+ 	windows.ui.xaml.interop.idl \
+ 	windowscontracts.idl \
+ 	windowsx.h \
+ 	wine/afd.h \
+ 	wine/asm.h \
+ 	wine/atsvc.idl \
+ 	wine/condrv.h \
+ 	wine/dcetypes.idl \
+ 	wine/debug.h \
+ 	wine/dplaysp.h \
+ 	wine/epm.idl \
+ 	wine/exception.h \
+ 	wine/fil_data.idl \
+ 	wine/gdi_driver.h \
+ 	wine/glu.h \
+ 	wine/hid.h \
+ 	wine/http.h \
+ 	wine/iaccessible2.idl \
+ 	wine/irot.idl \
+ 	wine/irpcss.idl \
+ 	wine/itss.idl \
+ 	wine/list.h \
+ 	wine/mfinternal.idl \
+ 	wine/mmsystem16.h \
+ 	wine/mscvpdb.h \
+ 	wine/mssign.h \
+ 	wine/nsi.h \
+ 	wine/opengl_driver.h \
+ 	wine/orpc.idl \
+ 	wine/plugplay.idl \
+ 	wine/protonmac_remote_vm_transaction_v1.h \
+ 	wine/protonmac_shadow_address_v1.h \
+ 	wine/protonmac_shadow_copy_v2.h \
+ 	wine/protonmac_shadow_logical_protection_v1.h \
+ 	wine/protonmac_shadow_mutable_v2.h \
+ 	wine/protonmac_wow64_gdi_shared_v1.h \
++	wine/protonmac_wow64_dc_attr_v1.h \
+ 	wine/protonmac_wow64_native_codepage_v1.h \
+ 	wine/protonmac_wow64_internal_mutation_v1.h \
+ 	wine/protonmac_wow64_user_callback_v1.h \
+ 	wine/protonmac_wow64_apc_v1.h \
+ 	wine/protonmac_wow64_borrowed_continue_v1.h \
+ 	wine/protonmac_wow64_context_continue_v1.h \
+ 	wine/protonmac_wow64_wait_multiple_v1.h \
+ 	wine/protonmac_wow64_wait_single_v1.h \
+ 	wine/protonmac_wow64_thread_activation_v1.h \
+ 	wine/protonmac_wow64_thread_memory_v2.h \
+ 	wine/protonmac_wow64_unixcall_v1.h \
+ 	wine/protonmac_wow64_opengl_lifecycle_v1.h \
+ 	wine/protonmac_wow64_macdrv_lifecycle_v1.h \
+ 	wine/protonmac_wow64_async_io_v1.h \
+ 	wine/protonmac_wow64_bootstrap_v1.h \
+ 	wine/protonmac_wow64_dispatch_v1.h \
+ 	wine/protonmac_wow64_exception_v1.h \
+ 	wine/protonmac_wow64_stack_transaction_v1.h \
+ 	wine/rbtree.h \
+ 	wine/schrpc.idl \
+ 	wine/server.h \
+ 	wine/server_protocol.h \
+ 	wine/strmbase.h \
+ 	wine/svcctl.idl \
+ 	wine/test.h \
+ 	wine/unixlib.h \
+ 	wine/vulkan.h \
+ 	wine/vulkan_driver.h \
+ 	wine/wgl.h \
+ 	wine/winbase16.h \
+ 	wine/windef16.h \
+ 	wine/winebth.h \
+ 	wine/wined3d.h \
+ 	wine/winedmo.h \
+ 	wine/winedxgi.idl \
+ 	wine/wingdi16.h \
+ 	wine/winnet16.h \
+ 	wine/winuser16.h \
+ 	winerror.h \
+ 	winevt.h \
+ 	wingdi.h \
+ 	winhttp.h \
+ 	wininet.h \
+ 	winineti.h \
+ 	winioctl.h \
+ 	winldap.h \
+ 	winnetwk.h \
+ 	winnls.h \
+ 	winnls32.h \
+ 	winnt.h \
+ 	winnt.rh \
+ 	winperf.h \
+ 	winppi.h \
+ 	winreg.h \
+ 	winresrc.h \
+ 	winsafer.h \
+ 	winscard.h \
+ 	winsmcrd.h \
+ 	winsnmp.h \
+ 	winsock.h \
+ 	winsock2.h \
+ 	winspool.h \
+ 	winsqlite/winsqlite3.h \
+ 	winstring.h \
+ 	winsvc.h \
+ 	winsxs.idl \
+ 	wintab.h \
+ 	wintabx.h \
+ 	winternl.h \
+ 	wintrust.h \
+ 	winusb.h \
+ 	winuser.h \
+ 	winuser.rh \
+ 	winver.h \
+ 	wlanapi.h \
+ 	wldp.h \
+ 	wmcodecdsp.idl \
+ 	wmdrmsdk.idl \
+ 	wmistr.h \
+ 	wmium.h \
+ 	wmiutils.idl \
+ 	wmp.idl \
+ 	wmpids.h \
+ 	wmprealestate.idl \
+ 	wmpservices.idl \
+ 	wmsbuffer.idl \
+ 	wmsdk.h \
+ 	wmsdkidl.idl \
+ 	wmsecure.idl \
+ 	wnaspi32.h \
+ 	wofapi.h \
+ 	wownt16.h \
+ 	wownt32.h \
+ 	wpcapi.idl \
+ 	ws2bth.h \
+ 	ws2def.h \
+ 	ws2ipdef.h \
+ 	ws2spi.h \
+ 	ws2tcpip.h \
+ 	wsdapi.h \
+ 	wsdbase.idl \
+ 	wsddisco.idl \
+ 	wsdtypes.h \
+ 	wsdutil.h \
+ 	wsdxml.idl \
+ 	wsdxmldom.h \
+ 	wshisotp.h \
+ 	wsipx.h \
+ 	wsnwlink.h \
+ 	wspiapi.h \
+ 	wtsapi32.h \
+ 	wtypes.idl \
+ 	wtypesbase.idl \
+ 	wuapi.idl \
+ 	x3daudio.h \
+ 	xact.h \
+ 	xact2wb.h \
+ 	xact3.h \
+ 	xact3wb.h \
+ 	xamlom.idl \
+ 	xapo.idl \
+ 	xapofx.h \
+ 	xaudio2.idl \
+ 	xaudio2fx.idl \
+ 	xcmc.h \
+ 	xinput.h \
+ 	xmldom.h \
+ 	xmldom.idl \
+ 	xmldomdid.h \
+ 	xmldso.idl \
+ 	xmldsodid.h \
+ 	xmllite.idl \
+ 	xpsobjectmodel.idl \
+ 	xpsobjectmodel_1.idl \
+ 	zmouse.h
+diff --git a/include/wine/protonmac_wow64_dc_attr_v1.h b/include/wine/protonmac_wow64_dc_attr_v1.h
+new file mode 100644
+--- /dev/null
++++ b/include/wine/protonmac_wow64_dc_attr_v1.h
+@@ -0,0 +1,29 @@
++/* ProtonMac native WoW64 DC_ATTR-pool ABI, version 1.
++ * This is an ntdll.so-to-win32u.so private interface, not a PE export. */
++#ifndef __WINE_PROTONMAC_WOW64_DC_ATTR_V1_H
++#define __WINE_PROTONMAC_WOW64_DC_ATTR_V1_H
++
++#include <stdint.h>
++#include "winnt.h"
++
++#define PM_WOW64_DC_ATTR_ABI_VERSION_V1 UINT32_C(0x00010000)
++#define PM_WOW64_DC_ATTR_SLOT_SIZE_V1 UINT64_C(192)
++#define PM_WOW64_DC_ATTR_SLOT_COUNT_V1 UINT64_C(65536)
++#define PM_WOW64_DC_ATTR_SIZE_V1 UINT64_C(0x00c00000)
++
++typedef struct PMWOW64DcAttrMemoryV1
++{
++    uint32_t struct_size, abi_version;
++    uint64_t guest_address, host_address, size;
++    uint64_t reserved;
++} PMWOW64DcAttrMemoryV1;
++
++_Static_assert( PM_WOW64_DC_ATTR_SLOT_SIZE_V1 * PM_WOW64_DC_ATTR_SLOT_COUNT_V1 ==
++                PM_WOW64_DC_ATTR_SIZE_V1, "PMWOW64 DC_ATTR pool geometry" );
++_Static_assert( sizeof(PMWOW64DcAttrMemoryV1) == 40,
++                "PMWOW64DcAttrMemoryV1 ABI size" );
++
++__attribute__((visibility("default")))
++NTSTATUS virtual_protonmac_get_wow64_dc_attr_v1( PMWOW64DcAttrMemoryV1 *memory );
++
++#endif

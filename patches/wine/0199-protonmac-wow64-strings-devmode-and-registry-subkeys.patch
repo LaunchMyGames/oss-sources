@@ -1,0 +1,162 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] wow64, wow64win: unset MaximumLength, translated UNICODE_STRINGs and DEVMODEs
+
+  - wow64's unicode_str_32to64 rejected a string with Length above
+    MaximumLength, which upstream and Windows accept.  kernelbase's
+    create_subkey() passes each path component that way, so every 32-bit
+    RegCreateKeyEx that had to create more than one level failed with
+    ERROR_INVALID_PARAMETER (Source's InitRegistry, so Half-Life 2 and
+    Portal 2 quit at startup).
+  - wow64win's own unicode_str_32to64 passed the raw guest UNICODE_STRING32
+    and buffer on (NtUserChangeDisplaySettings, UnregisterClass, FindWindowEx,
+    GetClassName, GetIconInfo, SetWinEventHook, CreateDesktopEx, OpenDC).  It
+    now copies the header in and translates the buffer over its capacity;
+    atom-valued class names stay values.
+  - DEVMODEs passed to ChangeDisplaySettings, CreateDesktopEx and OpenDC are
+    translated (devmode_32to64); an unreadable one fails instead of becoming
+    NULL, which ChangeDisplaySettings would read as "restore the registry".
+  - UnregisterClass writes its menu-name output through the guest cell.
+
+
+---
+--- a/dlls/wow64/wow64_private.h
++++ b/dlls/wow64/wow64_private.h
+@@ -387,12 +387,15 @@
+     if (!str32) return NULL;
+     str32 = protonmac_wow64_native_ptr( str32, sizeof(*str32),
+                                         PROTONMAC_WOW64_GUEST_ACCESS_READ );
+-    if (!str32 || str32->Length > str32->MaximumLength ||
+-        (str32->Length & (sizeof(WCHAR) - 1)))
++    /* ProtonMac (Wine 0217): MaximumLength is not validated, as upstream and
++     * Windows do not; kernelbase's create_subkey() passes each path component
++     * with it unset, and rejecting that made every multi-level 32-bit
++     * RegCreateKeyEx fail with ERROR_INVALID_PARAMETER. */
++    if (!str32 || (str32->Length & (sizeof(WCHAR) - 1)))
+         return NULL;
+     buffer = str32->Buffer;
+     str->Length = str32->Length;
+-    str->MaximumLength = str32->MaximumLength;
++    str->MaximumLength = max( str32->MaximumLength, str32->Length );
+     str->Buffer = buffer ? protonmac_wow64_guest_ptr(
+         ULongToPtr( buffer ), str32->Length ? str32->Length : sizeof(WCHAR),
+         PROTONMAC_WOW64_GUEST_ACCESS_READ ) : NULL;
+--- a/dlls/wow64win/wow64win_private.h
++++ b/dlls/wow64win/wow64win_private.h
+@@ -76,15 +76,61 @@
+     if (size32) *size32 = min( size, MAXDWORD );
+ }
+ 
++/* ProtonMac (Wine 0217): the UNICODE_STRING32 and its buffer are guest
++ * memory.  The buffer is translated over its whole capacity because several
++ * callers (GetClassName, GetIconInfo) fill it.  A zero-length string whose
++ * "buffer" is below 0x10000 is an atom value, not a pointer.  An
++ * untranslatable string becomes an empty one, never a raw guest pointer. */
+ static inline UNICODE_STRING *unicode_str_32to64( UNICODE_STRING *str, const UNICODE_STRING32 *str32 )
+ {
++    UNICODE_STRING32 copy;
++    void *native;
++    ULONG size;
++
+     if (!str32) return NULL;
+-    str->Length = str32->Length;
+-    str->MaximumLength = str32->MaximumLength;
+-    str->Buffer = ULongToPtr( str32->Buffer );
++    memset( str, 0, sizeof(*str) );
++    if (ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( str32 ), sizeof(copy),
++                                         PROTONMAC_WOW64_GUEST_ACCESS_READ, &copy ))
++        return str;
++    /* As upstream: MaximumLength is not validated against Length. */
++    if (copy.MaximumLength < copy.Length) copy.MaximumLength = copy.Length;
++    str->Length = copy.Length;
++    str->MaximumLength = copy.MaximumLength;
++    if (!copy.Buffer) return str;
++    if (!copy.Length && copy.Buffer < 0x10000)
++    {
++        str->Buffer = ULongToPtr( copy.Buffer );
++        return str;
++    }
++    size = max( copy.MaximumLength, sizeof(WCHAR) );
++    if (ProtonMacWow64TranslateGuestPointerV1( copy.Buffer, size,
++                                               PROTONMAC_WOW64_GUEST_ACCESS_READ, &native ))
++    {
++        str->Length = str->MaximumLength = 0;
++        return str;
++    }
++    str->Buffer = native;
+     return str;
+ }
+ 
++/* A guest DEVMODEW (one layout for 32 and 64 bits) at its host alias, or NULL
++ * when it cannot be read; callers must fail rather than pass NULL on, since a
++ * NULL DEVMODE means "the registry settings" to ChangeDisplaySettings. */
++static inline DEVMODEW *devmode_32to64( const DEVMODEW *devmode32 )
++{
++    void *native;
++    DEVMODEW head;
++
++    if (!devmode32) return NULL;
++    if (ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( devmode32 ), offsetof( DEVMODEW, dmFields ),
++                                         PROTONMAC_WOW64_GUEST_ACCESS_READ, &head ) ||
++        head.dmSize < offsetof( DEVMODEW, dmFields ) ||
++        ProtonMacWow64TranslateGuestPointerV1( PtrToUlong( devmode32 ), head.dmSize + head.dmDriverExtra,
++                                               PROTONMAC_WOW64_GUEST_ACCESS_READ, &native ))
++        return NULL;
++    return native;
++}
++
+ static inline SECURITY_DESCRIPTOR *secdesc_32to64( SECURITY_DESCRIPTOR *out, const SECURITY_DESCRIPTOR *in )
+ {
+     /* relative descr has the same layout for 32 and 64 */
+--- a/dlls/wow64win/user.c
++++ b/dlls/wow64win/user.c
+@@ -2096,6 +2096,10 @@
+ 
+     UNICODE_STRING devname;
+ 
++    /* ProtonMac (Wine 0217): the DEVMODE is guest memory; never turn a bad
++     * one into NULL, which would mean "restore the registry settings". */
++    if (devmode && !(devmode = devmode_32to64( devmode ))) return DISP_CHANGE_BADPARAM;
++    if (lparam) return DISP_CHANGE_BADPARAM;  /* VIDEOPARAMETERS: not translated */
+     return NtUserChangeDisplaySettings( unicode_str_32to64( &devname, devname32 ),
+                                         devmode, hwnd, flags, lparam );
+ }
+@@ -2190,6 +2194,8 @@
+     UNICODE_STRING device;
+     HANDLE ret;
+ 
++    /* ProtonMac (Wine 0217): the DEVMODE is guest memory. */
++    if (devmode && !(devmode = devmode_32to64( devmode ))) return 0;
+     ret = NtUserCreateDesktopEx( objattr_32to64( &attr, attr32 ),
+                                  unicode_str_32to64( &device, device32 ),
+                                  devmode, flags, access, heap_size );
+@@ -6559,7 +6565,14 @@
+     BOOL ret;
+ 
+     ret = NtUserUnregisterClass( unicode_str_32to64( &name, name32 ), instance, &menu_name );
+-    if (ret) *menu_name32 = PtrToUlong( menu_name );
++    if (ret)
++    {
++        /* ProtonMac (Wine 0217): menu_name32 is a guest cell. */
++        ULONG value = PtrToUlong( menu_name );
++        if (ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( menu_name32 ), sizeof(value),
++                                             PROTONMAC_WOW64_GUEST_ACCESS_WRITE, &value ))
++            return FALSE;
++    }
+     return ret;
+ }
+ 
+--- a/dlls/wow64win/gdi.c
++++ b/dlls/wow64win/gdi.c
+@@ -3066,7 +3066,11 @@
+     void *pdev = get_ptr( &args );
+ 
+     UNICODE_STRING device, output;
+-    HDC ret = NtGdiOpenDCW( unicode_str_32to64( &device, device32 ), devmode,
++    HDC ret;
++
++    /* ProtonMac (Wine 0217): the DEVMODE is guest memory. */
++    if (devmode && !(devmode = devmode_32to64( devmode ))) return 0;
++    ret = NtGdiOpenDCW( unicode_str_32to64( &device, device32 ), devmode,
+                             unicode_str_32to64( &output, output32 ), type,
+                             is_display, hspool, driver_info, pdev );
+     return HandleToUlong( ret );

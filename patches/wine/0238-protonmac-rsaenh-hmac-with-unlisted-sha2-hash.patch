@@ -1,0 +1,128 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] rsaenh: compute HMAC with SHA-2 on providers that don't list it
+
+  Windows' legacy providers (MS_DEF_PROV, MS_STRONG_PROV, MS_ENHANCED_PROV,
+  all PROV_RSA_FULL) accept CALG_SHA_256/384/512 as the HMAC_INFO
+  HashAlgid although they don't enumerate those algorithms; rsaenh's own
+  comment says as much.  Wine's init_hash printed a FIXME and failed, but
+  CPSetHashParam(HP_HMAC_INFO) ignores init_hash's result, so the hash kept
+  pHMACInfo with an uninitialised hash state:
+  - before Wine 0400, the next CryptHashData called SymCryptHashAppend
+    through a NULL descriptor and crashed;
+  - with 0400 alone, HP_HASHVAL returned a 0-byte HMAC.
+
+  Aniimo (4126040) signs requests with HMAC-SHA256 on a PROV_RSA_FULL
+  context from its fpxsteam.dll plugin (+crypt trace: CPCreateHash
+  CALG_HMAC, HP_HMAC_INFO, CPHashData 84 bytes, HP_HASHVAL, base64).
+
+  When the provider does not list the inner algorithm but SymCrypt
+  implements it, use that implementation and its result size.  Unknown
+  algorithms still fail as before.  New conformance test: RFC 4231 test
+  case 2 (HMAC-SHA256) through CryptImportKey(CRYPT_IPSEC_HMAC_KEY) on
+  every provider the suite iterates.
+
+diff --git a/dlls/rsaenh/implglue.h b/dlls/rsaenh/implglue.h
+index 612696c..fdef6ec 100644
+--- a/dlls/rsaenh/implglue.h
++++ b/dlls/rsaenh/implglue.h
+@@ -61,6 +61,11 @@ static inline void update_hash_impl(struct hash *hash, const BYTE *data, DWORD l
+     SymCryptHashAppend( hash->desc, &hash->state, data, len );
+ }
+ 
++static inline DWORD hash_size_impl(const struct hash *hash)
++{
++    return hash->desc ? SymCryptHashResultSize( hash->desc ) : 0;
++}
++
+ static inline void finalize_hash_impl(struct hash *hash, BYTE *hash_value, DWORD hash_size)
+ {
+     if (!hash->desc) return;
+diff --git a/dlls/rsaenh/rsaenh.c b/dlls/rsaenh/rsaenh.c
+index 4de6a2d..fd2f631 100644
+--- a/dlls/rsaenh/rsaenh.c
++++ b/dlls/rsaenh/rsaenh.c
+@@ -686,15 +686,18 @@ static inline BOOL init_hash(CRYPTHASH *pCryptHash) {
+                 const PROV_ENUMALGS_EX *pAlgInfo;
+ 
+                 pAlgInfo = get_algid_info(pCryptHash->hProv, pCryptHash->pHMACInfo->HashAlgid);
+-                if (!pAlgInfo)
++                init_hash_impl(pCryptHash->pHMACInfo->HashAlgid, &pCryptHash->hash);
++                if (pAlgInfo)
++                    pCryptHash->dwHashSize = pAlgInfo->dwDefaultLen >> 3;
++                else if (pCryptHash->hash.desc)
++                    /* A number of hash algorithms (e. g., _SHA256) are supported for HMAC even for
++                     * providers which don't list the algorithm. */
++                    pCryptHash->dwHashSize = hash_size_impl(&pCryptHash->hash);
++                else
+                 {
+-                    /* A number of hash algorithms (e. g., _SHA256) are supported for HMAC even for providers
+-                     * which don't list the algorithm, so print a fixme here. */
+                     FIXME("Hash algroithm %#x not found.\n", pCryptHash->pHMACInfo->HashAlgid);
+                     return FALSE;
+                 }
+-                pCryptHash->dwHashSize = pAlgInfo->dwDefaultLen >> 3;
+-                init_hash_impl(pCryptHash->pHMACInfo->HashAlgid, &pCryptHash->hash);
+                 update_hash_impl(&pCryptHash->hash, pCryptHash->pHMACInfo->pbInnerString,
+                                  pCryptHash->pHMACInfo->cbInnerString);
+             }
+diff --git a/dlls/rsaenh/tests/rsaenh.c b/dlls/rsaenh/tests/rsaenh.c
+index 099116f..319608c 100644
+--- a/dlls/rsaenh/tests/rsaenh.c
++++ b/dlls/rsaenh/tests/rsaenh.c
+@@ -2702,6 +2702,48 @@ static void test_import_hmac(void)
+     }
+ }
+         
++static void test_hmac_sha256(void)
++{
++    /* RFC 4231 test case 2; HMAC-SHA256 works even on providers that don't list CALG_SHA_256. */
++    static const char key_bytes[] = "Jefe", data[] = "what do ya want for nothing?";
++    static const BYTE expected[32] =
++    {
++        0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95, 0x75, 0xc7,
++        0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9, 0x64, 0xec, 0x38, 0x43,
++    };
++    struct
++    {
++        BLOBHEADER header;
++        DWORD key_len;
++        BYTE key[4];
++    } blob = { { PLAINTEXTKEYBLOB, CUR_BLOB_VERSION, 0, CALG_RC2 }, 4, { 'J', 'e', 'f', 'e' } };
++    HMAC_INFO hmac_info = { CALG_SHA_256, 0 };
++    HCRYPTHASH hash;
++    HCRYPTKEY key;
++    BYTE digest[64];
++    DWORD size;
++    BOOL result;
++
++    C_ASSERT(sizeof(key_bytes) - 1 == sizeof(blob.key));
++    result = CryptImportKey(hProv, (BYTE *)&blob, sizeof(blob), 0, CRYPT_IPSEC_HMAC_KEY, &key);
++    ok(result, "CryptImportKey failed: %08lx\n", GetLastError());
++    if (!result) return;
++
++    result = CryptCreateHash(hProv, CALG_HMAC, key, 0, &hash);
++    ok(result, "CryptCreateHash failed: %08lx\n", GetLastError());
++    result = CryptSetHashParam(hash, HP_HMAC_INFO, (BYTE *)&hmac_info, 0);
++    ok(result, "CryptSetHashParam failed: %08lx\n", GetLastError());
++    result = CryptHashData(hash, (const BYTE *)data, sizeof(data) - 1, 0);
++    ok(result, "CryptHashData failed: %08lx\n", GetLastError());
++    size = sizeof(digest);
++    result = CryptGetHashParam(hash, HP_HASHVAL, digest, &size, 0);
++    ok(result, "CryptGetHashParam failed: %08lx\n", GetLastError());
++    ok(size == sizeof(expected), "got size %lu\n", size);
++    ok(!memcmp(digest, expected, sizeof(expected)), "unexpected HMAC-SHA256 value\n");
++    CryptDestroyHash(hash);
++    CryptDestroyKey(key);
++}
++
+ static void test_schannel_provider(void)
+ {
+     HCRYPTPROV hProv;
+@@ -4222,6 +4264,7 @@ START_TEST(rsaenh)
+         test_rsa_encrypt();
+         test_import_export();
+         test_import_hmac();
++        test_hmac_sha256();
+         test_enum_container();
+         if(!BASE_PROV) test_key_derivation(STRONG_PROV ? "STRONG" : "ENH");
+         test_rc2_import();

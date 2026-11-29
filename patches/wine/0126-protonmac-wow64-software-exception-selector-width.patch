@@ -1,0 +1,87 @@
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+index 9bbad12..524decc 100644
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -1304,74 +1304,78 @@ NTSTATUS WINAPI wow64_NtQueryInstallUILanguage( UINT *args )
+ /**********************************************************************
+  *           wow64_NtRaiseException
+  */
+ NTSTATUS WINAPI wow64_NtRaiseException( UINT *args )
+ {
+     EXCEPTION_RECORD32 *rec32 = get_ptr( &args );
+     void *context32 = get_ptr( &args );
+     BOOL first_chance = get_ulong( &args );
+ 
+     if (protonmac_wow64_mutable_execution)
+     {
+         EXCEPTION_RECORD32 owned_rec32;
+         I386_CONTEXT owned_context;
+         EXCEPTION_RECORD native_rec;
+         ULONG rec_address, context_address;
+         unsigned int i;
+ 
+         C_ASSERT( sizeof(owned_rec32) == 0x50 );
+         C_ASSERT( sizeof(owned_context) == 0x2cc );
+         if (current_machine != IMAGE_FILE_MACHINE_I386) return STATUS_NOT_SUPPORTED;
+         if (!rec32 || !context32) return STATUS_INVALID_PARAMETER;
+         rec_address = PtrToUlong( rec32 );
+         context_address = PtrToUlong( context32 );
+         if (ProtonMacWow64CopyGuestMemoryV1( rec_address, sizeof(owned_rec32),
+                                              PROTONMAC_WOW64_GUEST_ACCESS_READ,
+                                              &owned_rec32 ) ||
+             ProtonMacWow64CopyGuestMemoryV1( context_address, sizeof(owned_context),
+                                              PROTONMAC_WOW64_GUEST_ACCESS_READ,
+                                              &owned_context ))
+             return STATUS_ACCESS_VIOLATION;
+         if (owned_rec32.ExceptionRecord ||
+             owned_rec32.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS ||
+             (owned_context.ContextFlags &
+              ~(0xd8000000 | CONTEXT_I386_ALL)) ||
+             (owned_context.ContextFlags & (CONTEXT_I386_FULL |
+                                            CONTEXT_I386_FLOATING_POINT |
+                                            CONTEXT_I386_EXTENDED_REGISTERS)) !=
+              (CONTEXT_I386_FULL | CONTEXT_I386_FLOATING_POINT |
+               CONTEXT_I386_EXTENDED_REGISTERS) ||
+             (owned_context.ContextFlags & ~CONTEXT_i386 &
+              (CONTEXT_I386_XSTATE & ~CONTEXT_i386)))
+             return STATUS_NOT_SUPPORTED;
+         if (!owned_context.Eip || !owned_context.Esp) return STATUS_NOT_SUPPORTED;
+-        if (owned_context.SegGs > 0xffff || owned_context.SegFs > 0xffff ||
+-            owned_context.SegEs > 0xffff || owned_context.SegDs > 0xffff ||
+-            owned_context.SegCs > 0xffff || owned_context.SegSs > 0xffff ||
+-            (owned_context.SegGs >> 3) >= 32 ||
++        /* i386 capture paths write selectors with movw; upper DWORD bits are unspecified. */
++        owned_context.SegGs = (USHORT)owned_context.SegGs;
++        owned_context.SegFs = (USHORT)owned_context.SegFs;
++        owned_context.SegEs = (USHORT)owned_context.SegEs;
++        owned_context.SegDs = (USHORT)owned_context.SegDs;
++        owned_context.SegCs = (USHORT)owned_context.SegCs;
++        owned_context.SegSs = (USHORT)owned_context.SegSs;
++        if ((owned_context.SegGs >> 3) >= 32 ||
+             (owned_context.SegFs >> 3) >= 32 ||
+             (owned_context.SegEs >> 3) >= 32 ||
+             (owned_context.SegDs >> 3) >= 32 ||
+             (owned_context.SegCs >> 3) >= 32 ||
+             (owned_context.SegSs >> 3) >= 32)
+             return STATUS_NOT_SUPPORTED;
+ 
+         memset( &native_rec, 0, sizeof(native_rec) );
+         native_rec.ExceptionCode = owned_rec32.ExceptionCode;
+         native_rec.ExceptionFlags = owned_rec32.ExceptionFlags;
+         native_rec.ExceptionRecord = NULL;
+         native_rec.ExceptionAddress = ULongToPtr( owned_rec32.ExceptionAddress );
+         native_rec.NumberParameters = owned_rec32.NumberParameters;
+         for (i = 0; i < EXCEPTION_MAXIMUM_PARAMETERS; ++i)
+             native_rec.ExceptionInformation[i] = owned_rec32.ExceptionInformation[i];
+         raise_exception( &owned_rec32, &owned_context, first_chance, &native_rec );
+         return STATUS_SUCCESS;
+     }
+     pBTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, context32 );
+     raise_exception( rec32, context32, first_chance, exception_record_32to64( rec32 ));
+     return STATUS_SUCCESS;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtSetContextThread
+  */

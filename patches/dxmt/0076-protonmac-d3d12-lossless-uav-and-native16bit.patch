@@ -1,0 +1,103 @@
+From 567b07b14ec6948cf600c9da2009798fbb7769d0 Mon Sep 17 00:00:00 2001
+From: ProtonMac <agent@blockbuilders.co>
+Date: Tue, 24 Nov 2026 12:44:59 +0000
+Subject: [PATCH] d3d12: omit PixelFormatView on lossless non-typeless 2D UAVs
+ and advertise Native16BitShaderOps
+
+Omit MTLTextureUsagePixelFormatView on non-typeless, non-stencil, non-DSV 2D UAV textures
+(excluding RG32Uint which can be viewed as R64Uint for SM 6.6 64-bit atomics), restoring
+Apple Silicon hardware lossless compression on HDR lighting, SSR, AO, volumetric, bloom, and
+compute-written render targets (DXMT_D3D12_LOSSLESS_UAV!=0).
+
+Advertise D3D12_FEATURE_DATA_D3D12_OPTIONS4::Native16BitShaderOpsSupported when DXIL is
+active (DXMT_D3D12_NATIVE_16BIT!=0), pairing with dxil2msl native FP16/Int16 shader lowering
+to unlock 2x Apple GPU half-precision ALU throughput and halved register pressure.
+---
+ src/d3d12/d3d12_device.cpp           |  3 ++-
+ src/d3d12/d3d12_texture.cpp          | 25 ++++++++++++++++++-------
+ src/dxmt/dxmt_protonmac_lossless.hpp | 12 ++++++++++++
+ 3 files changed, 32 insertions(+), 8 deletions(-)
+
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index fd36be2..b98cf5f 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -27,6 +27,7 @@
+ #include "com/com_object.hpp"
+ #include "dxgi_interfaces.h"
+ #include "dxmt_format.hpp"
++#include "dxmt_protonmac_lossless.hpp"
+ #include "log/log.hpp"
+ #include "config/config.hpp"
+ #include <map>
+@@ -578,7 +579,7 @@ public:
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS4 *>(pFeatureData);
+       out->MSAA64KBAlignedTextureSupported = TRUE;
+-      out->Native16BitShaderOpsSupported = FALSE; // TODO(d3d12): should be true
++      out->Native16BitShaderOpsSupported = DXILAvailable() && ProtonMacD3D12Native16BitEnabled();
+       // TODO(d3d12): revise when d3d12 shared resource is implemented
+       out->SharedResourceCompatibilityTier = D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_0;
+       return S_OK;
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index 042a3ff..fa769d6 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -121,13 +121,24 @@ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_
+   const bool is_rt = (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0;
+   const bool is_dsv = (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+   bool need_pfv = true;
+-  if (ProtonMacD3D12LosslessTargetsEnabled() && !is_uav && !is_stencil) {
+-    if (!is_typeless) {
+-      need_pfv = false;
+-    } else if (ProtonMacLosslessDepthFormat(InfoOut.pixel_format)) {
+-      need_pfv = false;
+-    } else if (ProtonMacD3D12LosslessTypelessEnabled() && is_rt && !is_dsv &&
+-               ProtonMacLosslessRenderTargetFormat(InfoOut.pixel_format)) {
++  if (ProtonMacD3D12LosslessTargetsEnabled() && !is_stencil) {
++    if (!is_uav) {
++      if (!is_typeless) {
++        need_pfv = false;
++      } else if (ProtonMacLosslessDepthFormat(InfoOut.pixel_format)) {
++        need_pfv = false;
++      } else if (ProtonMacD3D12LosslessTypelessEnabled() && is_rt && !is_dsv &&
++                 ProtonMacLosslessRenderTargetFormat(InfoOut.pixel_format)) {
++        need_pfv = false;
++      }
++    } else if (ProtonMacD3D12LosslessUavEnabled() && !is_typeless && !is_dsv &&
++               InfoOut.type == WMTTextureType2D && InfoOut.pixel_format != WMTPixelFormatRG32Uint) {
++      /*
++       * ProtonMac: Non-typeless 2D UAV textures (without RelaxedFormatCasting) cannot be cast to
++       * incompatible pixel formats (except RG32Uint -> R64Uint 64-bit atomics, excluded above) and
++       * cannot reinterpret 2DArray -> 2D/Cube because array_length == 1. Omitting PixelFormatView
++       * restores Apple Silicon hardware lossless compression on HDR/SSR/AO/lighting UAV targets.
++       */
+       need_pfv = false;
+     }
+   }
+diff --git a/src/dxmt/dxmt_protonmac_lossless.hpp b/src/dxmt/dxmt_protonmac_lossless.hpp
+index 5af2678..eca505c 100644
+--- a/src/dxmt/dxmt_protonmac_lossless.hpp
++++ b/src/dxmt/dxmt_protonmac_lossless.hpp
+@@ -34,6 +34,18 @@ ProtonMacD3D12LosslessTypelessEnabled() {
+   return enabled;
+ }
+ 
++inline bool
++ProtonMacD3D12LosslessUavEnabled() {
++  static const bool enabled = env::getEnvVar("DXMT_D3D12_LOSSLESS_UAV") != "0";
++  return enabled;
++}
++
++inline bool
++ProtonMacD3D12Native16BitEnabled() {
++  static const bool enabled = env::getEnvVar("DXMT_D3D12_NATIVE_16BIT") != "0";
++  return enabled;
++}
++
+ inline bool
+ ProtonMacD3D11LosslessDepthEnabled() {
+   static const bool enabled = env::getEnvVar("DXMT_D3D11_LOSSLESS_DEPTH") != "0";
+-- 
+2.55.0
+

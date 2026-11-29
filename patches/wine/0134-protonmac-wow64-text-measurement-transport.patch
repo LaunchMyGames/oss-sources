@@ -1,0 +1,99 @@
+diff --git a/dlls/wow64win/gdi.c b/dlls/wow64win/gdi.c
+index a48e50e..28589ef 100644
+--- a/dlls/wow64win/gdi.c
++++ b/dlls/wow64win/gdi.c
+@@ -2569,15 +2569,65 @@ NTSTATUS WINAPI wow64_NtGdiGetTextCharsetInfo( UINT *args )
+ NTSTATUS WINAPI wow64_NtGdiGetTextExtentExW( UINT *args )
+ {
+     HDC hdc = get_handle( &args );
+     const WCHAR *str = get_ptr( &args );
+     INT count = get_ulong( &args );
+     INT max_ext = get_ulong( &args );
+     INT *nfit = get_ptr( &args );
+     INT *dxs = get_ptr( &args );
+     SIZE *size = get_ptr( &args );
+     UINT flags = get_ulong( &args );
+ 
+-    return NtGdiGetTextExtentExW( hdc, str, count, max_ext, nfit, dxs, size, flags );
++    WCHAR *text = NULL;
++    INT native_nfit = 0, *native_dxs = NULL;
++    SIZE native_size = {0};
++    ULONG text_size, dx_size;
++    BOOL ret;
++
++    if (count < 0) return FALSE;
++    if ((ULONG)count > ~0u / sizeof(*text) || (ULONG)count > ~0u / sizeof(*native_dxs))
++        goto noaccess;
++    text_size = count * sizeof(*text);
++    dx_size = count * sizeof(*native_dxs);
++    if (!size || ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( size ), sizeof(native_size),
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE | PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY, &native_size ) ||
++        (nfit && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( nfit ), sizeof(*nfit),
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE | PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY, &native_size )) ||
++        (dxs && dx_size && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( dxs ), dx_size,
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE | PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY, &native_size ))) goto noaccess;
++    if (text_size)
++    {
++        void *ignored;
++
++        if (!str || ProtonMacWow64TranslateGuestPointerV1( PtrToUlong( str ), text_size,
++                PROTONMAC_WOW64_GUEST_ACCESS_READ, &ignored )) goto noaccess;
++        if (!(text = Wow64AllocateTemp( text_size ))) goto nomemory;
++        if (ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( str ), text_size,
++                                               PROTONMAC_WOW64_GUEST_ACCESS_READ, text )) goto noaccess;
++    }
++    if (dxs && dx_size && !(native_dxs = Wow64AllocateTemp( dx_size ))) goto nomemory;
++    ret = NtGdiGetTextExtentExW( hdc, text, count, max_ext,
++                                 nfit ? &native_nfit : NULL, native_dxs, &native_size, flags );
++    if (!ret) return FALSE;
++    if (ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( size ), sizeof(native_size),
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE | PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY, &native_size ) ||
++        (nfit && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( nfit ), sizeof(*nfit),
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE | PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY, &native_nfit )) ||
++        (dxs && dx_size && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( dxs ), dx_size,
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE | PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY, native_dxs ))) goto noaccess;
++    if (ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( size ), sizeof(native_size),
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE, &native_size ) ||
++        (nfit && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( nfit ), sizeof(*nfit),
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE, &native_nfit )) ||
++        (dxs && dx_size && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( dxs ), dx_size,
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE, native_dxs ))) goto noaccess;
++    return TRUE;
++
++noaccess:
++    set_last_error32( ERROR_NOACCESS );
++    return FALSE;
++nomemory:
++    set_last_error32( ERROR_NOT_ENOUGH_MEMORY );
++    return FALSE;
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiGetTextFaceW( UINT *args )
+@@ -2593,10 +2643,26 @@ NTSTATUS WINAPI wow64_NtGdiGetTextFaceW( UINT *args )
+ NTSTATUS WINAPI wow64_NtGdiGetTextMetricsW( UINT *args )
+ {
+     HDC hdc = get_handle( &args );
+     TEXTMETRICW *metrics = get_ptr( &args );
+     ULONG flags = get_ulong( &args );
+ 
+-    return NtGdiGetTextMetricsW( hdc, metrics, flags );
++    TEXTMETRICW native_metrics = {0};
++
++    if (!metrics || ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( metrics ), sizeof(native_metrics),
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE |
++            PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY, &native_metrics ))
++    {
++        set_last_error32( ERROR_NOACCESS );
++        return FALSE;
++    }
++    if (!NtGdiGetTextMetricsW( hdc, &native_metrics, flags )) return FALSE;
++    if (ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( metrics ), sizeof(native_metrics),
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE, &native_metrics ))
++    {
++        set_last_error32( ERROR_NOACCESS );
++        return FALSE;
++    }
++    return TRUE;
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiGradientFill( UINT *args )

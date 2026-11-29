@@ -1,0 +1,387 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac dxmt helper <noreply@anthropic.com>
+Date: Mon, 16 Nov 2026 20:30:00 +0000
+Subject: [PATCH] d3d12: fold a clear into the render pass that next draws to
+ the target
+
+ClearRenderTargetView and ClearDepthStencilView without rectangles were
+each recorded as a Metal render pass of their own (load = clear, store),
+and every render pass loads all of its attachments, so the pass that then
+drew to the target read it back.  On a tile-based GPU that is a full
+write and a full read of the attachment per clear.  ResourceBarrier was a
+no-op.
+
+A full clear now waits in the command list until one of:
+- a render pass attaches the same view with the same extent: the clear
+  becomes that attachment's load action;
+- a render pass attaches the texture another way (another view, another
+  extent): the clear is issued alone first, as before;
+- a ResourceBarrier names the texture, or an aliasing barrier arrives;
+- a rectangle clear, DiscardResource or ResolveSubresource touches the
+  texture, or the list closes.
+A texture can only be cleared in RENDER_TARGET or DEPTH_WRITE, and
+nothing can read or copy it until a barrier takes it out of that state,
+so between the clear and the barrier there is no legal reader: issuing
+the clear later changes nothing a conforming application can observe.
+Clearing the same view twice keeps the later values, plane by plane.
+DXMT_D3D12_DEFER_CLEARS=0 restores one pass per clear at the call.
+
+Cyberpunk 2077 benchmark (M3 Max): the picture is unchanged; of about
+113,000 clears, 32,768 or more fold.  Of those still issued alone, 60 %
+are followed by a transition to UNORDERED_ACCESS or a shader-resource
+state (the game reads the cleared target without drawing to it), 27 %
+are clears at the end of a command list whose draws are in another list,
+and the rest are other views or extents.  Frame rate was not measurable
+on that machine that day (another job was loading it); measure on the M1.
+
+---
+ src/d3d12/d3d12_command_list.cpp | 251 ++++++++++++++++++++++++++++---
+ 1 file changed, 226 insertions(+), 25 deletions(-)
+
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 7e041f3..3e1e34b 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include <atomic>
++#include "util_env.hpp"
+ #include "d3d12_command_allocator.hpp"
+ #include "d3d12_interfaces.hpp"
+ #include "thread.hpp"
+@@ -357,6 +358,7 @@ public:
+       allocator_ = allocator;
+ 
+     ResetState(pInitialPipelineState);
++    pending_clears_.clear();
+ 
+     encoder_count = std::numeric_limits<size_t>::max();
+     return allocator_->StartRecord(&entry);
+@@ -397,10 +399,107 @@ public:
+     return D3D12_COMMAND_LIST_TYPE_DIRECT;
+   }
+ 
++  /*
++   * ProtonMac: deferred clears.
++   *
++   * A ClearRenderTargetView / ClearDepthStencilView without rectangles used to become a Metal render pass of its
++   * own (load = clear, store), and the pass that later draws to the target loaded it again: on a tile-based GPU a
++   * full write and a full read of the attachment per clear. The clear now waits in pending_clears_ until
++   *  - a render pass attaches the same view with the same extent: the clear becomes that pass's load action;
++   *  - a render pass attaches the texture some other way (another view, another extent): issued alone first;
++   *  - a ResourceBarrier names the texture (it leaves RENDER_TARGET / DEPTH_WRITE, the only states it can be
++   *    cleared in, before anything can read or copy it), or an aliasing barrier: issued alone;
++   *  - a rectangle clear, DiscardResource or ResolveSubresource touches it, or the list closes: issued alone.
++   * Between the clear and one of those, D3D12's resource-state rules leave no legal reader of the texture, so
++   * moving the clear later changes nothing a conforming application can see.
++   * DXMT_D3D12_DEFER_CLEARS=0 restores one pass per clear at the point of the call.
++   */
++  struct PendingClear {
++    Texture *texture;
++    TextureViewKey view;
++    unsigned depth_plane;
++    unsigned clear_dsv; /* 0 = colour */
++    WMTClearColor color;
++    float depth;
++    uint8_t stencil;
++    unsigned array_length;
++    unsigned width;
++    unsigned height;
++  };
++  std::vector<PendingClear> pending_clears_;
++  bool defer_clears_ = env::getEnvVar("DXMT_D3D12_DEFER_CLEARS") != "0";
++
++  void
++  EmitClearPass(const PendingClear &clear) {
++    allocator_->InvalidateCurrentPass();
++    auto encoder_info = allocator_->AllocatePass<ClearEncoderData>();
++    encoder_info->type = EncoderType::Clear;
++    encoder_info->clear_dsv = clear.clear_dsv;
++    if (clear.clear_dsv)
++      encoder_info->depth_stencil = {clear.depth, clear.stencil};
++    else
++      encoder_info->color = clear.color;
++    encoder_info->attachment = clear.texture->view(clear.view);
++    encoder_info->array_length = clear.array_length;
++    encoder_info->width = clear.width;
++    encoder_info->height = clear.height;
++    encoder_info->depth_plane = clear.depth_plane;
++    allocator_->InvalidateCurrentPass();
++    protonmac_clears_alone_++;
++  }
++
++  /* texture == nullptr: every pending clear */
++  void
++  FlushPendingClears(Texture *texture = nullptr) {
++    if (pending_clears_.empty())
++      return;
++    for (auto it = pending_clears_.begin(); it != pending_clears_.end();) {
++      if (texture && it->texture != texture) {
++        ++it;
++        continue;
++      }
++      EmitClearPass(*it);
++      it = pending_clears_.erase(it);
++    }
++  }
++
++  void
++  DeferClear(const PendingClear &clear) {
++    allocator_->InvalidateCurrentPass();
++    if (!defer_clears_) {
++      EmitClearPass(clear);
++      return;
++    }
++    for (auto &pending : pending_clears_) {
++      if (pending.texture != clear.texture)
++        continue;
++      if (pending.view == clear.view && pending.depth_plane == clear.depth_plane &&
++          !pending.clear_dsv == !clear.clear_dsv) {
++        /* the same view cleared again before any use: the later values win, plane by plane */
++        if (!clear.clear_dsv) {
++          pending.color = clear.color;
++        } else {
++          if (clear.clear_dsv & 1)
++            pending.depth = clear.depth;
++          if (clear.clear_dsv & 2)
++            pending.stencil = clear.stencil;
++          pending.clear_dsv |= clear.clear_dsv;
++        }
++        return;
++      }
++    }
++    /* another view of a texture that already has a clear waiting: keep the order of the two */
++    FlushPendingClears(clear.texture);
++    pending_clears_.push_back(clear);
++  }
++
++  static inline std::atomic<uint64_t> protonmac_clears_folded_{0}, protonmac_clears_alone_{0};
++
+   HRESULT STDMETHODCALLTYPE
+   Close() {
+     if (encoder_count < std::numeric_limits<size_t>::max())
+       return E_FAIL;
++    FlushPendingClears();
+     return allocator_->EndRecord(&encoder_count);
+   };
+ 
+@@ -464,6 +563,60 @@ public:
+ 
+     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Render) {
+ 
++      /* pending clears of the textures this pass attaches: fold the ones that match, issue the others first */
++      std::vector<PendingClear> folded_clears;
++      if (!pending_clears_.empty()) {
++        unsigned pass_width = 16384, pass_height = 16384, pass_array_length = 0;
++        MTL_RENDER_TARGET_DESC attached[9];
++        unsigned attached_count = 0;
++        for (unsigned i = 0; i < num_rtvs; i++) {
++          if (!rtvs[i].ptr)
++            continue;
++          auto [Heap, Index] = GetRenderTargetHeap(device_, rtvs[i]);
++          auto desc = Heap->GetRenderTarget(Index);
++          if (desc.Texture)
++            attached[attached_count++] = desc;
++        }
++        unsigned color_count = attached_count;
++        if (dsv.ptr) {
++          auto [Heap, Index] = GetRenderTargetHeap(device_, dsv);
++          auto desc = Heap->GetRenderTarget(Index);
++          if (desc.Texture)
++            attached[attached_count++] = desc;
++        }
++        for (unsigned i = 0; i < attached_count; i++) {
++          pass_width = std::min(pass_width, attached[i].Width);
++          pass_height = std::min(pass_height, attached[i].Height);
++          pass_array_length = std::max(pass_array_length, attached[i].RenderTargetArrayLength);
++        }
++        for (auto it = pending_clears_.begin(); it != pending_clears_.end();) {
++          bool used = false, foldable = false;
++          for (unsigned i = 0; i < attached_count; i++) {
++            if (attached[i].Texture != it->texture)
++              continue;
++            used = true;
++            bool is_depth = i >= color_count;
++            if (attached[i].View == it->view && is_depth == !!it->clear_dsv &&
++                (is_depth || attached[i].DepthPlane == it->depth_plane) && it->width == pass_width &&
++                it->height == pass_height && it->array_length == pass_array_length)
++              foldable = true;
++            else
++              foldable = false;
++            if (!foldable)
++              break;
++          }
++          if (!used) {
++            ++it;
++            continue;
++          }
++          if (foldable)
++            folded_clears.push_back(*it);
++          else
++            EmitClearPass(*it);
++          it = pending_clears_.erase(it);
++        }
++      }
++
+       allocator_->InvalidateCurrentPass();
+       auto render = allocator_->AllocatePass<RenderEncoderData>();
+       render->type = EncoderType::Render;
+@@ -524,6 +677,32 @@ public:
+       render->render_target_width = render_target_width;
+       render->render_target_height = render_target_height;
+       render->render_target_array_length = render_target_array_length;
++      for (auto &clear : folded_clears) {
++        if (clear.clear_dsv) {
++          if ((clear.clear_dsv & 1) && render->depth.attachment) {
++            render->depth.load_action = WMTLoadActionClear;
++            render->depth.clear_depth = clear.depth;
++          }
++          if ((clear.clear_dsv & 2) && render->stencil.attachment) {
++            render->stencil.load_action = WMTLoadActionClear;
++            render->stencil.clear_stencil = clear.stencil;
++          }
++        } else {
++          for (unsigned i = 0; i < num_rtvs; i++) {
++            if (!rtvs[i].ptr)
++              continue;
++            auto [Heap, Index] = GetRenderTargetHeap(device_, rtvs[i]);
++            auto desc = Heap->GetRenderTarget(Index);
++            if (desc.Texture != clear.texture || !(desc.View == clear.view) || desc.DepthPlane != clear.depth_plane)
++              continue;
++            render->colors[i].load_action = WMTLoadActionClear;
++            render->colors[i].clear_color = clear.color;
++          }
++        }
++        uint64_t n = ++protonmac_clears_folded_;
++        if ((n & (n - 1)) == 0 && n >= 1024)
++          Logger::info(str::format("D3D12: ", n, " clears folded into render passes, ", protonmac_clears_alone_.load(), " issued alone"));
++      }
+       if (effective_rtvs == 0) {
+         render->default_raster_sample_count = std::max(1u, pso_graphics_->forced_sample_count);
+       }
+@@ -1337,6 +1516,8 @@ public:
+ 
+     if (!pDst->texture || !pSrc->texture)
+       return;
++    FlushPendingClears(pDst->texture.ptr());
++    FlushPendingClears(pSrc->texture.ptr());
+ 
+     auto DstMips = pDst->texture->miplevelCount();
+     auto DstLevel = DstSubresource % DstMips;
+@@ -1570,6 +1751,25 @@ public:
+   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
+     // TODO: in the initial implementation, we force synchronize everything and ignore barriers (which can be used as
+     // optimization hints later)
++    /* ProtonMac: a texture with a deferred clear is leaving the state it was cleared in: issue the clear now */
++    if (pending_clears_.empty() || !barriers)
++      return;
++    for (UINT i = 0; i < Count; i++) {
++      auto &barrier = barriers[i];
++      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
++        auto resource = static_cast<MTLD3D12Resource *>(barrier.Transition.pResource);
++        if (resource && resource->texture)
++          FlushPendingClears(resource->texture.ptr());
++      } else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
++        auto resource = static_cast<MTLD3D12Resource *>(barrier.UAV.pResource);
++        if (!resource)
++          FlushPendingClears();
++        else if (resource->texture)
++          FlushPendingClears(resource->texture.ptr());
++      } else {
++        FlushPendingClears();
++      }
++    }
+   };
+ 
+   void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList) { IMPLEMENT_ME };
+@@ -1811,6 +2011,7 @@ public:
+     if (!CheckedFlags)
+       return;
+     if (Rects) {
++      FlushPendingClears(AttachmentDesc.Texture);
+       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, 0, CheckedFlags);
+       for (unsigned i = 0; i < RectCount; i++) {
+         auto rect = Rects[i];
+@@ -1825,18 +2026,17 @@ public:
+       allocator_->clear_rtv_.end();
+       return;
+     }
+-    allocator_->InvalidateCurrentPass();
+-    auto encoder_info = allocator_->AllocatePass<ClearEncoderData>();
+-    encoder_info->type = EncoderType::Clear;
+-    encoder_info->clear_dsv = CheckedFlags;
+-    encoder_info->depth_stencil = {Depth, Stencil};
+-    encoder_info->attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
+-    encoder_info->array_length = AttachmentDesc.RenderTargetArrayLength;
+-    encoder_info->width = AttachmentDesc.Width;
+-    encoder_info->height = AttachmentDesc.Height;
+-    encoder_info->depth_plane = 0;
+-
+-    allocator_->InvalidateCurrentPass();
++    PendingClear clear{};
++    clear.texture = AttachmentDesc.Texture;
++    clear.view = AttachmentDesc.View;
++    clear.depth_plane = 0;
++    clear.clear_dsv = CheckedFlags;
++    clear.depth = Depth;
++    clear.stencil = Stencil;
++    clear.array_length = AttachmentDesc.RenderTargetArrayLength;
++    clear.width = AttachmentDesc.Width;
++    clear.height = AttachmentDesc.Height;
++    DeferClear(clear);
+   };
+ 
+   void STDMETHODCALLTYPE
+@@ -1848,6 +2048,7 @@ public:
+     if (!AttachmentDesc.Texture)
+       return;
+     if (Rects) {
++      FlushPendingClears(AttachmentDesc.Texture);
+       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, AttachmentDesc.DepthPlane);
+       for (unsigned i = 0; i < RectCount; i++) {
+         auto rect = Rects[i];
+@@ -1865,19 +2066,17 @@ public:
+       allocator_->clear_rtv_.end();
+       return;
+     }
+-    allocator_->InvalidateCurrentPass();
+-    auto encoder_info = allocator_->AllocatePass<ClearEncoderData>();
+-    encoder_info->type = EncoderType::Clear;
+-    encoder_info->clear_dsv = 0;
+-    encoder_info->color = {Color[0], Color[1], Color[2], Color[3]};
+-    SanitizeRTVClearColor(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View), encoder_info->color);
+-    encoder_info->attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
+-    encoder_info->array_length = AttachmentDesc.RenderTargetArrayLength;
+-    encoder_info->width = AttachmentDesc.Width;
+-    encoder_info->height = AttachmentDesc.Height;
+-    encoder_info->depth_plane = AttachmentDesc.DepthPlane;
+-
+-    allocator_->InvalidateCurrentPass();
++    PendingClear clear{};
++    clear.texture = AttachmentDesc.Texture;
++    clear.view = AttachmentDesc.View;
++    clear.depth_plane = AttachmentDesc.DepthPlane;
++    clear.clear_dsv = 0;
++    clear.color = {Color[0], Color[1], Color[2], Color[3]};
++    SanitizeRTVClearColor(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View), clear.color);
++    clear.array_length = AttachmentDesc.RenderTargetArrayLength;
++    clear.width = AttachmentDesc.Width;
++    clear.height = AttachmentDesc.Height;
++    DeferClear(clear);
+   };
+ 
+   void STDMETHODCALLTYPE
+@@ -1990,6 +2189,8 @@ public:
+ 
+   void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *pResource, const D3D12_DISCARD_REGION *pRegion) {
+     // do nothing for now
++    if (auto resource = static_cast<MTLD3D12Resource *>(pResource); resource && resource->texture)
++      FlushPendingClears(resource->texture.ptr());
+   };
+ 
+   void STDMETHODCALLTYPE
+-- 
+-- 
+2.55.0
+

@@ -1,0 +1,375 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: avoid dynamic TLS lookup from async lock path
+
+The WoW64 async request registry can be entered from the SIGUSR1 suspend/APC
+path. Its saved server-signal mask was stored in dynamic TLS, so the first
+lookup could call the TLS resolver and allocator from that signal path. A
+captured 2026-11-03 native Wine abort resolves `complete_direct + 72` through
+the TLS descriptor for `protonmac_wow64_async_sigset` before recursively
+entering malloc's unfair lock.
+
+Make the saved mask an automatic object in each lock-owning caller instead.
+The same caller-frame object is passed to every matching enter/leave pair,
+including early returns and sequential regions. The mutex, server-signal
+ordering, request registry, lifecycle, and ABI are otherwise unchanged.
+
+This removes the demonstrated TLS resolver path only. It is not a general
+async-signal-safety claim: the completion publisher, event and termination
+paths require separate audit and runtime APC stress coverage.
+
+---
+--- a/dlls/ntdll/unix/protonmac_async_io.c
++++ b/dlls/ntdll/unix/protonmac_async_io.c
+@@ -78,17 +78,17 @@
+  * signal handler and waited on itself for ever, and every other I/O thread
+  * queued behind it: Steam's download hung at 0% CPU mid-transfer.  Hold the
+  * mutex only with the server signals blocked, as virtual_mutex is held.  The
+- * lock is never nested, so one saved mask per thread suffices. */
+-static __thread sigset_t protonmac_wow64_async_sigset;
+-
+-static inline void protonmac_wow64_async_lock(void)
+-{
+-    server_enter_uninterrupted_section( &protonmac_wow64_async_mutex, &protonmac_wow64_async_sigset );
+-}
+-
+-static inline void protonmac_wow64_async_unlock(void)
+-{
+-    server_leave_uninterrupted_section( &protonmac_wow64_async_mutex, &protonmac_wow64_async_sigset );
++ * lock is never nested.  Keep the saved mask in each caller frame: a first
++ * access to dynamic TLS can allocate, and this lock also runs from SIGUSR1. */
++
++static inline void protonmac_wow64_async_lock( sigset_t *sigset )
++{
++    server_enter_uninterrupted_section( &protonmac_wow64_async_mutex, sigset );
++}
++
++static inline void protonmac_wow64_async_unlock( sigset_t *sigset )
++{
++    server_leave_uninterrupted_section( &protonmac_wow64_async_mutex, sigset );
+ }
+ static unsigned int protonmac_wow64_async_count;
+ static size_t protonmac_wow64_async_bytes;
+@@ -161,10 +161,11 @@
+ {
+     struct protonmac_wow64_async_request *request;
+     client_ptr_t staged = 0;
++    sigset_t async_sigset;
+ 
+     if (cookie) *cookie = NULL;
+     if (!iosb || !cookie) return 0; /* NULL target retains NtCancelIoFile semantics */
+-    protonmac_wow64_async_lock();
++    protonmac_wow64_async_lock( &async_sigset );
+     if ((request = protonmac_wow64_async_find_logical_iosb( iosb )) &&
+         request->linked && request->state != PM_WOW64_ASYNC_CREATED)
+     {
+@@ -172,7 +173,7 @@
+         staged = wine_server_client_ptr( &request->staged_iosb );
+         *cookie = request;
+     }
+-    protonmac_wow64_async_unlock();
++    protonmac_wow64_async_unlock( &async_sigset );
+     return staged;
+ }
+ 
+@@ -180,12 +181,13 @@
+ {
+     struct protonmac_wow64_async_request *request = opaque;
+     BOOL destroy = FALSE;
++    sigset_t async_sigset;
+ 
+     if (!request) return;
+-    protonmac_wow64_async_lock();
++    protonmac_wow64_async_lock( &async_sigset );
+     protonmac_wow64_async_retire_locked( request );
+     destroy = protonmac_wow64_async_put_locked( request );
+-    protonmac_wow64_async_unlock();
++    protonmac_wow64_async_unlock( &async_sigset );
+     if (destroy) protonmac_wow64_async_destroy( request );
+ }
+ 
+@@ -290,6 +292,7 @@
+     LONG event_was_signaled = 0;
+     size_t allocation_size, payload_size;
+     NTSTATUS status;
++    sigset_t async_sigset;
+ 
+     if (!params || params->struct_size != sizeof(*params) ||
+         params->abi_version != PM_WOW64_ASYNC_IO_ABI_VERSION_V1 ||
+@@ -392,13 +395,13 @@
+         request->allocation_size = allocation_size;
+     }
+ 
+-    protonmac_wow64_async_lock();
++    protonmac_wow64_async_lock( &async_sigset );
+     if (protonmac_wow64_async_count >=
+             PM_WOW64_ASYNC_IO_MAX_OUTSTANDING ||
+         allocation_size > PM_WOW64_ASYNC_IO_MAX_TOTAL_BYTES -
+                           protonmac_wow64_async_bytes)
+     {
+-        protonmac_wow64_async_unlock();
++        protonmac_wow64_async_unlock( &async_sigset );
+         protonmac_wow64_async_restore_event( request );
+         protonmac_wow64_async_destroy( request );
+         return STATUS_INSUFFICIENT_RESOURCES;
+@@ -410,7 +413,7 @@
+                              struct protonmac_wow64_async_request, entry )
+             if (other->logical_iosb == request->logical_iosb)
+             {
+-                protonmac_wow64_async_unlock();
++                protonmac_wow64_async_unlock( &async_sigset );
+                 protonmac_wow64_async_restore_event( request );
+                 protonmac_wow64_async_destroy( request );
+                 return STATUS_INVALID_PARAMETER;
+@@ -420,7 +423,7 @@
+     request->linked = TRUE;
+     protonmac_wow64_async_count++;
+     protonmac_wow64_async_bytes += allocation_size;
+-    protonmac_wow64_async_unlock();
++    protonmac_wow64_async_unlock( &async_sigset );
+ 
+     params->request = (uintptr_t)request;
+     params->staged_iosb = (uintptr_t)&request->staged_iosb;
+@@ -438,6 +441,7 @@
+     BOOL destroy = FALSE, publish = FALSE, restore_event = FALSE, expect_apc = FALSE;
+     BOOL signal_event = FALSE;
+     unsigned int i;
++    sigset_t async_sigset;
+ 
+     if (!params || params->struct_size != sizeof(*params) ||
+         params->abi_version != PM_WOW64_ASYNC_IO_ABI_VERSION_V1 ||
+@@ -446,12 +450,12 @@
+     for (i = 0; i < ARRAY_SIZE(params->reserved); ++i)
+         if (params->reserved[i]) return STATUS_INVALID_PARAMETER;
+ 
+-    protonmac_wow64_async_lock();
++    protonmac_wow64_async_lock( &async_sigset );
+     request = protonmac_wow64_async_find_request(
+         (void *)(uintptr_t)params->request );
+     if (!request)
+     {
+-        protonmac_wow64_async_unlock();
++        protonmac_wow64_async_unlock( &async_sigset );
+         /* A synchronous-handle wait may dispatch and consume the completion
+          * before the native Nt* call returns to its PE thunk. */
+         return params->disposition == PM_WOW64_ASYNC_IO_FINISH_RETURNED_V1 ?
+@@ -459,7 +463,7 @@
+     }
+     if (!protonmac_wow64_async_owner( request ))
+     {
+-        protonmac_wow64_async_unlock();
++        protonmac_wow64_async_unlock( &async_sigset );
+         return STATUS_INVALID_DEVICE_STATE;
+     }
+ 
+@@ -477,7 +481,7 @@
+         if (request->state != PM_WOW64_ASYNC_CREATED ||
+             params->completion_status || params->information)
+         {
+-            protonmac_wow64_async_unlock();
++            protonmac_wow64_async_unlock( &async_sigset );
+             return request->state != PM_WOW64_ASYNC_CREATED ?
+                    STATUS_INVALID_DEVICE_STATE : STATUS_INVALID_PARAMETER;
+         }
+@@ -489,7 +493,7 @@
+             if (!request->published || request->completion_status != params->completion_status ||
+                 request->completion_information != params->information)
+             {
+-                protonmac_wow64_async_unlock();
++                protonmac_wow64_async_unlock( &async_sigset );
+                 return STATUS_INVALID_DEVICE_STATE;
+             }
+             request->native_returned = TRUE;
+@@ -499,7 +503,7 @@
+         }
+         if (request->state != PM_WOW64_ASYNC_PENDING)
+         {
+-            protonmac_wow64_async_unlock();
++            protonmac_wow64_async_unlock( &async_sigset );
+             return STATUS_INVALID_DEVICE_STATE;
+         }
+         protonmac_wow64_async_get_locked( request );
+@@ -516,7 +520,7 @@
+             (request->state != PM_WOW64_ASYNC_PENDING &&
+              request->state != PM_WOW64_ASYNC_COMPLETE))
+         {
+-            protonmac_wow64_async_unlock();
++            protonmac_wow64_async_unlock( &async_sigset );
+             return params->information ? STATUS_INVALID_PARAMETER :
+                    STATUS_INVALID_DEVICE_STATE;
+         }
+@@ -553,16 +557,16 @@
+         }
+         break;
+     default:
+-        protonmac_wow64_async_unlock();
++        protonmac_wow64_async_unlock( &async_sigset );
+         return STATUS_INVALID_PARAMETER;
+     }
+-    protonmac_wow64_async_unlock();
++    protonmac_wow64_async_unlock( &async_sigset );
+ 
+     if (publish)
+     {
+         ret = protonmac_wow64_async_publish( request, &completion_status,
+                                              &information, FALSE );
+-        protonmac_wow64_async_lock();
++        protonmac_wow64_async_lock( &async_sigset );
+         request->completion_status = completion_status;
+         request->completion_information = information;
+         request->published = TRUE;
+@@ -572,11 +576,11 @@
+         request->apc_expected = expect_apc;
+         request->state = PM_WOW64_ASYNC_COMPLETE;
+         protonmac_wow64_async_retire_locked( request );
+-        protonmac_wow64_async_unlock();
++        protonmac_wow64_async_unlock( &async_sigset );
+         if (signal_event && request->event) NtSetEvent( request->event, NULL );
+-        protonmac_wow64_async_lock();
++        protonmac_wow64_async_lock( &async_sigset );
+         destroy = protonmac_wow64_async_put_locked( request );
+-        protonmac_wow64_async_unlock();
++        protonmac_wow64_async_unlock( &async_sigset );
+     }
+     else if (restore_event) protonmac_wow64_async_restore_event( request );
+     if (destroy) protonmac_wow64_async_destroy( request );
+@@ -588,6 +592,7 @@
+     PMWOW64AsyncIOConsumeApcV1 *params = args;
+     struct protonmac_wow64_async_request *request;
+     unsigned int i;
++    sigset_t async_sigset;
+ 
+     if (!params || params->struct_size != sizeof(*params) ||
+         params->abi_version != PM_WOW64_ASYNC_IO_ABI_VERSION_V1 ||
+@@ -597,14 +602,14 @@
+     for (i = 0; i < ARRAY_SIZE(params->reserved); ++i)
+         if (params->reserved[i]) return STATUS_INVALID_PARAMETER;
+ 
+-    protonmac_wow64_async_lock();
++    protonmac_wow64_async_lock( &async_sigset );
+     request = protonmac_wow64_async_find_request(
+         (void *)(uintptr_t)params->request );
+     if (!request || !protonmac_wow64_async_owner( request ) ||
+         request->state != PM_WOW64_ASYNC_COMPLETE || !request->apc_expected ||
+         request->apc_consumed)
+     {
+-        protonmac_wow64_async_unlock();
++        protonmac_wow64_async_unlock( &async_sigset );
+         return STATUS_INVALID_DEVICE_STATE;
+     }
+     params->guest_apc = request->guest_apc;
+@@ -615,16 +620,16 @@
+     protonmac_wow64_async_retire_locked( request );
+     /* This request can be unlinked before Nt* returns; the APC work pin
+      * makes its fields safe until the PE wrapper has copied them. */
+-    protonmac_wow64_async_unlock();
+-
+-    protonmac_wow64_async_lock();
++    protonmac_wow64_async_unlock( &async_sigset );
++
++    protonmac_wow64_async_lock( &async_sigset );
+     if (protonmac_wow64_async_put_locked( request ))
+     {
+-        protonmac_wow64_async_unlock();
++        protonmac_wow64_async_unlock( &async_sigset );
+         protonmac_wow64_async_destroy( request );
+         return STATUS_SUCCESS;
+     }
+-    protonmac_wow64_async_unlock();
++    protonmac_wow64_async_unlock( &async_sigset );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -645,12 +650,13 @@
+     struct protonmac_wow64_async_request *request;
+     NTSTATUS completion_status;
+     BOOL destroy, signal_event;
++    sigset_t async_sigset;
+ 
+     if (!iosb || !status || !information) return FALSE;
+ 
+-    protonmac_wow64_async_lock();
++    protonmac_wow64_async_lock( &async_sigset );
+     request = protonmac_wow64_async_find_iosb( wine_server_get_ptr( iosb ) );
+-    if (!request) { protonmac_wow64_async_unlock(); return FALSE; }
++    if (!request) { protonmac_wow64_async_unlock( &async_sigset ); return FALSE; }
+     if (request->orphaned && request->state == PM_WOW64_ASYNC_PENDING)
+     {
+         /* Its owner thread has exited.  Windows cancels a dead thread's I/O;
+@@ -662,7 +668,7 @@
+         request->state = PM_WOW64_ASYNC_COMPLETE;
+         protonmac_wow64_async_retire_locked( request );
+         destroy = protonmac_wow64_async_put_locked( request );
+-        protonmac_wow64_async_unlock();
++        protonmac_wow64_async_unlock( &async_sigset );
+         if (destroy) protonmac_wow64_async_destroy( request );
+         *status = STATUS_CANCELLED;
+         *information = 0;
+@@ -670,19 +676,19 @@
+     }
+     if (!protonmac_wow64_async_owner( request ) || request->state != PM_WOW64_ASYNC_PENDING)
+     {
+-        protonmac_wow64_async_unlock();
++        protonmac_wow64_async_unlock( &async_sigset );
+         ERR( "invalid managed WoW64 direct completion\n" );
+         NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_DEVICE_STATE );
+         abort();
+     }
+     protonmac_wow64_async_get_locked( request );
+     request->state = PM_WOW64_ASYNC_PUBLISHING;
+-    protonmac_wow64_async_unlock();
++    protonmac_wow64_async_unlock( &async_sigset );
+ 
+     completion_status = *status;
+     protonmac_wow64_async_publish( request, &completion_status, information, FALSE );
+ 
+-    protonmac_wow64_async_lock();
++    protonmac_wow64_async_lock( &async_sigset );
+     request->completion_status = completion_status;
+     request->completion_information = *information;
+     request->published = TRUE;
+@@ -691,16 +697,16 @@
+     request->state = PM_WOW64_ASYNC_COMPLETE;
+     signal_event = !!(flags & PM_WOW64_ASYNC_IO_SIGNAL_EVENT);
+     protonmac_wow64_async_retire_locked( request );
+-    protonmac_wow64_async_unlock();
++    protonmac_wow64_async_unlock( &async_sigset );
+ 
+     /* The completion state is now coherent before any observer wakes. */
+     if (signal_event && request->event) NtSetEvent( request->event, NULL );
+     *status = completion_status;
+     /* Drop the sole completion work ref only after every duplicate-event
+      * observer can see COMPLETE.  Do not touch request after this put. */
+-    protonmac_wow64_async_lock();
++    protonmac_wow64_async_lock( &async_sigset );
+     destroy = protonmac_wow64_async_put_locked( request );
+-    protonmac_wow64_async_unlock();
++    protonmac_wow64_async_unlock( &async_sigset );
+     if (destroy) protonmac_wow64_async_destroy( request );
+     return TRUE;
+ }
+@@ -709,6 +715,7 @@
+ {
+     struct protonmac_wow64_async_request *request;
+     unsigned int outstanding = 0;
++    sigset_t async_sigset;
+ 
+     if (!owner_teb) return STATUS_INVALID_PARAMETER;
+ 
+@@ -719,7 +726,7 @@
+      * completion that still arrives is dropped without touching guest memory
+      * (protonmac_wow64_async_io_complete_direct).  This used to be fail-stop
+      * and killed 32-bit Source titles when an engine thread exited. */
+-    protonmac_wow64_async_lock();
++    protonmac_wow64_async_lock( &async_sigset );
+     LIST_FOR_EACH_ENTRY( request, &protonmac_wow64_async_requests,
+                          struct protonmac_wow64_async_request, entry )
+         if (request->owner_teb == owner_teb)
+@@ -728,7 +735,7 @@
+             request->orphaned = TRUE;
+             outstanding++;
+         }
+-    protonmac_wow64_async_unlock();
++    protonmac_wow64_async_unlock( &async_sigset );
+     if (outstanding)
+         WARN( "orphaning %u native async I/O request(s) of an exiting WoW64 thread\n",
+               outstanding );

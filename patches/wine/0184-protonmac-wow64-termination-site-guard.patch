@@ -1,0 +1,338 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] wow64: name the guard that terminates the process
+
+ STATUS_INVALID_DEVICE_STATE is synthesized at dozens of places in dlls/wow64,
+ and the ones that terminate the guest outright print nothing at all, so the
+ exit code 0xc0000184 that Steam reports for a dying i386 child identifies
+ nothing.  Patch 0185 instrumented the single suspected site and it printed
+ zero bytes behind Half-Life 2 on a runtime proven to be executing it, which
+ proved the death was somewhere else: one probe on one site cannot see this
+ failure, and three rows have been attributed to that one line.
+
+ Route every NtTerminateProcess( GetCurrentProcess(), ... ) in dlls/wow64 --
+ 29 sites across syscall.c, process.c, sync.c and async_io.c -- through one
+ guard that prints the patched source line it was called from, and translate a
+ status of STATUS_INVALID_DEVICE_STATE into a customer-bit code carrying that
+ line in its low byte.  No predicate, condition, or ordering changes: the guard
+ calls the same NtTerminateProcess with the same status, except that the one
+ ambiguous status becomes self-reporting.  A site whose status already said
+ something distinct keeps it untouched, so a run that still prints nothing --
+ because WINEDEBUG filtered the channel -- names its guard by exit code alone.
+
+ The pre-existing protonmac_fail_wow64_exception() keeps its own call and its
+ own message, so its fifteen callers stay distinguishable by that line rather
+ than collapsing onto one site number.
+
+diff --git a/dlls/wow64/wow64_private.h b/dlls/wow64/wow64_private.h
+--- a/dlls/wow64/wow64_private.h
++++ b/dlls/wow64/wow64_private.h
+@@ -800,4 +800,13 @@
+                                             IO_STATUS_BLOCK32 *, void *, ULONG,
+                                             const LARGE_INTEGER *, const ULONG * );
+ 
++/*
++ * ProtonMac measurement patch 0186: every WoW64 self-termination of the guest
++ * is routed through one guard that names its own call site.  Several of those
++ * sites synthesized STATUS_INVALID_DEVICE_STATE and printed nothing, so an exit
++ * code of 0xc0000184 identified nothing.  The predicates are untouched.
++ */
++extern void DECLSPEC_NORETURN protonmac_wow64_guard( unsigned int site, NTSTATUS status );
++#define protonmac_wow64_terminate( status ) protonmac_wow64_guard( __LINE__, (status) )
++
+ #endif /* __WOW64_PRIVATE_H */
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -389,6 +389,23 @@
+     return 0;
+ }
+ 
++/*
++ * ProtonMac measurement patch 0186.  One exit for every WoW64 guard that
++ * destroys the process, tagged with the patched source line.  A status of
++ * STATUS_INVALID_DEVICE_STATE is replaced by a customer-bit code that carries
++ * the site in its low byte, because that status alone was emitted by dozens of
++ * unrelated checks and Steam reports only the number.
++ */
++void DECLSPEC_NORETURN protonmac_wow64_guard( unsigned int site, NTSTATUS status )
++{
++    if (!status) status = STATUS_INVALID_DEVICE_STATE;
++    ERR( "ProtonMac WoW64 guard %u terminated the process with status %08lx\n", site, status );
++    if (status == STATUS_INVALID_DEVICE_STATE)
++        status = 0xe8000000 | (site & 0x000000ff);
++    NtTerminateProcess( GetCurrentProcess(), status );
++    __fastfail( status );
++}
++
+ static void DECLSPEC_NORETURN protonmac_fail_wow64_exception( NTSTATUS status )
+ {
+     if (!status) status = STATUS_INVALID_DEVICE_STATE;
+@@ -1087,7 +1104,7 @@
+             result.ResultEpoch != result.SourceEpoch + 1 || result.CommitCount != 1 || result.Reserved)
+         {
+             ERR( "invalid C7 USER callback return result\n" );
+-            NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_DEVICE_STATE );
++            protonmac_wow64_terminate( STATUS_INVALID_DEVICE_STATE );
+             return STATUS_INVALID_DEVICE_STATE;
+         }
+         if (mem) { mem->next = frame->temp_list; frame->temp_list = mem; }
+@@ -1552,7 +1569,7 @@
+     if ((status = LdrLoadDll( dir, 0, &str, &module )))
+     {
+         ERR( "failed to load dll %lx\n", status );
+-        NtTerminateProcess( GetCurrentProcess(), status );
++        protonmac_wow64_terminate( status );
+     }
+     return module;
+ }
+@@ -1939,7 +1956,7 @@
+         (initial_stack_transaction_proof ? 1 : 0) > 1)
+     {
+         ERR( "ProtonMac WoW64 proof modes conflict\n" );
+-        NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_PARAMETER );
++        protonmac_wow64_terminate( STATUS_INVALID_PARAMETER );
+         return FALSE;
+     }
+ 
+@@ -2123,7 +2140,7 @@
+         {
+             ERR( "ProtonMac mutable-provider admission failed, status %08lx\n",
+                  status );
+-            NtTerminateProcess( GetCurrentProcess(), status );
++            protonmac_wow64_terminate( status );
+             return FALSE;
+         }
+ 
+@@ -2139,7 +2156,7 @@
+             protonmac_shadow_logical_table_size !=
+                 PM_SHADOW_LOGICAL_PROTECTION_TABLE_SIZE_V1)
+         {
+-            NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_PARAMETER );
++            protonmac_wow64_terminate( STATUS_INVALID_PARAMETER );
+             return FALSE;
+         }
+ 
+@@ -2151,7 +2168,7 @@
+         {
+             ERR( "ProtonMac WoW64 internal-mutation registration failed, status %08lx\n",
+                  status );
+-            NtTerminateProcess( GetCurrentProcess(), status );
++            protonmac_wow64_terminate( status );
+             return FALSE;
+         }
+         protonmac_wow64_bootstrap_descriptor = bootstrap_descriptor;
+@@ -2231,14 +2248,14 @@
+         if (status)
+         {
+             ERR( "ProtonMac WoW64 bootstrap handoff failed, status %08lx\n", status );
+-            NtTerminateProcess( GetCurrentProcess(), status );
++            protonmac_wow64_terminate( status );
+             return FALSE;
+         }
+     }
+     else if (dispatcher_proof || initial_stack_transaction_proof)
+     {
+         ERR( "ProtonMac WoW64 proof requires shadow mode\n" );
+-        NtTerminateProcess( GetCurrentProcess(), STATUS_NOT_SUPPORTED );
++        protonmac_wow64_terminate( STATUS_NOT_SUPPORTED );
+         return FALSE;
+     }
+     if (!mutable_execution) pBTCpuProcessInit();
+@@ -2251,7 +2268,7 @@
+             (uintptr_t)*p__wine_protonmac_wow64_native_ntdll_handle_v1 <
+                 protonmac_shadow_identity_floor)
+         {
+-            NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_DEVICE_STATE );
++            protonmac_wow64_terminate( STATUS_INVALID_DEVICE_STATE );
+             return FALSE;
+         }
+         module = *p__wine_protonmac_wow64_native_ntdll_handle_v1;
+@@ -2287,7 +2304,7 @@
+             if (status == STATUS_SUCCESS) status = STATUS_INVALID_DEVICE_STATE;
+             ERR( "ProtonMac native PE32 ntdll handle proof completion returned %08lx\n",
+                  status );
+-            NtTerminateProcess( GetCurrentProcess(), status );
++            protonmac_wow64_terminate( status );
+             return FALSE;
+         }
+         module = (HMODULE)(uintptr_t)proof.native_ntdll_handle;
+@@ -2309,7 +2326,7 @@
+              protonmac_wow64_bop_descriptor->guest_bop + 2))
+     {
+         ERR( "ProtonMac WoW64 BOP address is invalid\n" );
+-        NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_DEVICE_STATE );
++        protonmac_wow64_terminate( STATUS_INVALID_DEVICE_STATE );
+         return FALSE;
+     }
+     init_image_mapping( module );
+@@ -2368,7 +2385,7 @@
+ 
+ dispatcher_failed:
+         ERR( "ProtonMac dispatcher publication proof returned %08lx\n", status );
+-        NtTerminateProcess( GetCurrentProcess(), status );
++        protonmac_wow64_terminate( status );
+         return FALSE;
+     }
+ 
+@@ -2494,7 +2511,7 @@
+ initial_stack_failed:
+         ERR( "ProtonMac WoW64 initial-stack transaction proof returned %08lx\n",
+              status );
+-        NtTerminateProcess( GetCurrentProcess(), status );
++        protonmac_wow64_terminate( status );
+         return;
+     }
+ 
+@@ -2574,7 +2591,7 @@
+                          (unsigned int)activation.returned_context_pointer,
+                          (unsigned int)activation.returned_payload_size,
+                          (unsigned int)activation.commit_count );
+-                    NtTerminateProcess( GetCurrentProcess(), status );
++                    protonmac_wow64_terminate( status );
+                     return;
+                 }
+                 break;
+@@ -2583,7 +2600,7 @@
+             if (protonmac_shadow_required)
+             {
+                 ERR( "ProtonMac WoW64 refuses a raw initial stack under a nonmutable shadow provider\n" );
+-                NtTerminateProcess( GetCurrentProcess(), STATUS_NOT_SUPPORTED );
++                protonmac_wow64_terminate( STATUS_NOT_SUPPORTED );
+                 return;
+             }
+ 
+@@ -2619,7 +2636,7 @@
+ 
+     default:
+         ERR( "not supported machine %x\n", current_machine );
+-        NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_IMAGE_FORMAT );
++        protonmac_wow64_terminate( STATUS_INVALID_IMAGE_FORMAT );
+     }
+ }
+ 
+@@ -3087,7 +3104,7 @@
+         result.FrameBytes != 0x1c + len)
+     {
+         ERR( "invalid C7 USER callback entry result\n" );
+-        NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_DEVICE_STATE );
++        protonmac_wow64_terminate( STATUS_INVALID_DEVICE_STATE );
+         return STATUS_INVALID_DEVICE_STATE;
+     }
+     frame.user_cookie = result.Cookie;
+@@ -3281,7 +3298,7 @@
+                 rec->NumberParameters = 2;
+                 rec->ExceptionInformation[2] = 0;
+             }
+-            NtTerminateProcess( GetCurrentProcess(), status );
++            protonmac_wow64_terminate( status );
+             __fastfail( status );
+         }
+ 
+@@ -3291,7 +3308,7 @@
+         status = pBTCpuResetToConsistentState( &ptrs );
+         if (status)
+         {
+-            NtTerminateProcess( GetCurrentProcess(), status );
++            protonmac_wow64_terminate( status );
+             __fastfail( status );
+         }
+         return;
+diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
+--- a/dlls/wow64/process.c
++++ b/dlls/wow64/process.c
+@@ -608,7 +608,7 @@
+                 complete_status = pBTCpuProtonMacAbortWOW64ThreadCreateV2();
+                 if (!NT_SUCCESS( complete_status ))
+                 {
+-                    NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_DEVICE_STATE );
++                    protonmac_wow64_terminate( STATUS_INVALID_DEVICE_STATE );
+                     return STATUS_INVALID_DEVICE_STATE;
+                 }
+                 if (NT_SUCCESS( status ))
+@@ -616,7 +616,7 @@
+                     /* NtCreateThreadEx cannot successfully create a null
+                      * handle.  The epoch is now closed, but the native/FEX
+                      * contract has already become unverifiable. */
+-                    NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_DEVICE_STATE );
++                    protonmac_wow64_terminate( STATUS_INVALID_DEVICE_STATE );
+                     return STATUS_INVALID_DEVICE_STATE;
+                 }
+             }
+@@ -640,7 +640,7 @@
+                  * termination: its TEB is no longer a valid native object. */
+                 NtTerminateThread( handle, STATUS_INVALID_DEVICE_STATE );
+                 NtClose( handle );
+-                NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_DEVICE_STATE );
++                protonmac_wow64_terminate( STATUS_INVALID_DEVICE_STATE );
+                 return STATUS_INVALID_DEVICE_STATE;
+             }
+         }
+@@ -1665,7 +1665,7 @@
+             /* A dynamic binding may already have lost its JIT state inside
+              * Begin.  It is never safe to return to guest execution when the
+              * bridge cannot prove whether teardown crossed that boundary. */
+-            NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_DEVICE_STATE );
++            protonmac_wow64_terminate( STATUS_INVALID_DEVICE_STATE );
+             return STATUS_INVALID_DEVICE_STATE;
+         }
+         if (!(status = NtQueryInformationThread( mutation_handle, ThreadBasicInformation,
+@@ -1676,7 +1676,7 @@
+                 mutation_handle, status ? NULL : info.TebBaseAddress );
+             if (!NT_SUCCESS( status ) || !NT_SUCCESS( complete_status ))
+             {
+-                NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_DEVICE_STATE );
++                protonmac_wow64_terminate( STATUS_INVALID_DEVICE_STATE );
+                 return STATUS_INVALID_DEVICE_STATE;
+             }
+         }
+diff --git a/dlls/wow64/sync.c b/dlls/wow64/sync.c
+--- a/dlls/wow64/sync.c
++++ b/dlls/wow64/sync.c
+@@ -607,7 +607,7 @@
+             NTSTATUS end_status = pBTCpuProtonMacEndWOW64DelayExecutionV1( &scope );
+             if (end_status)
+             {
+-                NtTerminateProcess( GetCurrentProcess(), end_status );
++                protonmac_wow64_terminate( end_status );
+                 RtlRaiseStatus( end_status );
+                 return end_status;
+             }
+@@ -1940,7 +1940,7 @@
+             NTSTATUS end_status = pBTCpuProtonMacEndWOW64WaitAlertThreadV1( &scope );
+             if (end_status)
+             {
+-                NtTerminateProcess( GetCurrentProcess(), end_status );
++                protonmac_wow64_terminate( end_status );
+                 RtlRaiseStatus( end_status );
+                 return end_status;
+             }
+@@ -2150,7 +2150,7 @@
+                     pBTCpuProtonMacEndWOW64WaitMultipleObjectsV1( &scope );
+                 if (end_status)
+                 {
+-                    NtTerminateProcess( GetCurrentProcess(), end_status );
++                    protonmac_wow64_terminate( end_status );
+                     RtlRaiseStatus( end_status );
+                     return end_status;
+                 }
+@@ -2201,7 +2201,7 @@
+                 pBTCpuProtonMacEndWOW64WaitSingleObjectV1( &scope );
+             if (end_status)
+             {
+-                NtTerminateProcess( GetCurrentProcess(), end_status );
++                protonmac_wow64_terminate( end_status );
+                 RtlRaiseStatus( end_status );
+                 return end_status;
+             }
+diff --git a/dlls/wow64/async_io.c b/dlls/wow64/async_io.c
+--- a/dlls/wow64/async_io.c
++++ b/dlls/wow64/async_io.c
+@@ -95,7 +95,7 @@
+         };
+ 
+         if (protonmac_async_finish) protonmac_async_finish( &abort );
+-        NtTerminateProcess( GetCurrentProcess(), status );
++        protonmac_wow64_terminate( status );
+         RtlRaiseStatus( status );
+     }
+     encoded = ((ULONG64)params.guest_apc << 32) |

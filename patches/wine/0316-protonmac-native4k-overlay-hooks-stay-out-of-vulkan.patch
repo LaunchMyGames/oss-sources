@@ -1,0 +1,40 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: keep Steam overlay inline hooks out of vulkan-1.dll and winevulkan.dll
+
+  PE inspection of the staged ARM64EC Wine runtime confirms that both
+  lib/wine/aarch64-windows/vulkan-1.dll (.hexpthk at rva=0x20000, vsz=0xb0)
+  and lib/wine/aarch64-windows/winevulkan.dll (.hexpthk at rva=0x50000,
+  vsz=0x10c0) carry x64 fast-forward thunks in the same layout as d3d12.dll
+  (.hexpthk at rva=0x20000, vsz=0xc0).
+
+  Patch 0649 allowed gameoverlayrenderer64.dll to mark ARM64EC .hexpthk pages
+  writable for inline hooking, and patch 0669 excluded d3d12.dll after proving
+  that overlay inline hooks left DXMT Direct3D 12 games with a black picture
+  ("no painted frame").  Extend 0669 to exclude vulkan-1.dll and winevulkan.dll
+  as well, keeping Direct3D 11/DXGI/user32/kernel32 overlay hooks untouched.
+
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -6091,7 +6091,8 @@
+ /* ProtonMac: whether an image view is the module with this export name.  The Steam overlay patches the x64 thunks
+    of Direct3D 12 entry points once it is allowed to; drawing through its Direct3D 12 hooks leaves DXMT's
+    Direct3D 12 games with a black picture, so pages of d3d12.dll keep refusing the writable request (the state
+-   before hook targets became writable), and the overlay stays out of Direct3D 12 games. */
++   before hook targets became writable), and the overlay stays out of Direct3D 12 games.  Apply the same guard
++   to vulkan-1.dll and winevulkan.dll, whose ARM64EC .hexpthk pages are likewise exposed under 0649. */
+ static BOOL view_image_export_name_is( const struct file_view *view, const char *name )
+ {
+     const char *base = view->base;
+@@ -6138,7 +6139,9 @@
+         if (view && is_arm64ec() && (view->protect & VPROT_ARM64EC) && peb && peb->EcCodeBitMap &&
+             (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) &&
+             !host_page_contains_arm64ec_code( addr ) &&
+-            !view_image_export_name_is( view, "d3d12.dll" ))
++            !view_image_export_name_is( view, "d3d12.dll" ) &&
++            !view_image_export_name_is( view, "vulkan-1.dll" ) &&
++            !view_image_export_name_is( view, "winevulkan.dll" ))
+             return prot & ~PROT_EXEC;
+         return prot;
+     }

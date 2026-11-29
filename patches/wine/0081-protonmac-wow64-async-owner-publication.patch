@@ -1,0 +1,135 @@
+From d38324b10a99838d00164284b15c1b6b57ca2db6 Mon Sep 17 00:00:00 2001
+From: ProtonMac <protonmac@local>
+Date: Tue, 1 Sep 2026 12:35:07 +0100
+Subject: [PATCH] ntdll: Allow owner-authenticated async completion publish
+
+Allow authenticated WoW64 async completion publication to finish after the
+nonalertable wait-single pin scope releases the caller lease. Completion stays
+owner-authenticated, admission remains lease-gated, and the publish path
+serializes against active mutable updates while allowing atomic publication
+from the still-authoritative stable epoch.
+---
+ dlls/ntdll/unix/protonmac_async_io.c |  7 +++
+ dlls/ntdll/unix/virtual.c            | 68 +++++++++++++++++++++++++---
+ 2 files changed, 69 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/ntdll/unix/protonmac_async_io.c b/dlls/ntdll/unix/protonmac_async_io.c
+index b5ace7f..b383c37 100644
+--- a/dlls/ntdll/unix/protonmac_async_io.c
++++ b/dlls/ntdll/unix/protonmac_async_io.c
+@@ -227,6 +227,13 @@ static NTSTATUS protonmac_wow64_async_publish(
+ {
+     NTSTATUS ret;
+ 
++    if (!protonmac_wow64_async_owner( request ))
++    {
++        ERR( "invalid managed WoW64 async completion owner\n" );
++        NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_DEVICE_STATE );
++        abort();
++    }
++
+     ret = virtual_protonmac_wow64_async_io_publish(
+         request->logical_iosb, request->logical_output,
+         request->output_size, protonmac_wow64_async_output( request ),
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index abfa0b6..0117a1b 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -32,6 +32,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <stdlib.h>
++#include <time.h>
+ #include <signal.h>
+ #include <sys/types.h>
+ #include <sys/socket.h>
+@@ -2022,6 +2023,61 @@ static PMShadowStatusV1 protonmac_wow64_mutable_require_read_lease_locked(
+     return PM_SHADOW_STATUS_OK_V1;
+ }
+ 
++#define PM_WOW64_ASYNC_COMPLETION_WAIT_NS 1000000ULL
++#define PM_WOW64_ASYNC_COMPLETION_WAIT_MAX 64
++
++static BOOL protonmac_wow64_mutable_async_completion_waitable_locked(
++    uint64_t generation )
++{
++    if (!generation) return FALSE;
++    return (generation & 1) &&
++           protonmac_wow64_mutable_update_active &&
++           !protonmac_wow64_mutable_update_pending;
++}
++
++static PMShadowStatusV1 protonmac_wow64_mutable_require_async_publish_locked(
++    uint64_t *generation )
++{
++    unsigned int observations = 0;
++
++    for (;;)
++    {
++        struct timespec deadline;
++        int wait_ret;
++
++        *generation = protonmac_wow64_mutable_generation;
++        if (__atomic_load_n( &protonmac_wow64_mutable_poisoned, __ATOMIC_ACQUIRE ))
++            return PM_SHADOW_STATUS_INTERNAL_ERROR_V1;
++        if (!__atomic_load_n( &protonmac_wow64_mutable_ready, __ATOMIC_ACQUIRE ))
++            return PM_SHADOW_STATUS_UNSUPPORTED_V1;
++        if (*generation && !(*generation & 1) &&
++            !protonmac_wow64_mutable_update_active &&
++            protonmac_wow64_mutable_thread_has_lease_locked( *generation ))
++            return PM_SHADOW_STATUS_OK_V1;
++        if (*generation && !(*generation & 1) &&
++            !protonmac_wow64_mutable_update_active)
++            return PM_SHADOW_STATUS_OK_V1;
++        if (!protonmac_wow64_mutable_async_completion_waitable_locked(
++                *generation ))
++            return PM_SHADOW_STATUS_CONFLICT_V1;
++        if (observations++ >= PM_WOW64_ASYNC_COMPLETION_WAIT_MAX)
++            return PM_SHADOW_STATUS_CONFLICT_V1;
++        if (clock_gettime( CLOCK_REALTIME, &deadline ))
++            return PM_SHADOW_STATUS_INTERNAL_ERROR_V1;
++        deadline.tv_nsec += PM_WOW64_ASYNC_COMPLETION_WAIT_NS;
++        if (deadline.tv_nsec >= 1000000000L)
++        {
++            deadline.tv_sec += deadline.tv_nsec / 1000000000L;
++            deadline.tv_nsec %= 1000000000L;
++        }
++        wait_ret = pthread_cond_timedwait(
++            &protonmac_wow64_mutable_epoch_cond,
++            &protonmac_wow64_mutable_epoch_mutex, &deadline );
++        if (wait_ret && wait_ret != ETIMEDOUT)
++            return PM_SHADOW_STATUS_INTERNAL_ERROR_V1;
++    }
++}
++
+ static NTSTATUS protonmac_wow64_async_shadow_status( PMShadowStatusV1 status )
+ {
+     switch (status)
+@@ -2042,11 +2098,11 @@ static NTSTATUS protonmac_wow64_async_shadow_status( PMShadowStatusV1 status )
+     }
+ }
+ 
+-/* Admission and completion both run on the exact initiating pthread while
+- * FEX owns its mutable-shadow read lease.  Revalidate the logical output at
+- * completion: retaining an aperture pointer across STATUS_PENDING would let a
+- * later unmap or protection change turn an ordinary I/O completion into a
+- * native host fault. */
++/* Admission stays on the exact initiating pthread while FEX owns its
++ * mutable-shadow read lease.  Completion revalidates on that same pthread
++ * after STATUS_PENDING: retaining an aperture pointer across a later unmap,
++ * protection change, or drained writer handoff would otherwise turn an
++ * ordinary I/O completion into a native host fault. */
+ NTSTATUS virtual_protonmac_wow64_async_io_validate( ULONG logical_iosb,
+                                                     ULONG logical_output,
+                                                     ULONG output_size )
+@@ -2111,7 +2167,7 @@ NTSTATUS virtual_protonmac_wow64_async_io_publish( ULONG logical_iosb,
+         return STATUS_INVALID_PARAMETER;
+ 
+     pthread_mutex_lock( &protonmac_wow64_mutable_epoch_mutex );
+-    shadow_status = protonmac_wow64_mutable_require_read_lease_locked(
++    shadow_status = protonmac_wow64_mutable_require_async_publish_locked(
+         &generation );
+     if (!shadow_status)
+         shadow_status = protonmac_wow64_async_validate_data_pages_locked(
+-- 
+2.50.1 (Apple Git-155)

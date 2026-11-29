@@ -1,0 +1,385 @@
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+index 868659e..16fa3f5 100644
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -34,6 +34,7 @@
+ #include "wine/protonmac_wow64_dispatch_v1.h"
+ #include "wine/protonmac_wow64_stack_transaction_v1.h"
+ #include "wine/protonmac_wow64_apc_v1.h"
++#include "wine/protonmac_wow64_exception_v1.h"
+ #include "wine/protonmac_wow64_thread_activation_v1.h"
+ #include "wow64_private.h"
+ #include "wine/debug.h"
+@@ -165,6 +166,12 @@ static NTSTATUS (WINAPI *pBTCpuProtonMacEnterWOW64ApcV1)(
+     const struct FEXProtonMacWOW64ApcEnterV1 *, struct FEXProtonMacWOW64ApcEnterResultV1 *);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacContinueWOW64ApcV1)(
+     const struct FEXProtonMacWOW64ApcContinueV1 *, struct FEXProtonMacWOW64ApcContinueResultV1 *);
++static NTSTATUS (WINAPI *pBTCpuProtonMacEnterWOW64ExceptionV1)(
++    const struct FEXProtonMacWOW64ExceptionEnterV1 *,
++    struct FEXProtonMacWOW64ExceptionEnterResultV1 *);
++static NTSTATUS (WINAPI *pBTCpuProtonMacContinueWOW64ExceptionV1)(
++    const struct FEXProtonMacWOW64ExceptionContinueV1 *,
++    struct FEXProtonMacWOW64ExceptionContinueResultV1 *);
+ static void     (WINAPI *pBTCpuThreadInit)(void);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacActivateWOW64ThreadV1)(PMWOW64ThreadActivationV1 *);
+ static void     (WINAPI *pBTCpuSimulate)(void) __attribute__((used));
+@@ -194,6 +201,13 @@ NTSTATUS (WINAPI *p__wine_protonmac_get_wow64_thread_staging_v2)( TEB *, PMWOW64
+ NTSTATUS (WINAPI *p__wine_protonmac_get_wow64_thread_guest_teb_v1)( TEB *, ULONG * ) = NULL;
+ NTSTATUS (WINAPI *p__wine_protonmac_release_wow64_thread_memory_v2)( TEB * ) = NULL;
+ 
++C_ASSERT( sizeof(struct FEXProtonMacWOW64ExceptionEnterV1) == 72 );
++C_ASSERT( offsetof(struct FEXProtonMacWOW64ExceptionEnterV1, NativeFrame) == 16 );
++C_ASSERT( offsetof(struct FEXProtonMacWOW64ExceptionEnterV1, LogicalFrame) == 24 );
++C_ASSERT( sizeof(struct FEXProtonMacWOW64ExceptionEnterResultV1) == 48 );
++C_ASSERT( sizeof(struct FEXProtonMacWOW64ExceptionContinueV1) == 32 );
++C_ASSERT( sizeof(struct FEXProtonMacWOW64ExceptionContinueResultV1) == 32 );
++
+ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, void *reserved )
+ {
+     if (reason == DLL_PROCESS_ATTACH) LdrDisableThreadCalloutsForDll( inst );
+@@ -265,6 +279,28 @@ static NTSTATUS get_context_return_value( void *wow_context )
+     return 0;
+ }
+ 
++static void DECLSPEC_NORETURN protonmac_fail_wow64_exception( NTSTATUS status )
++{
++    if (!status) status = STATUS_INVALID_DEVICE_STATE;
++    ERR( "ProtonMac WoW64 exception transaction failed, status %08lx\n", status );
++    NtTerminateProcess( GetCurrentProcess(), status );
++    __fastfail( status );
++}
++
++static BOOL protonmac_wow64_native_identity_range( const void *ptr, SIZE_T size )
++{
++    ULONG_PTR address = (ULONG_PTR)ptr;
++    ULONG_PTR end;
++    ULONG_PTR aperture_end;
++
++    if (!ptr || !size || address < protonmac_shadow_identity_floor ||
++        size > ~(ULONG_PTR)0 - address)
++        return FALSE;
++    end = address + size;
++    aperture_end = protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1;
++    return end <= protonmac_shadow_aperture_base || address >= aperture_end;
++}
++
+ 
+ /**********************************************************************
+  *           call_user_exception_dispatcher
+@@ -290,6 +326,129 @@ static void __attribute__((used)) call_user_exception_dispatcher( EXCEPTION_RECO
+ 
+             C_ASSERT( offsetof(struct exc_stack_layout32, context) == 0x58 );
+ 
++            if (protonmac_wow64_mutable_execution)
++            {
++                struct FEXProtonMacWOW64ExceptionEnterV1 input;
++                struct FEXProtonMacWOW64ExceptionEnterResultV1 result =
++                    { sizeof(result), FEX_PROTONMAC_WOW64_EXCEPTION_ABI_V1 };
++                BYTE *allocation;
++                ULONG frame_size, logical_frame, context_ex_offset, native_offset;
++                NTSTATUS status;
++
++                if (!protonmac_wow64_native_identity_range( rec, sizeof(*rec) ) ||
++                    ctx32_ptr || rec->ExceptionRecord ||
++                    rec->NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS)
++                    protonmac_fail_wow64_exception( STATUS_NOT_SUPPORTED );
++                status = pBTCpuGetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
++                if (status) protonmac_fail_wow64_exception( status );
++
++                if (native_machine == IMAGE_FILE_MACHINE_AMD64 && ctx64_ptr)
++                {
++                    AMD64_CONTEXT *ctx64 = ctx64_ptr;
++
++                    if (!protonmac_wow64_native_identity_range(
++                            ctx64, sizeof(*ctx64) ))
++                        protonmac_fail_wow64_exception( STATUS_INVALID_PARAMETER );
++                    /* The v1 broker has no bounded XSTATE load contract.
++                       Reject it before consulting a caller-sized CONTEXT_EX
++                       tail instead of staging state FEX would ignore. */
++                    if ((ctx64->ContextFlags & CONTEXT_AMD64_XSTATE) ==
++                        CONTEXT_AMD64_XSTATE)
++                        protonmac_fail_wow64_exception( STATUS_NOT_SUPPORTED );
++                    if ((ctx64->ContextFlags & CONTEXT_AMD64_FLOATING_POINT) ==
++                        CONTEXT_AMD64_FLOATING_POINT)
++                        memcpy( ctx.ExtendedRegisters, &ctx64->FltSave,
++                                sizeof(ctx.ExtendedRegisters) );
++                }
++
++                flags = ctx.ContextFlags;
++                status = RtlGetExtendedContextLength( flags, &context_length );
++                if (status || context_length >
++                    FEX_PROTONMAC_WOW64_EXCEPTION_MAX_FRAME_SIZE_V1 -
++                        offsetof(struct exc_stack_layout32, context))
++                    protonmac_fail_wow64_exception(
++                        status ? status : STATUS_BUFFER_OVERFLOW );
++                frame_size = offsetof(struct exc_stack_layout32, context) + context_length;
++
++                esp = LOWORD(ctx.SegSs) != ss32_sel ?
++                    NtCurrentTeb32()->SystemReserved1[0] : ctx.Esp;
++                logical_frame = (esp - frame_size) & ~3u;
++                if (logical_frame > esp || !logical_frame ||
++                    frame_size > esp - logical_frame)
++                    protonmac_fail_wow64_exception( STATUS_STACK_OVERFLOW );
++
++                allocation = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY,
++                                               frame_size + 63 );
++                if (!allocation) protonmac_fail_wow64_exception( STATUS_NO_MEMORY );
++                native_offset = (logical_frame - (ULONG_PTR)allocation) & 63;
++                stack = (struct exc_stack_layout32 *)(allocation + native_offset);
++                if (!protonmac_wow64_native_identity_range( stack, frame_size ) ||
++                    ((ULONG_PTR)stack & 63) != (logical_frame & 63))
++                {
++                    RtlFreeHeap( GetProcessHeap(), 0, allocation );
++                    protonmac_fail_wow64_exception( STATUS_INVALID_DEVICE_STATE );
++                }
++
++                stack->rec_ptr = logical_frame + offsetof(struct exc_stack_layout32, rec);
++                stack->context_ptr = logical_frame + offsetof(struct exc_stack_layout32, context);
++                stack->rec = *rec;
++                stack->context = ctx;
++                status = RtlInitializeExtendedContext( &stack->context, flags, &context_ex );
++                if (status || !context_ex)
++                {
++                    RtlFreeHeap( GetProcessHeap(), 0, allocation );
++                    protonmac_fail_wow64_exception(
++                        status ? status : STATUS_INVALID_PARAMETER );
++                }
++                context_ex_offset = (BYTE *)context_ex - (BYTE *)stack;
++                if (context_ex_offset !=
++                    offsetof(struct exc_stack_layout32, context) + sizeof(I386_CONTEXT) ||
++                    context_ex->XState.Length)
++                {
++                    RtlFreeHeap( GetProcessHeap(), 0, allocation );
++                    protonmac_fail_wow64_exception(
++                        status ? status : STATUS_INVALID_PARAMETER );
++                }
++                /* adjust Eip for breakpoints in software emulation */
++                if (rec->ExceptionCode == EXCEPTION_BREAKPOINT &&
++                    (wow64info->CpuFlags & WOW64_CPUFLAGS_SOFTWARE))
++                    stack->context.Eip--;
++
++                input = (struct FEXProtonMacWOW64ExceptionEnterV1)
++                {
++                    sizeof(input), FEX_PROTONMAC_WOW64_EXCEPTION_ABI_V1,
++                    FEX_PROTONMAC_WOW64_EXCEPTION_MACHINE_I386,
++                    FEX_PROTONMAC_WOW64_EXCEPTION_FLAGS_REQUIRED_V1,
++                    (ULONG_PTR)stack, logical_frame, frame_size,
++                    offsetof(struct exc_stack_layout32, rec),
++                    offsetof(struct exc_stack_layout32, context),
++                    context_ex_offset, 0, 0,
++                    pLdrSystemDllInitBlock->pKiUserExceptionDispatcher,
++                    rec->ExceptionCode, rec->NumberParameters, { 0, 0 }
++                };
++                status = pBTCpuProtonMacEnterWOW64ExceptionV1( &input, &result );
++                RtlFreeHeap( GetProcessHeap(), 0, allocation );
++                if (status || result.StructSize != sizeof(result) ||
++                    result.ABIVersion != FEX_PROTONMAC_WOW64_EXCEPTION_ABI_V1 ||
++                    result.LogicalRecord != logical_frame +
++                        offsetof(struct exc_stack_layout32, rec) ||
++                    result.LogicalContext != logical_frame +
++                        offsetof(struct exc_stack_layout32, context) ||
++                    !result.Generation || (result.Generation & 1) ||
++                    !result.ContextEpoch || result.FrameSize != frame_size ||
++                    result.CommitCount != 1 || result.Reserved[0] ||
++                    result.Reserved[1])
++                    protonmac_fail_wow64_exception(
++                        status ? status : STATUS_INVALID_DEVICE_STATE );
++
++                TRACE( "exception %08lx dispatcher %08lx stack %08lx context %08lx generation %s\n",
++                       rec->ExceptionCode,
++                       (ULONG)pLdrSystemDllInitBlock->pKiUserExceptionDispatcher,
++                       logical_frame, (ULONG)result.LogicalContext,
++                       wine_dbgstr_longlong(result.Generation) );
++                break;
++            }
++
+             pBTCpuGetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
+ 
+             if (ctx32_ptr)
+@@ -374,6 +533,8 @@ static void __attribute__((used)) call_user_exception_dispatcher( EXCEPTION_RECO
+  */
+ static void __attribute__((used)) call_raise_user_exception_dispatcher( ULONG code )
+ {
++    if (protonmac_wow64_mutable_execution)
++        protonmac_fail_wow64_exception( STATUS_NOT_SUPPORTED );
+     NtCurrentTeb32()->ExceptionCode = code;
+ 
+     switch (current_machine)
+@@ -747,9 +908,10 @@ NTSTATUS WINAPI wow64_NtContinueEx( UINT *args )
+     void *context = get_ptr( &args );
+     KCONTINUE_ARGUMENT *cont_args = get_ptr( &args );
+     KCONTINUE_ARGUMENT native_cont_args;
+-    struct user_apc_frame *frame = NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST];
++    struct user_apc_frame *apc_head = NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST];
++    struct user_apc_frame *frame = apc_head;
+     NTSTATUS status;
+-    BOOL alertable;
++    BOOL alertable, exception_continue = FALSE;
+ 
+     while (frame && frame->wow_context != context) frame = frame->prev_frame;
+     if (protonmac_wow64_mutable_execution && frame)
+@@ -779,12 +941,36 @@ NTSTATUS WINAPI wow64_NtContinueEx( UINT *args )
+         }
+         status = result.ReturnValue;
+     }
++    else if (protonmac_wow64_mutable_execution)
++    {
++        struct FEXProtonMacWOW64ExceptionContinueV1 input =
++            { sizeof(input), FEX_PROTONMAC_WOW64_EXCEPTION_ABI_V1,
++              FEX_PROTONMAC_WOW64_EXCEPTION_MACHINE_I386,
++              FEX_PROTONMAC_WOW64_EXCEPTION_FLAGS_REQUIRED_V1,
++              PtrToUlong( context ), { 0, 0, 0 } };
++        struct FEXProtonMacWOW64ExceptionContinueResultV1 result =
++            { sizeof(result), FEX_PROTONMAC_WOW64_EXCEPTION_ABI_V1 };
++
++        /* A native KCONTINUE_ARGUMENT pointer is not part of the bounded v1
++           exception transaction. Never dereference a logical low pointer. */
++        if ((UINT_PTR)cont_args > 0xff) return STATUS_NOT_SUPPORTED;
++        status = pBTCpuProtonMacContinueWOW64ExceptionV1( &input, &result );
++        if (status) return status;
++        if (result.StructSize != sizeof(result) ||
++            result.ABIVersion != FEX_PROTONMAC_WOW64_EXCEPTION_ABI_V1 ||
++            result.Reserved || !result.Generation || (result.Generation & 1) ||
++            !result.ContextEpoch)
++            return STATUS_INVALID_DEVICE_STATE;
++        status = result.ReturnValue;
++        exception_continue = TRUE;
++    }
+     else
+     {
+         status = get_context_return_value( context );
+         pBTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, context );
+     }
+-    NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST] = frame ? frame->prev_frame : NULL;
++    NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST] = exception_continue ?
++        apc_head : frame ? frame->prev_frame : NULL;
+     if (frame) NtContinueEx( frame->context, cont_args );
+ 
+     if ((UINT_PTR)cont_args > 0xff)
+@@ -915,6 +1101,7 @@ NTSTATUS WINAPI wow64_NtRaiseException( UINT *args )
+     void *context32 = get_ptr( &args );
+     BOOL first_chance = get_ulong( &args );
+ 
++    if (protonmac_wow64_mutable_execution) return STATUS_NOT_SUPPORTED;
+     pBTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, context32 );
+     raise_exception( rec32, context32, first_chance, exception_record_32to64( rec32 ));
+     return STATUS_SUCCESS;
+@@ -1453,6 +1640,8 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     GET_PTR( BTCpuSetContext );
+     GET_PTR( BTCpuProtonMacEnterWOW64ApcV1 );
+     GET_PTR( BTCpuProtonMacContinueWOW64ApcV1 );
++    GET_PTR( BTCpuProtonMacEnterWOW64ExceptionV1 );
++    GET_PTR( BTCpuProtonMacContinueWOW64ExceptionV1 );
+     GET_PTR( BTCpuSimulate );
+     GET_PTR( BTCpuFlushInstructionCache2 );
+     GET_PTR( BTCpuFlushInstructionCacheHeavy );
+@@ -1520,6 +1709,8 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+             !pBTCpuProtonMacEndWOW64InternalMutationV1 ||
+             !pBTCpuProtonMacEnterWOW64ApcV1 ||
+             !pBTCpuProtonMacContinueWOW64ApcV1 ||
++            !pBTCpuProtonMacEnterWOW64ExceptionV1 ||
++            !pBTCpuProtonMacContinueWOW64ExceptionV1 ||
+             !p__wine_protonmac_register_wow64_internal_mutation_v1 ||
+             !p__wine_protonmac_handle_wow64_deferred_fault_v1 ||
+             !p__wine_protonmac_get_wow64_thread_staging_v2 ||
+@@ -2329,11 +2520,17 @@ void WINAPI Wow64ApcRoutine( ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3, CON
+ NTSTATUS WINAPI Wow64KiUserCallbackDispatcher( ULONG id, void *args, ULONG len,
+                                                void **ret_ptr, ULONG *ret_len )
+ {
+-    WOW64_CPURESERVED *cpu = NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED];
+-    TEB32 *teb32 = NtCurrentTeb32();
+-    ULONG teb_frame = teb32->Tib.ExceptionList;
++    WOW64_CPURESERVED *cpu;
++    TEB32 *teb32;
++    ULONG teb_frame;
+     struct user_callback_frame frame;
+-    USHORT flags = cpu->Flags;
++    USHORT flags;
++
++    if (protonmac_wow64_mutable_execution) return STATUS_NOT_SUPPORTED;
++    cpu = NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED];
++    teb32 = NtCurrentTeb32();
++    teb_frame = teb32->Tib.ExceptionList;
++    flags = cpu->Flags;
+ 
+     frame.prev_frame = NtCurrentTeb()->TlsSlots[WOW64_TLS_USERCALLBACKDATA];
+     frame.temp_list  = NtCurrentTeb()->TlsSlots[WOW64_TLS_TEMPLIST];
+@@ -2616,6 +2813,8 @@ NTSTATUS WINAPI Wow64RaiseException( int code, EXCEPTION_RECORD *rec )
+         ARM_CONTEXT arm;
+     } ctx32 = { 0 };
+ 
++    if (protonmac_wow64_mutable_execution) return STATUS_NOT_SUPPORTED;
++
+     switch (current_machine)
+     {
+     case IMAGE_FILE_MACHINE_I386:
+diff --git a/include/wine/protonmac_wow64_exception_v1.h b/include/wine/protonmac_wow64_exception_v1.h
+new file mode 100644
+index 0000000..c2f7313
+--- /dev/null
++++ b/include/wine/protonmac_wow64_exception_v1.h
+@@ -0,0 +1,64 @@
++/* Keep byte-for-byte in sync with FEX Source/Windows/include/wine/protonmac_wow64_exception_v1.h. */
++#pragma once
++
++#include <stdint.h>
++
++#define FEX_PROTONMAC_WOW64_EXCEPTION_ABI_V1 UINT32_C(1)
++#define FEX_PROTONMAC_WOW64_EXCEPTION_MACHINE_I386 UINT32_C(0x014c)
++#define FEX_PROTONMAC_WOW64_EXCEPTION_FLAGS_REQUIRED_V1 UINT32_C(1)
++#define FEX_PROTONMAC_WOW64_EXCEPTION_MAX_FRAME_SIZE_V1 UINT32_C(0x10000)
++#define FEX_PROTONMAC_WOW64_EXCEPTION_RECORD_OFFSET_V1 UINT32_C(0x08)
++#define FEX_PROTONMAC_WOW64_EXCEPTION_CONTEXT_OFFSET_V1 UINT32_C(0x58)
++
++struct FEXProtonMacWOW64ExceptionEnterV1
++{
++    uint32_t StructSize;
++    uint32_t ABIVersion;
++    uint32_t Machine;
++    uint32_t Flags;
++    uint64_t NativeFrame;
++    uint32_t LogicalFrame;
++    uint32_t FrameSize;
++    uint32_t RecordOffset;
++    uint32_t ContextOffset;
++    uint32_t ContextExOffset;
++    uint32_t XStateOffset;
++    uint32_t XStateLength;
++    uint32_t Dispatcher;
++    uint32_t ExceptionCode;
++    uint32_t NumberParameters;
++    uint32_t Reserved[2];
++};
++
++struct FEXProtonMacWOW64ExceptionEnterResultV1
++{
++    uint32_t StructSize;
++    uint32_t ABIVersion;
++    uint32_t LogicalRecord;
++    uint32_t LogicalContext;
++    uint64_t Generation;
++    uint64_t ContextEpoch;
++    uint32_t FrameSize;
++    uint32_t CommitCount;
++    uint32_t Reserved[2];
++};
++
++struct FEXProtonMacWOW64ExceptionContinueV1
++{
++    uint32_t StructSize;
++    uint32_t ABIVersion;
++    uint32_t Machine;
++    uint32_t Flags;
++    uint32_t LogicalContext;
++    uint32_t Reserved[3];
++};
++
++struct FEXProtonMacWOW64ExceptionContinueResultV1
++{
++    uint32_t StructSize;
++    uint32_t ABIVersion;
++    uint32_t ReturnValue;
++    uint32_t Reserved;
++    uint64_t Generation;
++    uint64_t ContextEpoch;
++};

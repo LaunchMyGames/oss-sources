@@ -1,0 +1,100 @@
+From: ProtonMac contributors <noreply@users.noreply.github.com>
+Subject: [ProtonMac PATCH] server/msync: bound heap fallback diagnostics
+
+Keep the fixed tid-node pool and its heap fallback behaviour unchanged, but
+make exhaustion evidence actionable without emitting one warning per fallback
+node. The message-pump thread exclusively owns this pool, so current, peak,
+and lifetime fallback counts need neither atomics nor a new lock. Report
+successful heap fallback allocations only at total counts 1, 2, 4, ... 2^63,
+while retaining an explicit error if the fallback allocation itself fails.
+
+Use saturating uint64_t counters so the bounded reporting cadence cannot wrap.
+Also avoid comparing pointers from independent allocations relationally: the
+fallback pointer and fixed pool belong to different malloc objects. Classify
+the address through uintptr_t before returning it to the matching allocator.
+
+diff --git a/server/msync.c b/server/msync.c
+--- a/server/msync.c
++++ b/server/msync.c
+@@ -26,6 +26,7 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <limits.h>
++#include <stdint.h>
+ #include <stdio.h>
+ #include <stdarg.h>
+ #include <sys/mman.h>
+@@ -157,6 +158,10 @@ struct node_memory_pool
+     struct tid_node *nodes;
+     struct tid_node **free_nodes;
+     unsigned int count;
++    /* Accessed only by the message-pump thread; do not make the hot path atomic. */
++    uint64_t fallback_total;
++    uint64_t fallback_current;
++    uint64_t fallback_peak;
+ };
+ 
+ static struct node_memory_pool *pool;
+@@ -168,26 +173,59 @@ static void pool_init(void)
+     pool->nodes = malloc( MAX_POOL_NODES * sizeof(struct tid_node) );
+     pool->free_nodes = malloc( MAX_POOL_NODES * sizeof(struct tid_node *) );
+     pool->count = MAX_POOL_NODES;
++    pool->fallback_total = 0;
++    pool->fallback_current = 0;
++    pool->fallback_peak = 0;
+ 
+     for (i = 0; i < MAX_POOL_NODES; i++)
+         pool->free_nodes[i] = &pool->nodes[i];
+ }
+ 
++static inline void pool_note_fallback_alloc(void)
++{
++    uint64_t total;
++
++    if (pool->fallback_current != UINT64_MAX) pool->fallback_current++;
++    if (pool->fallback_current > pool->fallback_peak) pool->fallback_peak = pool->fallback_current;
++
++    /* Report total fallback allocations at 1, 2, 4, ... 2^63 only. */
++    if (pool->fallback_total == UINT64_MAX) return;
++    total = ++pool->fallback_total;
++    if (!(total & (total - 1)))
++        fprintf( stderr, "msync: warn: node memory pool exhausted; using heap fallback nodes "
++                 "(total=%llu current=%llu peak=%llu)\n", (unsigned long long)total,
++                 (unsigned long long)pool->fallback_current, (unsigned long long)pool->fallback_peak );
++}
++
++static inline int pool_contains_node( const struct tid_node *node )
++{
++    uintptr_t address = (uintptr_t)(const void *)node;
++    uintptr_t first = (uintptr_t)(const void *)pool->nodes;
++    uintptr_t size = (uintptr_t)MAX_POOL_NODES * sizeof(*pool->nodes);
++
++    /* Do not compare pointers from independent malloc allocations. */
++    return address - first < size;
++}
++
+ static inline struct tid_node *pool_alloc(void)
+ {
+     if (pool->count == 0)
+     {
+-        fprintf( stderr, "msync: warn: node memory pool exhausted\n" );
+-        return malloc( sizeof(struct tid_node) );
++        struct tid_node *node = malloc( sizeof(*node) );
++
++        if (node) pool_note_fallback_alloc();
++        else fprintf( stderr, "msync: error: node memory pool exhausted and heap fallback allocation failed\n" );
++        return node;
+     }
+     return pool->free_nodes[--pool->count];
+ }
+ 
+ static inline void pool_free( struct tid_node *node )
+ {
+-    if (node < pool->nodes || node >= pool->nodes + MAX_POOL_NODES)
++    if (!pool_contains_node( node ))
+     {
+         free(node);
++        if (pool->fallback_current) pool->fallback_current--;
+         return;
+     }
+     pool->free_nodes[pool->count++] = node;

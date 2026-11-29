@@ -1,0 +1,418 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: name every door a refused allocation came through
+
+ Dota 2 (appid 570) dies with the same twelve refusals every run: a request whose
+ high limit is 0x7fffffff denied STATUS_NO_MEMORY with "search band empty: start
+ 0x400000000 end 0x80000000", retried by the guest at 2 GiB, 1 GiB, and every
+ halving down to 1 MiB.  Nothing about host free space can explain it, because the
+ band is empty before a single probe: the caller's ceiling sits two orders of
+ magnitude below the shadow host floor, so map_view() computes start >= end and
+ answers NO_MEMORY for every size the guest asks for.
+
+ The refusal alone cannot say which of the two produced the ceiling, so print the
+ request rather than the refusal.  Record the caller's base, size, band, alignment,
+ protection, type, attributes and WoW limits at the top of
+ allocate_virtual_memory(); mark the search band, the thread-stack band, and every
+ shadow decision that a caller limit puts below the host floor; and report each
+ return address as an offset from a symbol inside this file.  An offset survives
+ the load slide and needs no linker map -- the shipped ntdll.so keeps its local
+ symbols, so nm -pa resolves it offline, which is what turned "something asks for
+ 2 GiB" into "the guest's own NtAllocateVirtualMemoryEx with a
+ MEM_ADDRESS_REQUIREMENTS ceiling, reached through __wine_syscall_dispatcher",
+ with the Wine thread-stack path ruled out by printing nothing at all.
+
+ Diagnostic measurement only.  It adds no policy, changes no status, and writes to
+ a compiled-in log path because a Steam child inherits redirected standard handles;
+ it must be dropped before any promotion, not carried into
+ ProtonMacSteamGamesForkSeries.lock.json.
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -5973,6 +5973,13 @@
+  * Try mmaping some expected free memory region, eventually stepping and
+  * retrying inside it, and return where it actually succeeded, or NULL.
+  */
++/* Diagnostic arms only: defined below with protonmac_namer_emit. */
++static __thread char protonmac_refusal_reason[ 320 ];
++static __thread char protonmac_refusal_request[ 512 ];
++static void protonmac_namer_emit( const char *fmt, ... );
++static void protonmac_namer_mark( const char *fmt, ... );
++static unsigned long protonmac_namer_ra( void *ra );
++
+ static void* try_map_free_area( void *base, void *end, ptrdiff_t step,
+                                 void *start, size_t size, int unix_prot )
+ {
+@@ -5982,6 +5989,8 @@
+         TRACE( "Found free area is already mapped, start %p.\n", start );
+         if (errno != EEXIST)
+         {
++            protonmac_namer_mark( "probe mmap failed errno %d (%s) at %p size %p prot %#x",
++                                  errno, strerror(errno), start, (void *)size, unix_prot );
+             ERR( "mmap() error %s, range %p-%p, unix_prot %#x.\n",
+                  strerror(errno), start, (char *)start + size, unix_prot );
+             return NULL;
+@@ -5991,8 +6000,155 @@
+             step == 0)
+             break;
+         start = (char *)start + step;
++    }
++
++    return NULL;
++}
++
++
++/***********************************************************************
++ *           protonmac_namer_emit
++ *
++ * Write one diagnostic line to a destination the reader can actually open.
++ *
++ * Both ordinary channels fail for the one process that matters here.  ERR() is
++ * invisible because the shipping launch environment sets
++ * WINEDEBUG="-all,warn+pmbroker" (SteamLaunchPlanner.swift) and the renderer
++ * stager sets "-all", and -all switches off the err: channel as well: a live
++ * 1.4 MB Steam log taken under -all,+seh holds no err: line at all.  stderr
++ * alone also fails, because Steam creates game children with redirected std
++ * handles and Wine dups those guest handles onto the host descriptors, so a
++ * refusal printed by the refused process is written into a pipe that Steam
++ * discards (measured: wineserver holds the launch log on fd 2 while the game
++ * child does not).  A named file is the only destination both can reach, and
++ * the path cannot ride the environment either: Steam builds the game child's
++ * environment block itself, so a host-only variable set before steam.exe is
++ * simply absent there (measured with ps eww on a live dota2.exe).  The default
++ * is therefore compiled in for this diagnostic arm and the variable only
++ * overrides it.
++ *
++ * Every caller holds virtual_mutex, so the single open needs no extra lock.
++ */
++/* Diagnostic arms only: never define this in a runtime that ships. */
++#ifndef PROTONMAC_NAMER_DEFAULT_PATH
++# define PROTONMAC_NAMER_DEFAULT_PATH "/tmp/protonmac-refusals.log"
++#endif
++
++static void protonmac_namer_emit( const char *fmt, ... )
++{
++    static int fd = -2;
++    static const char *pending;
++    const char *path;
++    char line[640];
++    va_list args;
++    unsigned int pid;
++    int head, len;
++
++    if (fd == -2)
++    {
++        path = getenv( "PROTONMAC_NAMER_LOG" );
++        if (!path || !*path) path = PROTONMAC_NAMER_DEFAULT_PATH;
++        fd = open( path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644 );
++        pending = path;
++    }
++
++    pid = (unsigned int)getpid();
++    head = snprintf( line, sizeof(line), "protonmac namer pid %u: ", pid );
++    if (head < 0 || head >= (int)sizeof(line)) return;
++
++    if (pending)
++    {
++        char attach[320];
++        int alen;
++
++        path = pending;
++        pending = NULL;
++        alen = (fd != -1) ? snprintf( attach, sizeof(attach), "protonmac namer pid %u: attached log %s\n",
++                                      pid, path )
++                          : snprintf( attach, sizeof(attach), "protonmac namer pid %u: cannot open %s errno %d\n",
++                                      pid, path, errno );
++        if (alen > 0 && alen < (int)sizeof(attach))
++        {
++            if (fd != -1 && write( fd, attach, alen ) == -1) fd = -1;
++            fprintf( stderr, "%s", attach );
++            fflush( stderr );
++        }
+     }
++
++    va_start( args, fmt );
++    len = vsnprintf( line + head, sizeof(line) - head, fmt, args );
++    va_end( args );
++    if (len < 0) return;
++    if (len >= (int)sizeof(line) - head) len = sizeof(line) - head - 1;
++
++    if (fd != -1 && write( fd, line, head + len ) == -1) fd = -1;  /* file gone; keep the copy below */
++    fprintf( stderr, "%s", line );
++    fflush( stderr );
++}
++
++
++/***********************************************************************
++ *           protonmac_namer_mark
++ *
++ * Record why the innermost helper refused, so the one line printed by the
++ * caller that finally reports STATUS_NO_MEMORY names the door.  Marking costs
++ * one snprintf on a path that is already failing, and the slot is thread-local
++ * because a refusal in one thread must not be blamed by another's caller.
++ */
++static void protonmac_namer_mark( const char *fmt, ... )
++{
++    va_list args;
++
++    va_start( args, fmt );
++    vsnprintf( protonmac_refusal_reason, sizeof(protonmac_refusal_reason), fmt, args );
++    va_end( args );
++}
++
++
++/***********************************************************************
++ *           protonmac_namer_ra
++ *
++ * Name the caller of a refusing helper without a frame walk.
++ *
++ * The refusing request is reported by the outer helper, which knows its own
++ * parameters but not who handed them to it, and a 2 GiB high limit that
++ * empties the search band is a fact about the caller, not about map_view().
++ * A frame walk is unavailable here, but this tree keeps its local symbols in
++ * the shipped ntdll.so, so the distance from a return address to a known
++ * function in the same __TEXT segment is a difference of file offsets: the
++ * unknown load slide cancels. Resolve it with
++ * `nm -pa <build>/dlls/ntdll/ntdll.so` and take the nearest preceding symbol.
++ * An out-of-module caller shows as an implausible magnitude, which is itself
++ * the answer.
++ */
++static unsigned long protonmac_namer_ra( void *ra )
++{
++    if (!ra) return 0;
++    return (unsigned long)((char *)ra - (char *)protonmac_namer_mark);
++}
+ 
++
++/***********************************************************************
++ *           protonmac_refuse_free_area
++ *
++ * Name the map_free_area() exit that refused.  Four of its five NULL exits
++ * print nothing at any -wdebug level, so a caller that reports only
++ * STATUS_NO_MEMORY identifies no rung (steam-native-library-qa.md, "the two
++ * doors are two machine addresses").  Pure output: every caller still returns
++ * NULL from the same line, and the neighbour view is printed because the
++ * narrowing that decides the rung is a data fact about the view tree.
++ */
++static void *protonmac_refuse_free_area( const char *rung, int top_down, void *base, void *end,
++                                         void *start, size_t size, struct wine_rb_entry *entry )
++{
++    struct file_view *view = entry ? WINE_RB_ENTRY_VALUE( entry, struct file_view, entry ) : NULL;
++
++    protonmac_namer_emit( "free-area refusal %s: top_down %d range %p-%p start %p size %p view %p+%p\n",
++                          rung, top_down, base, end, start, (void *)size,
++                          view ? view->base : NULL, view ? (void *)view->size : NULL );
++    protonmac_namer_mark( "free-area %s top_down %d band %p-%p start %p size %p neighbour %p+%p",
++                          rung, top_down, base, end, start, (void *)size,
++                          view ? view->base : NULL, view ? (void *)view->size : NULL );
+     return NULL;
+ }
+ 
+@@ -6012,7 +6168,8 @@
+     if (top_down)
+     {
+         start = ROUND_ADDR( (char *)end - size, align_mask );
+-        if (start >= end || start < base) return NULL;
++        if (start >= end || start < base)
++            return protonmac_refuse_free_area( "top-entry", top_down, base, end, start, size, first );
+ 
+         while (first)
+         {
+@@ -6021,14 +6178,16 @@
+                                             start, size, unix_prot ))) break;
+             start = ROUND_ADDR( (char *)view->base - size, align_mask );
+             /* stop if remaining space is not large enough */
+-            if (!start || start >= end || start < base) return NULL;
++            if (!start || start >= end || start < base)
++                return protonmac_refuse_free_area( "top-loop", top_down, base, end, start, size, first );
+             first = rb_prev( first );
+         }
+     }
+     else
+     {
+         start = ROUND_ADDR( (char *)base + align_mask, align_mask );
+-        if (!start || start >= end || (char *)end - (char *)start < size) return NULL;
++        if (!start || start >= end || (char *)end - (char *)start < size)
++            return protonmac_refuse_free_area( "bottom-entry", top_down, base, end, start, size, first );
+ 
+         while (first)
+         {
+@@ -6037,7 +6196,8 @@
+                                             start, size, unix_prot ))) break;
+             start = ROUND_ADDR( (char *)view->base + view->size + align_mask, align_mask );
+             /* stop if remaining space is not large enough */
+-            if (!start || start >= end || (char *)end - (char *)start < size) return NULL;
++            if (!start || start >= end || (char *)end - (char *)start < size)
++                return protonmac_refuse_free_area( "bottom-loop", top_down, base, end, start, size, first );
+             first = rb_next( first );
+         }
+     }
+@@ -6046,7 +6206,10 @@
+         start = try_map_free_area( base, end, step, start, size, unix_prot );
+ 
+     if (!start)
++    {
++        protonmac_refuse_free_area( "post-loop", top_down, base, end, start, size, NULL );
+         ERR( "couldn't map free area in range %p-%p, size %p\n", base, end, (void *)size );
++    }
+ 
+     return start;
+ }
+@@ -6190,7 +6353,12 @@
+     if (view_block_start == view_block_end)
+     {
+         void *ptr = anon_mmap_alloc( view_block_size, PROT_READ | PROT_WRITE );
+-        if (ptr == MAP_FAILED) return NULL;
++        if (ptr == MAP_FAILED)
++        {
++            protonmac_namer_mark( "view-block mmap failed errno %d (%s) size %p",
++                                  errno, strerror(errno), (void *)view_block_size );
++            return NULL;
++        }
+         view_block_start = ptr;
+         view_block_end = view_block_start + view_block_size / sizeof(*view_block_start);
+     }
+@@ -6328,12 +6496,18 @@
+         delete_view( view );
+     }
+ 
+-    if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
++    if (!alloc_pages_vprot( base, size ))
++    {
++        protonmac_namer_emit( "vprot refusal for %p-%p\n", base, (char *)base + size );
++        protonmac_namer_mark( "alloc_pages_vprot failed for %p-%p", base, (char *)base + size );
++        return STATUS_NO_MEMORY;
++    }
+ 
+     /* Create the view structure */
+ 
+     if (!(view = alloc_view()))
+     {
++        protonmac_namer_emit( "alloc_view refusal for %p-%p\n", base, (char *)base + size );
+         FIXME( "out of memory for %p-%p\n", base, (char *)base + size );
+         return STATUS_NO_MEMORY;
+     }
+@@ -10087,7 +10261,15 @@
+          * fixed-base path above. */
+         if (protonmac_shadow_enabled && (void *)PROTONMAC_IMAGE_MAP_POOL_BASE_V1 < end)
+             end = (void *)PROTONMAC_IMAGE_MAP_POOL_BASE_V1;
+-        if (start >= end) return STATUS_NO_MEMORY;
++        if (start >= end)
++        {
++            protonmac_namer_mark( "search band empty: start %p end %p host_size %p "
++                                  "low %p high %p align %p vprot %#x type %#x ra +%lx",
++                                  start, end, (void *)host_size, (void *)limit_low,
++                                  (void *)limit_high, (void *)align_mask, vprot, alloc_type,
++                                  protonmac_namer_ra( __builtin_return_address( 0 ) ) );
++            return STATUS_NO_MEMORY;
++        }
+ 
+         if ((ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
+         {
+@@ -10098,7 +10280,12 @@
+         if (start > address_space_start || end < host_addr_space_limit || top_down)
+         {
+             if (!(ptr = map_free_area( start, end, host_size, top_down, unix_prot, align_mask )))
++            {
++                protonmac_namer_mark( "map_free_area NULL from %p-%p host_size %p (inner: %s)",
++                                      start, end, (void *)host_size,
++                                      protonmac_refusal_reason[0] ? protonmac_refusal_reason : "unmarked" );
+                 return STATUS_NO_MEMORY;
++            }
+             TRACE( "got mem with map_free_area %p-%p\n", ptr, (char *)ptr + size );
+             goto done;
+         }
+@@ -10108,6 +10295,8 @@
+             if ((ptr = anon_mmap_alloc( view_size, unix_prot )) == MAP_FAILED)
+             {
+                 status = (errno == ENOMEM) ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
++                protonmac_namer_mark( "anon mmap failed errno %d (%s) view_size %p",
++                                      errno, strerror(errno), (void *)view_size );
+                 ERR( "anon mmap error %s, size %p, unix_prot %#x\n",
+                      strerror(errno), (void *)view_size, unix_prot );
+                 return status;
+@@ -11892,6 +12081,14 @@
+     size = (char *)address_space_start - (char *)0x10000;
+     if (size && mmap_is_in_reserved_area( (void*)0x10000, size ) == 1)
+         anon_mmap_fixed( (void *)0x10000, size, PROT_READ | PROT_WRITE, 0 );
++
++    /* Diagnostic arms only: one line per process proves this ntdll was the one
++     * executed and that the refusal log opened, so an empty log from a refused
++     * child means the door is somewhere else rather than the probe never ran.
++     * Remove together with the refusal namers.
++     */
++    protonmac_namer_emit( "virtual_init reached aperture %p-%p shadow %d\n",
++                              address_space_start, host_addr_space_limit, protonmac_shadow_enabled );
+ }
+ 
+ 
+@@ -12856,6 +13053,10 @@
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+ 
++    protonmac_namer_mark( "thread stack low %p high %p reserve %p commit %p size %p ra +%lx",
++                          (void *)limit_low, (void *)limit_high, (void *)reserve_size,
++                          (void *)commit_size, (void *)size,
++                          protonmac_namer_ra( __builtin_return_address( 0 ) ) );
+     status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
+                        limit_low, limit_high, 0, FALSE );
+     if (status != STATUS_SUCCESS) goto done;
+@@ -14112,6 +14313,23 @@
+ #if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
+     BOOL protonmac_native_wow64_jit = FALSE;
+ #endif
++
++    protonmac_refusal_reason[0] = 0;
++    protonmac_refusal_request[0] = 0;
++    if (protonmac_shadow_enabled)
++    {
++        /* One line per refused call, not per refusal: the reason slot is
++         * overwritten by whichever inner helper refuses, so without the
++         * incoming parameters the same 2 GiB band can only ever be blamed on
++         * map_view(). */
++        snprintf( protonmac_refusal_request, sizeof(protonmac_refusal_request),
++                  "AVM base %p size %08lx low %p high %p align %p type %#x prot %#x attrs %#x "
++                  "wow %p wow_raw %p us_limit %p as_start %p ra +%lx",
++                  *ret, size, (void *)limit_low, (void *)limit_high, (void *)align, type,
++                  protect, attributes, (void *)(ULONG_PTR)get_wow_user_space_limit(),
++                  (void *)user_space_wow_limit, user_space_limit, address_space_start,
++                  protonmac_namer_ra( __builtin_return_address( 0 ) ) );
++    }
+ 
+     /* Round parameters to a page boundary */
+ 
+@@ -14198,6 +14416,21 @@
+             (wow_limit ? wow_limit - 1 : PM_SHADOW_IDENTITY_FLOOR_V1 - 1);
+         shadow_limit_high = min( shadow_limit_high,
+                                  (ULONG_PTR)PM_SHADOW_IDENTITY_FLOOR_V1 - 1 );
++        if ((limit_high && limit_high < (ULONG_PTR)PROTONMAC_HOST_ALLOCATION_FLOOR) ||
++            (shadow_request && shadow_limit_high < (ULONG_PTR)PROTONMAC_HOST_ALLOCATION_FLOOR))
++        {
++            /* The caller's limits are Windows addresses and the search band is
++             * host addresses: once the host floor is 16 GiB, any caller high
++             * limit below it empties the band before a single probe. Record the
++             * decision itself, because the refusal alone cannot say which of the
++             * two produced the ceiling. */
++            protonmac_namer_emit( "shadow band below host floor: base %p size %08lx low %p high %p "
++                                  "wow %p shadow_high %p req %d owned %d floor %p type %#x\n",
++                                  base, size, (void *)limit_low, (void *)limit_high,
++                                  (void *)wow_limit, (void *)shadow_limit_high, shadow_request,
++                                  shadow_update_owned,
++                                  (void *)(ULONG_PTR)PROTONMAC_HOST_ALLOCATION_FLOOR, type );
++        }
+         if (shadow_request && !shadow_update_owned)
+             status = STATUS_INVALID_DEVICE_STATE;
+         /* ZERO_PAGES_OPTIONAL permits, but does not require, returning
+@@ -14340,7 +14573,12 @@
+         *size_ptr = size;
+     }
+     else if (status == STATUS_NO_MEMORY)
++    {
++        protonmac_namer_emit( "NO_MEMORY base %p size %08lx reason %s request %s\n", base, size,
++                              protonmac_refusal_reason[0] ? protonmac_refusal_reason : "UNNAMED",
++                              protonmac_refusal_request[0] ? protonmac_refusal_request : "UNSET" );
+         ERR( "out of memory for allocation, base %p size %08lx\n", base, size );
++    }
+ 
+     return status;
+ }

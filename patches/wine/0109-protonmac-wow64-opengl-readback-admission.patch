@@ -1,0 +1,772 @@
+--- a/dlls/opengl32/unix_wgl.c
++++ b/dlls/opengl32/unix_wgl.c
+@@ -2592,768 +2592,768 @@
+     if (!(funcs = teb->glTable) || !funcs->p_glGetIntegerv ||
+         !funcs->p_glReadPixels || !funcs->p_glGetError) status = STATUS_NOT_IMPLEMENTED;
+     else
+     {
+         protonmac_readback_pack( funcs, slot->mirror, &output.pack );
+         if (input.phase && memcmp( &output.pack, &input.pack, sizeof(input.pack) ))
+             status = STATUS_INVALID_DEVICE_STATE;
+         else if ((error = pm_wow64_opengl_read_layout_v1( &output, &layout )))
+         {
+             if (input.phase) status = STATUS_INVALID_PARAMETER;
+             else set_gl_error( teb, error );
+         }
+         else if (!input.phase)
+         {
+             if (layout.total_bytes) output.result_kind = 1;
+             else
+             {
+                 /* Preserve native validation even for zero-sized rectangles. */
+                 UINT64 unused = 0;
+                 wrap_glReadPixels( teb, input.x, input.y, input.width, input.height,
+                     input.format, input.type, &unused, funcs->p_glReadPixels );
+             }
+         }
+         else
+         {
+             wrap_glReadPixels( teb, input.x, input.y, input.width, input.height,
+                 input.format, input.type, (void *)(UINT_PTR)input.buffer, funcs->p_glReadPixels );
+             output.result_kind = 2;
+         }
+     }
+ 
+     pthread_mutex_lock( &protonmac_context_lock );
+     if (slot->owner_teb != input.teb || slot->mirror->current_tid != tid ||
+         slot->mirror->unix_handle != (UINT_PTR)teb->glContext)
+     {
+         /* Preserve the busy quarantine if native ownership changed unexpectedly. */
+         pthread_mutex_unlock( &protonmac_context_lock );
+         return STATUS_INVALID_DEVICE_STATE;
+     }
+     if (memcmp( request, &input, sizeof(input) )) status = STATUS_INVALID_PARAMETER;
+     slot->busy = FALSE;
+     if (!status) *request = output;
+     pthread_mutex_unlock( &protonmac_context_lock );
+     return status;
+ denied:
+     pthread_mutex_unlock( &protonmac_context_lock );
+     return STATUS_INVALID_DEVICE_STATE;
+ }
+ 
+ NTSTATUS protonmac_wow64_context_scalar( PMWOW64OpenGLScalarV1 *request )
+ {
+     const PMWOW64OpenGLScalarV1 input = *request;
+     struct protonmac_wow64_context_slot *slot = NULL;
+     TEB *teb = (TEB *)(UINT_PTR)input.teb;
+     const struct opengl_funcs *funcs, *dc_funcs;
+     UINT tid = HandleToULong( teb->ClientId.UniqueThread );
+     UINT result = 0;
+     GLfloat colors[4];
+     unsigned int i;
+     NTSTATUS status = STATUS_SUCCESS;
+ 
+     pthread_mutex_lock( &protonmac_context_lock );
+     if (!tid || !teb->glContext || protonmac_context_draining) goto denied;
+     for (i = 0; i < ARRAY_SIZE(protonmac_contexts); ++i)
+     {
+         struct protonmac_wow64_context_slot *entry = protonmac_contexts + i;
+         if (!entry->published) continue;
+         if (entry->mirror->unix_handle == (UINT_PTR)teb->glContext)
+         {
+             if (slot || entry->busy || entry->owner_teb != input.teb ||
+                 entry->mirror->current_tid != tid) goto denied;
+             slot = entry;
+         }
+         else if (entry->owner_teb == input.teb) goto denied;
+     }
+     if (!slot) goto denied;
+     slot->busy = TRUE;
+     pthread_mutex_unlock( &protonmac_context_lock );
+ 
+     if (!(funcs = teb->glTable)) status = STATUS_NOT_IMPLEMENTED;
+     else switch (input.operation)
+     {
+     case PM_WOW64_OPENGL_GUEST_CLEAR_COLOR_ID_V1:
+         if (!funcs->p_glClearColor) { status = STATUS_NOT_IMPLEMENTED; break; }
+         memcpy( colors, input.arguments, sizeof(colors) );
+         funcs->p_glClearColor( colors[0], colors[1], colors[2], colors[3] );
+         set_context_attribute( teb, GL_COLOR_CLEAR_VALUE, colors, sizeof(colors) );
+         break;
+     case PM_WOW64_OPENGL_GUEST_CLEAR_ID_V1:
+         if (!funcs->p_glClear) { status = STATUS_NOT_IMPLEMENTED; break; }
+         wrap_glClear( teb, input.arguments[0], funcs->p_glClear );
+         set_context_attribute( teb, -1 /* unsupported */, NULL, 0 );
+         break;
+     case PM_WOW64_OPENGL_GUEST_GET_ERROR_ID_V1:
+         if (!funcs->p_glGetError) { status = STATUS_NOT_IMPLEMENTED; break; }
+         result = wrap_glGetError( teb, funcs->p_glGetError );
+         break;
+     case PM_WOW64_OPENGL_GUEST_SWAP_BUFFERS_ID_V1:
+         if (!(dc_funcs = get_dc_funcs( ULongToHandle( input.arguments[0] ) )) ||
+             !dc_funcs->p_wglSwapBuffers || !dc_funcs->p_glFlush)
+         { status = STATUS_NOT_IMPLEMENTED; break; }
+         result = wrap_wglSwapBuffers( teb, ULongToHandle( input.arguments[0] ) );
+         if (result > 1) status = STATUS_INVALID_PARAMETER;
+         break;
+     default:
+         status = STATUS_INVALID_PARAMETER;
+         break;
+     }
+ 
+     pthread_mutex_lock( &protonmac_context_lock );
+     if (slot->owner_teb != input.teb || slot->mirror->current_tid != tid ||
+         slot->mirror->unix_handle != (UINT_PTR)teb->glContext)
+     {
+         /* An unexpected native ownership change cannot be safely recovered. */
+         pthread_mutex_unlock( &protonmac_context_lock );
+         return STATUS_INVALID_DEVICE_STATE;
+     }
+     if (memcmp( request, &input, sizeof(input) )) status = STATUS_INVALID_PARAMETER;
+     slot->busy = FALSE;
+     if (!status) request->result = result;
+     pthread_mutex_unlock( &protonmac_context_lock );
+     return status;
+ denied:
+     pthread_mutex_unlock( &protonmac_context_lock );
+     return STATUS_INVALID_DEVICE_STATE;
+ }
+ 
+ static void clear_protonmac_string( struct protonmac_wow64_context_slot *slot )
+ {
+     free( slot->string_snapshot );
+     slot->string_snapshot = NULL;
+     slot->string_length = slot->string_name = slot->string_args = 0;
+ }
+ 
+ static NTSTATUS protonmac_wow64_get_string( PMWOW64OpenGLGetStringV1 *request )
+ {
+     const PMWOW64OpenGLGetStringV1 input = *request;
+     struct protonmac_wow64_context_slot *slot = NULL;
+     TEB *teb = (TEB *)(UINT_PTR)input.teb;
+     const struct opengl_funcs *funcs;
+     const GLubyte *value;
+     char *snapshot = NULL;
+     size_t length = 0;
+     UINT tid = HandleToULong( teb->ClientId.UniqueThread );
+     unsigned int i;
+     NTSTATUS status = STATUS_SUCCESS;
+ 
+     pthread_mutex_lock( &protonmac_context_lock );
+     if (!tid || protonmac_context_draining) goto denied;
+     for (i = 0; i < ARRAY_SIZE(protonmac_contexts); ++i)
+     {
+         struct protonmac_wow64_context_slot *entry = protonmac_contexts + i;
+         if (!entry->published) continue;
+         if (teb->glContext && entry->mirror->unix_handle == (UINT_PTR)teb->glContext)
+         {
+             if (slot || entry->busy || entry->owner_teb != input.teb ||
+                 entry->mirror->current_tid != tid) goto denied;
+             slot = entry;
+         }
+         else if (entry->owner_teb == input.teb) goto denied;
+     }
+     if (!slot)
+     {
+         if (teb->glContext || input.phase) goto denied;
+         pthread_mutex_unlock( &protonmac_context_lock );
+         return STATUS_SUCCESS; /* OpenGL has no current context. */
+     }
+     if (input.phase)
+     {
+         if (!slot->string_snapshot || slot->string_name != input.name ||
+             slot->string_args != input.guest_args || !slot->string_length ||
+             slot->string_length > input.capacity) goto denied;
+         memcpy( (void *)(UINT_PTR)input.buffer, slot->string_snapshot, slot->string_length );
+         request->length = slot->string_length;
+         request->result_kind = 2;
+         clear_protonmac_string( slot );
+         pthread_mutex_unlock( &protonmac_context_lock );
+         return STATUS_SUCCESS;
+     }
+     clear_protonmac_string( slot );
+     slot->busy = TRUE;
+     pthread_mutex_unlock( &protonmac_context_lock );
+ 
+     funcs = teb->glTable;
+     if (!funcs || !funcs->p_glGetString) status = STATUS_NOT_IMPLEMENTED;
+     else if ((value = wrap_glGetString( teb, input.name, funcs->p_glGetString )))
+     {
+         length = strnlen( (const char *)value, PM_WOW64_OPENGL_STRING_MAX_BYTES_V1 );
+         if (length == PM_WOW64_OPENGL_STRING_MAX_BYTES_V1) status = STATUS_BUFFER_OVERFLOW;
+         else if (!(snapshot = malloc( ++length ))) status = STATUS_NO_MEMORY;
+         else memcpy( snapshot, value, length );
+     }
+ 
+     pthread_mutex_lock( &protonmac_context_lock );
+     if (memcmp( request, &input, sizeof(input) )) status = STATUS_INVALID_PARAMETER;
+     if (protonmac_context_draining || slot->owner_teb != input.teb ||
+         slot->mirror->current_tid != tid ||
+         slot->mirror->unix_handle != (UINT_PTR)teb->glContext)
+         status = STATUS_INVALID_DEVICE_STATE;
+     if (!status && snapshot)
+     {
+         slot->string_snapshot = snapshot;
+         slot->string_length = length;
+         slot->string_name = input.name;
+         slot->string_args = input.guest_args;
+         snapshot = NULL;
+         request->length = length;
+         request->result_kind = 1;
+     }
+     slot->busy = FALSE;
+     pthread_mutex_unlock( &protonmac_context_lock );
+     free( snapshot );
+     return status;
+ denied:
+     pthread_mutex_unlock( &protonmac_context_lock );
+     return STATUS_INVALID_DEVICE_STATE;
+ }
+ 
+ NTSTATUS protonmac_wow64_context_create( PMWOW64OpenGLCreateContextV1 *request )
+ {
+     const PMWOW64OpenGLCreateContextV1 input = *request;
+     struct protonmac_wow64_context_slot *slot = NULL, *share = NULL;
+     const struct opengl_funcs *funcs;
+     struct opengl_client_context *mirror;
+     int attribs[PM_WOW64_OPENGL_MAX_ATTRIB_DWORDS_V1];
+     BOOL draining;
+     HGLRC ret = NULL;
+     unsigned int i;
+     NTSTATUS status = STATUS_SUCCESS;
+ 
+     memcpy( attribs, input.attribs, sizeof(attribs) );
+     pthread_mutex_lock( &protonmac_context_lock );
+     if (protonmac_context_draining || !protonmac_next_context_token) goto denied;
+     for (i = 0; i < ARRAY_SIZE(protonmac_contexts); ++i)
+     {
+         if ((protonmac_contexts[i].published || protonmac_contexts[i].busy) &&
+             protonmac_contexts[i].client == input.client) goto denied;
+         if (!slot && !protonmac_contexts[i].published && !protonmac_contexts[i].busy)
+             slot = protonmac_contexts + i;
+     }
+     if (!slot) goto denied;
+     if (input.share_client)
+     {
+         if (!(share = find_protonmac_context( input.share_client, input.share_token )) ||
+             share->busy) goto denied;
+         share->busy = TRUE;
+     }
+     if (!(mirror = calloc( 1, sizeof(*mirror) )))
+     {
+         if (share) share->busy = FALSE;
+         pthread_mutex_unlock( &protonmac_context_lock );
+         return STATUS_NO_MEMORY;
+     }
+     slot->client = input.client;
+     slot->token = protonmac_next_context_token++;
+     slot->mirror = mirror;
+     slot->busy = TRUE;
+     pthread_mutex_unlock( &protonmac_context_lock );
+ 
+     funcs = get_dc_funcs( ULongToHandle( input.hdc ) );
+     if (!funcs || !funcs->p_wglCreateContextAttribsARB || !funcs->p_context_create)
+         status = STATUS_NOT_IMPLEMENTED;
+     else
+         ret = wrap_wglCreateContextAttribsARB( (TEB *)(UINT_PTR)input.teb,
+             ULongToHandle( input.hdc ), share ? &share->mirror->obj : NULL,
+             input.attrib_count ? attribs : NULL, &mirror->obj );
+ 
+     pthread_mutex_lock( &protonmac_context_lock );
+     if (share) share->busy = FALSE;
+     draining = protonmac_context_draining;
+     if (memcmp( request, &input, sizeof(input) ) ||
+         memcmp( attribs, input.attribs, sizeof(attribs) ) ||
+         (ret && (ret != &mirror->obj || !mirror->unix_handle || !mirror->unix_funcs)))
+         status = STATUS_INVALID_PARAMETER;
+     if (!status && ret == &mirror->obj && !draining)
+     {
+         slot->busy = FALSE;
+         slot->published = TRUE;
+         request->token = slot->token;
+         request->result = input.client;
+         pthread_mutex_unlock( &protonmac_context_lock );
+         return STATUS_SUCCESS;
+     }
+     pthread_mutex_unlock( &protonmac_context_lock );
+     /* Even on malformed output, only the known mirror may be destroyed. */
+     if (mirror->unix_handle && mirror->unix_funcs)
+         wrap_wglDeleteContext( (TEB *)(UINT_PTR)input.teb, &mirror->obj );
+     pthread_mutex_lock( &protonmac_context_lock );
+     free( mirror );
+     memset( slot, 0, sizeof(*slot) );
+     pthread_mutex_unlock( &protonmac_context_lock );
+     if (draining) protonmac_wow64_context_cleanup();
+     return draining && !status ? STATUS_INVALID_DEVICE_STATE : status;
+ denied:
+     pthread_mutex_unlock( &protonmac_context_lock );
+     return STATUS_INVALID_PARAMETER;
+ }
+ 
+ NTSTATUS protonmac_wow64_context_delete( PMWOW64OpenGLDeleteContextV1 *request )
+ {
+     const PMWOW64OpenGLDeleteContextV1 input = *request;
+     struct protonmac_wow64_context_slot *slot;
+     NTSTATUS status = STATUS_SUCCESS;
+     BOOL ret, draining;
+ 
+     pthread_mutex_lock( &protonmac_context_lock );
+     if (!(slot = find_protonmac_context( input.client, input.token )) || slot->busy ||
+         slot->owner_teb || slot->mirror->current_tid)
+     {
+         pthread_mutex_unlock( &protonmac_context_lock );
+         return STATUS_INVALID_PARAMETER;
+     }
+     slot->busy = TRUE;
+     pthread_mutex_unlock( &protonmac_context_lock );
+     ret = wrap_wglDeleteContext( (TEB *)(UINT_PTR)input.teb, &slot->mirror->obj );
+     pthread_mutex_lock( &protonmac_context_lock );
+     draining = protonmac_context_draining;
+     if (ret != FALSE && ret != TRUE)
+     {
+         /* Destruction is ambiguous: quarantine until process teardown. */
+         slot->published = FALSE;
+         pthread_mutex_unlock( &protonmac_context_lock );
+         return STATUS_INVALID_PARAMETER;
+     }
+     if (memcmp( request, &input, sizeof(input) )) status = STATUS_INVALID_PARAMETER;
+     if (ret)
+     {
+         /* The native object is gone even if the caller changed its request. */
+         clear_protonmac_string( slot );
+         free( slot->mirror );
+         memset( slot, 0, sizeof(*slot) );
+     }
+     else slot->busy = FALSE;
+     if (!status) request->result = ret;
+     pthread_mutex_unlock( &protonmac_context_lock );
+     if (draining) protonmac_wow64_context_cleanup();
+     return status;
+ }
+ 
+ void protonmac_wow64_context_cleanup(void)
+ {
+     unsigned int i;
+     pthread_mutex_lock( &protonmac_context_lock );
+     protonmac_context_draining = TRUE;
+     for (i = 0; i < ARRAY_SIZE(protonmac_contexts); ++i)
+         if (protonmac_contexts[i].published && !protonmac_contexts[i].busy &&
+             !protonmac_contexts[i].owner_teb && !protonmac_contexts[i].mirror->current_tid)
+         {
+             struct opengl_client_context *mirror = protonmac_contexts[i].mirror;
+             BOOL ret;
+             protonmac_contexts[i].busy = TRUE;
+             pthread_mutex_unlock( &protonmac_context_lock );
+             ret = wrap_wglDeleteContext( NtCurrentTeb(), &mirror->obj );
+             pthread_mutex_lock( &protonmac_context_lock );
+             if (ret == TRUE)
+             {
+                 clear_protonmac_string( protonmac_contexts + i );
+                 free( mirror );
+                 memset( protonmac_contexts + i, 0, sizeof(protonmac_contexts[i]) );
+             }
+             else if (ret == FALSE) protonmac_contexts[i].busy = FALSE;
+             else protonmac_contexts[i].published = FALSE; /* quarantine */
+         }
+     pthread_mutex_unlock( &protonmac_context_lock );
+ }
+ 
+ static BOOL protonmac_context_metadata_valid( const PMWOW64OpenGLClientMetadataV1 *metadata,
+                                               BOOL active )
+ {
+     static const PMWOW64OpenGLClientMetadataV1 zero;
+     unsigned int i;
+     if (!active) return !memcmp( metadata, &zero, sizeof(zero) );
+     if (metadata->major_version < 1 || metadata->minor_version < 0 ||
+         metadata->extension_count > PM_WOW64_OPENGL_EXTENSION_COUNT_V1) return FALSE;
+     for (i = 0; i < PM_WOW64_OPENGL_EXTENSION_COUNT_V1; ++i)
+         if (metadata->extensions[i] > 1 ||
+             metadata->extension_array[i] >= PM_WOW64_OPENGL_EXTENSION_COUNT_V1) return FALSE;
+     return TRUE;
+ }
+ 
+ NTSTATUS protonmac_wow64_context_make_current( PMWOW64OpenGLMakeCurrentV1 *request )
+ {
+     const PMWOW64OpenGLMakeCurrentV1 input = *request;
+     struct protonmac_wow64_context_slot *previous = NULL, *target = NULL;
+     PMWOW64OpenGLClientMetadataV1 metadata = {0};
+     TEB *teb = (TEB *)(UINT_PTR)input.teb;
+     UINT tid = HandleToULong( teb->ClientId.UniqueThread );
+     UINT64 old_context = (UINT_PTR)teb->glContext;
+     unsigned int i;
+     BOOL ret, draining;
+     NTSTATUS status = STATUS_SUCCESS;
+ 
+     pthread_mutex_lock( &protonmac_context_lock );
+     if (!tid || (protonmac_context_draining && input.client)) goto denied;
+     for (i = 0; i < ARRAY_SIZE(protonmac_contexts); ++i)
+     {
+         struct protonmac_wow64_context_slot *slot = protonmac_contexts + i;
+         if (!slot->published) continue;
+         if (old_context && slot->mirror->unix_handle == old_context)
+         {
+             if (previous || slot->busy || slot->owner_teb != input.teb ||
+                 slot->mirror->current_tid != tid) goto denied;
+             previous = slot;
+         }
+         else if (slot->owner_teb == input.teb) goto denied;
+     }
+     if (old_context && !previous) goto denied;
+     if (input.client)
+     {
+         if (!(target = find_protonmac_context( input.client, input.token )) || target->busy ||
+             (target->owner_teb && target->owner_teb != input.teb) ||
+             (target->mirror->current_tid && target->mirror->current_tid != tid) ||
+             (!!target->owner_teb != !!target->mirror->current_tid)) goto denied;
+         target->busy = TRUE;
+     }
+     if (target) clear_protonmac_string( target );
+     if (previous)
+     {
+         previous->busy = TRUE;
+         clear_protonmac_string( previous );
+     }
+     pthread_mutex_unlock( &protonmac_context_lock );
+ 
+     ret = wrap_wglMakeContextCurrentARB( teb, ULongToHandle( input.draw_hdc ),
+         ULongToHandle( input.read_hdc ), target ? &target->mirror->obj : NULL );
+ 
+     pthread_mutex_lock( &protonmac_context_lock );
+     draining = protonmac_context_draining;
+     if ((ret != FALSE && ret != TRUE) ||
+         (ret && (UINT_PTR)teb->glContext != (target ? target->mirror->unix_handle : 0)) ||
+         (!ret && (UINT_PTR)teb->glContext != old_context))
+     {
+         /* Ambiguous native state: keep involved slots busy until teardown. */
+         pthread_mutex_unlock( &protonmac_context_lock );
+         return STATUS_INVALID_DEVICE_STATE;
+     }
+     if (ret)
+     {
+         if (previous && previous != target)
+         {
+             previous->owner_teb = 0;
+             previous->mirror->current_tid = 0;
+         }
+         if (target)
+         {
+             target->owner_teb = input.teb;
+             target->mirror->current_tid = tid;
+             memcpy( &metadata, (BYTE *)target->mirror + PM_WOW64_OPENGL_CLIENT_METADATA_OFFSET_V1,
+                     sizeof(metadata) );
+         }
+     }
+     if (memcmp( request, &input, sizeof(input) ) ||
+         !protonmac_context_metadata_valid( &metadata, ret && target ))
+         status = STATUS_INVALID_PARAMETER;
+     if (previous && previous != target) previous->busy = FALSE;
+     if (target) target->busy = !!status; /* quarantine malformed post-native state */
+     if (!status)
+     {
+         request->metadata = metadata;
+         request->result = ret;
+     }
+     pthread_mutex_unlock( &protonmac_context_lock );
+     if (draining) protonmac_wow64_context_cleanup();
+     return status;
+ denied:
+     pthread_mutex_unlock( &protonmac_context_lock );
+     return STATUS_INVALID_DEVICE_STATE;
+ }
+ 
+ NTSTATUS protonmac_wow64_context_detach(void)
+ {
+     PMWOW64OpenGLMakeCurrentV1 request = {0};
+     NTSTATUS status;
+     unsigned int i;
+     request.struct_size = sizeof(request);
+     request.abi_version = PM_WOW64_OPENGL_ABI_VERSION_V1;
+     request.teb = (UINT_PTR)NtCurrentTeb();
+     if ((status = protonmac_wow64_context_make_current( &request ))) return status;
+     if (!request.result) return STATUS_INVALID_DEVICE_STATE;
+     pthread_mutex_lock( &protonmac_context_lock );
+     protonmac_context_draining = TRUE;
+     for (i = 0; i < ARRAY_SIZE(protonmac_contexts); ++i)
+         if (protonmac_contexts[i].busy || protonmac_contexts[i].owner_teb ||
+             (protonmac_contexts[i].published && protonmac_contexts[i].mirror->current_tid))
+         {
+             pthread_mutex_unlock( &protonmac_context_lock );
+             return STATUS_INVALID_DEVICE_STATE;
+         }
+     pthread_mutex_unlock( &protonmac_context_lock );
+     protonmac_wow64_context_cleanup();
+     return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS protonmac_wow64_opengl_lifecycle( unsigned int code,
+     void *args, unsigned int size )
+ {
+     struct process_attach_params params;
+     PMWOW64OpenGLValueV1 *value = args;
+     NTSTATUS status;
+ 
+-    if (!args || code > PM_WOW64_OPENGL_MAX_ID_V1 || (code > 3 && code != 5 && code != 7 && code != 8 && code != 9 && code != 10 && code != 11))
++    if (!args || code > PM_WOW64_OPENGL_MAX_ID_V1 || (code > 3 && code != 5 && code != 7 && code != 8 && code != 9 && code != 10 && code != 11 && code != 12))
+         return STATUS_INVALID_PARAMETER;
+     switch (code)
+     {
+     case 0:
+         if (size != sizeof(*value)) return STATUS_INVALID_PARAMETER;
+         if (!value->value || value->value > UINT32_MAX) return STATUS_INVALID_PARAMETER;
+         params.call_gl_debug_message_callback = value->value;
+         return process_attach( &params );
+     case 1:
+         if (size != sizeof(*value)) return STATUS_INVALID_PARAMETER;
+         if (value->value != (UINT_PTR)NtCurrentTeb()) return STATUS_INVALID_PARAMETER;
+         return thread_attach( NtCurrentTeb() );
+     case 2:
+         if (size != sizeof(*value)) return STATUS_INVALID_PARAMETER;
+         if (value->value) return STATUS_INVALID_PARAMETER;
+         if ((status = protonmac_wow64_context_detach())) return status;
+         return wow64_process_detach( NULL );
+     case 3:
+     {
+         PMWOW64OpenGLPixelFormatsV1 *request = args;
+         struct get_pixel_formats_params pixel_formats;
+         NTSTATUS status;
+ 
+         C_ASSERT( sizeof(struct wgl_pixel_format) == PM_WOW64_OPENGL_PIXEL_FORMAT_SIZE_V1 );
+         C_ASSERT( unix_get_pixel_formats == 3 );
+         C_ASSERT( sizeof(*request) == 64 );
+         if (size != sizeof(*request) || request->struct_size != sizeof(*request) ||
+             request->abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 ||
+             request->teb != (UINT_PTR)NtCurrentTeb() || request->reserved[0] ||
+             request->reserved[1] || request->num_formats || request->num_onscreen_formats ||
+             request->max_formats > PM_WOW64_OPENGL_PIXEL_FORMAT_MAX_COUNT_V1 ||
+             request->formats_capacity_bytes != (UINT64)request->max_formats *
+                                                PM_WOW64_OPENGL_PIXEL_FORMAT_SIZE_V1 ||
+             (request->formats && request->formats <= UINT32_MAX) ||
+             (!!request->formats != !!request->max_formats))
+             return STATUS_INVALID_PARAMETER;
+ 
+         pixel_formats = (struct get_pixel_formats_params)
+         {
+             .teb = NtCurrentTeb(),
+             .hdc = ULongToHandle( request->hdc ),
+             .formats = (struct wgl_pixel_format *)(uintptr_t)request->formats,
+             .max_formats = request->max_formats,
+         };
+         status = get_pixel_formats( &pixel_formats );
+         if (status ||
+             pixel_formats.num_formats > PM_WOW64_OPENGL_PIXEL_FORMAT_MAX_COUNT_V1 ||
+             pixel_formats.num_onscreen_formats > pixel_formats.num_formats)
+             return status ? status : STATUS_INVALID_PARAMETER;
+         request->num_formats = pixel_formats.num_formats;
+         request->num_onscreen_formats = pixel_formats.num_onscreen_formats;
+         return STATUS_SUCCESS;
+     }
+     case 7:
+     {
+         PMWOW64OpenGLSetPixelFormatV1 *request = args;
+         PMWOW64OpenGLSetPixelFormatV1 request_copy;
+         const struct opengl_funcs *funcs;
+         BOOL result;
+ 
+         C_ASSERT( sizeof(*request) == 80 );
+         C_ASSERT( sizeof(PIXELFORMATDESCRIPTOR) == 40 );
+         C_ASSERT( unix_wglSetPixelFormat == 7 );
+         C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, teb) == 8 );
+         C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, hdc) == 16 );
+         C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, format) == 20 );
+         C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, has_descriptor) == 24 );
+         C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, result) == 28 );
+         C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, descriptor) == 32 );
+         C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, reserved) == 72 );
+         if (size != sizeof(*request) || request->struct_size != sizeof(*request) ||
+             request->abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 ||
+             request->teb != (UINT_PTR)NtCurrentTeb() || request->reserved ||
+             request->result || request->has_descriptor > 1 ||
+             (!request->has_descriptor && memcmp( request->descriptor,
+                                                   (BYTE[40]){0}, sizeof(request->descriptor) )))
+             return STATUS_INVALID_PARAMETER;
+         request_copy = *request;
+         if (!(funcs = get_dc_funcs( ULongToHandle( request->hdc ) )) ||
+             !funcs->p_wglSetPixelFormat)
+             return STATUS_NOT_IMPLEMENTED;
+         result = funcs->p_wglSetPixelFormat( ULongToHandle( request->hdc ), request->format,
+                                               request->has_descriptor ?
+                                               (const PIXELFORMATDESCRIPTOR *)request->descriptor : NULL );
+         if (request->struct_size != request_copy.struct_size ||
+             request->abi_version != request_copy.abi_version ||
+             request->teb != request_copy.teb || request->hdc != request_copy.hdc ||
+             request->format != request_copy.format ||
+             request->has_descriptor != request_copy.has_descriptor || request->reserved ||
+             request->result || memcmp( request->descriptor, request_copy.descriptor,
+                                        sizeof(request->descriptor) ) ||
+             (result != FALSE && result != TRUE))
+             return STATUS_INVALID_PARAMETER;
+         request->result = result;
+         return STATUS_SUCCESS;
+     }
+     case 12:
+     {
+         PMWOW64OpenGLReadPixelsV1 *request = args;
+         C_ASSERT( sizeof(*request) == 128 );
+         C_ASSERT( unix_glReadPixels == PM_WOW64_OPENGL_GUEST_READ_PIXELS_ID_V1 );
+         if (size != sizeof(*request) || request->teb != (UINT_PTR)NtCurrentTeb() ||
+             !protonmac_readback_input_valid( request )) return STATUS_INVALID_PARAMETER;
+         return protonmac_wow64_read_pixels( request );
+     }
+     case 11:
+     {
+         PMWOW64OpenGLScalarV1 *request = args;
+         C_ASSERT( sizeof(*request) == 64 );
+         C_ASSERT( sizeof(GLfloat) == sizeof(UINT) );
+         C_ASSERT( offsetof(PMWOW64OpenGLScalarV1, result) == 36 );
+         C_ASSERT( unix_wglSwapBuffers == PM_WOW64_OPENGL_GUEST_SWAP_BUFFERS_ID_V1 );
+         C_ASSERT( unix_glClear == PM_WOW64_OPENGL_GUEST_CLEAR_ID_V1 );
+         C_ASSERT( unix_glClearColor == PM_WOW64_OPENGL_GUEST_CLEAR_COLOR_ID_V1 );
+         C_ASSERT( unix_glGetError == PM_WOW64_OPENGL_GUEST_GET_ERROR_ID_V1 );
+         if (size != sizeof(*request) || request->struct_size != sizeof(*request) ||
+             request->abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 ||
+             request->teb != (UINT_PTR)NtCurrentTeb() || request->result ||
+             request->reserved[0] || request->reserved[1] || request->reserved[2])
+             return STATUS_INVALID_PARAMETER;
+         switch (request->operation)
+         {
+         case PM_WOW64_OPENGL_GUEST_GET_ERROR_ID_V1:
+             if (request->arguments[0]) return STATUS_INVALID_PARAMETER;
+             /* fall through */
+         case PM_WOW64_OPENGL_GUEST_SWAP_BUFFERS_ID_V1:
+         case PM_WOW64_OPENGL_GUEST_CLEAR_ID_V1:
+             if (request->arguments[1] || request->arguments[2] || request->arguments[3])
+                 return STATUS_INVALID_PARAMETER;
+             break;
+         case PM_WOW64_OPENGL_GUEST_CLEAR_COLOR_ID_V1:
+             break;
+         default:
+             return STATUS_INVALID_PARAMETER;
+         }
+         return protonmac_wow64_context_scalar( request );
+     }
+     case 10:
+     {
+         PMWOW64OpenGLGetStringV1 *request = args;
+         const BYTE *buffer;
+         unsigned int i;
+         C_ASSERT( sizeof(*request) == 64 );
+         C_ASSERT( unix_glGetString == PM_WOW64_OPENGL_GUEST_GET_STRING_ID_V1 );
+         if (size != sizeof(*request) || request->struct_size != sizeof(*request) ||
+             request->abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 ||
+             request->teb != (UINT_PTR)NtCurrentTeb() || request->phase > 1 ||
+             request->capacity != PM_WOW64_OPENGL_STRING_MAX_BYTES_V1 ||
+             request->buffer < UINT64_C(0x400000000) ||
+             request->buffer > UINT64_MAX - request->capacity ||
+             !request->guest_args || request->guest_args > UINT32_MAX - 11 ||
+             request->length || request->result_kind || request->reserved[0] ||
+             request->reserved[1]) return STATUS_INVALID_PARAMETER;
+         buffer = (const BYTE *)(UINT_PTR)request->buffer;
+         for (i = 0; i < request->capacity; ++i)
+             if (buffer[i]) return STATUS_INVALID_PARAMETER;
+         return protonmac_wow64_get_string( request );
+     }
+     case 9:
+     {
+         PMWOW64OpenGLMakeCurrentV1 *request = args;
+         C_ASSERT( sizeof(*request) == 2560 );
+         C_ASSERT( sizeof(PMWOW64OpenGLClientMetadataV1) == 2492 );
+         C_ASSERT( offsetof(PMWOW64OpenGLMakeCurrentV1, metadata) == 64 );
+         C_ASSERT( unix_wglMakeContextCurrentARB == 3090 );
+         C_ASSERT( offsetof(struct context, base) == 0 );
+         C_ASSERT( sizeof(struct opengl_client_context) == PM_WOW64_OPENGL_CLIENT_BYTES_V1 );
+         C_ASSERT( GL_EXTENSION_COUNT == PM_WOW64_OPENGL_EXTENSION_COUNT_V1 );
+         C_ASSERT( offsetof(struct opengl_client_context, last_error) == 28 );
+         C_ASSERT( offsetof(struct opengl_client_context, profile_mask) == 32 );
+         C_ASSERT( offsetof(struct opengl_client_context, extensions) == 44 );
+         C_ASSERT( offsetof(struct opengl_client_context, extension_count) == 868 );
+         C_ASSERT( offsetof(struct opengl_client_context, extension_array) == 872 );
+         if (size != sizeof(*request) || request->struct_size != sizeof(*request) ||
+             request->abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 ||
+             request->teb != (UINT_PTR)NtCurrentTeb() || request->result ||
+             (!!request->client != !!request->token) || request->reserved[0] ||
+             request->reserved[1] || request->reserved[2] || request->reserved_tail ||
+             !protonmac_context_metadata_valid( &request->metadata, FALSE ))
+             return STATUS_INVALID_PARAMETER;
+         return protonmac_wow64_context_make_current( request );
+     }
+     case 5:
+     {
+         PMWOW64OpenGLDeleteContextV1 *request = args;
+         C_ASSERT( sizeof(*request) == 48 ); C_ASSERT( unix_wglDeleteContext == 5 );
+         if (size != sizeof(*request) || request->struct_size != sizeof(*request) ||
+             request->abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 ||
+             request->teb != (UINT_PTR)NtCurrentTeb() || !request->client || !request->token ||
+             request->result || request->reserved[0] || request->reserved[1]) return STATUS_INVALID_PARAMETER;
+         return protonmac_wow64_context_delete( request );
+     }
+     case 8:
+     {
+         PMWOW64OpenGLCreateContextV1 *request = args;
+         unsigned int i;
+         C_ASSERT( sizeof(*request) == 320 ); C_ASSERT( unix_wglCreateContextAttribsARB == 3082 );
+         C_ASSERT( offsetof(struct opengl_client_context, unix_handle) == 8 );
+         C_ASSERT( offsetof(struct opengl_client_context, unix_funcs) == 16 );
+         C_ASSERT( offsetof(struct opengl_client_context, current_tid) == 24 );
+         if (size != sizeof(*request) || request->struct_size != sizeof(*request) ||
+             request->abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 ||
+             request->teb != (UINT_PTR)NtCurrentTeb() || !request->client || request->result ||
+             request->token || request->reserved || request->reserved_tail ||
+             request->attrib_count > 63 || (request->attrib_count && !(request->attrib_count & 1)) ||
+             (!!request->share_client != !!request->share_token) || request->share_client == request->client)
+             return STATUS_INVALID_PARAMETER;
+         if (request->attrib_count && request->attribs[request->attrib_count - 1])
+             return STATUS_INVALID_PARAMETER;
+         for (i = 0; i + 1 < request->attrib_count; i += 2)
+             if (!request->attribs[i]) return STATUS_INVALID_PARAMETER;
+         for (i = request->attrib_count; i < ARRAY_SIZE(request->attribs); ++i)
+             if (request->attribs[i]) return STATUS_INVALID_PARAMETER;
+         return protonmac_wow64_context_create( request );
+     }
+     }
+     return STATUS_INVALID_PARAMETER;
+ }
+ 
+ __attribute__((visibility("default"))) const PMWOW64OpenGLNativeProviderV1
+ __wine_protonmac_wow64_opengl_lifecycle_provider_v1 =
+ {
+     sizeof(PMWOW64OpenGLNativeProviderV1), PM_WOW64_OPENGL_ABI_VERSION_V1,
+     PM_WOW64_OPENGL_SUPPORTED_MASK_V1, PM_WOW64_OPENGL_MAX_ID_V1,
+     PM_WOW64_OPENGL_MAX_ARGUMENT_BYTES_V1, __wine_unix_call_wow64_funcs,
+     protonmac_wow64_opengl_lifecycle, 0,
+ };
+ 
+ NTSTATUS wow64_process_detach( void *args )
+ {
+     NTSTATUS status;
+ 
+     if ((status = process_detach( NULL ))) return status;
+ 
+     free( wow64_strings );
+     wow64_strings = NULL;
+     wow64_strings_count = 0;
+ 
+     return STATUS_SUCCESS;
+ }
+ 
+ NTSTATUS wow64_get_pixel_formats( void *args )
+ {
+     struct
+     {
+         PTR32 teb;
+         PTR32 hdc;
+         PTR32 formats;
+         UINT max_formats;
+         UINT num_formats;
+         UINT num_onscreen_formats;
+     } *params32 = args;
+     struct get_pixel_formats_params params =
+     {
+         .teb = get_teb64(params32->teb),
+         .hdc = ULongToPtr(params32->hdc),
+         .formats = ULongToPtr(params32->formats),
+         .max_formats = params32->max_formats,
+     };
+     NTSTATUS status;
+     status = get_pixel_formats( &params );
+     params32->num_formats = params.num_formats;
+     params32->num_onscreen_formats = params.num_onscreen_formats;
+     return status;
+ }
+ 
+ #endif

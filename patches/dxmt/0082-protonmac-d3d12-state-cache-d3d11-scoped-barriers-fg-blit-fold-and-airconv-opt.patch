@@ -1,0 +1,1065 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Joseph Palmer <75081147+BlockBuilderJoe@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 17:19:39 +0000
+Subject: [PATCH] dxmt/airconv: D3D12 state cache, D3D11 scoped barriers, FG
+ blit fold, and airconv LLVM opts
+
+1. D3D12 command-list state cache & shared residency lock (DXMT_D3D12_STATE_CACHE!=0):
+   Deduplicate Set*Root*, SetDescriptorHeaps, RSSetViewports, RSSetScissorRects,
+   OMSetBlendFactor, IASetVertexBuffers, per-encoder DXIL heap bindings, and
+   SetPipelineState VB/root re-uploads; cache immutable static samplers per CL (and
+   skip 0-sampler binds); upgrade residency_lock_ to dxmt::shared_mutex for shared
+   LookupBufferByVA.
+2. D3D11 scoped compute & pre-raster memory barriers (DXMT_D3D11_SCOPED_BARRIERS!=0):
+   Track buffer vs texture scope in EncoderBarrierState so buffer-only barriers emit
+   WMTBarrierScopeBuffers instead of flushing texture caches too.
+3. D3D12 & D3D11 MetalFX Frame Interpolation blit folding:
+   Fold backbuffer -> history_now copy into BeginFrameInterpolation, remove no-op
+   EndFrameInterpolation / signal_ready blit encoders, and wait directly on
+   framegen->fence in D3D12 EncodePresentPass when no spatial scaler or diag runs.
+4. airconv LLVM optimization pipeline upgrade (DXMT_AIRCONV_OPT!=0):
+   Add Reassociate, GVN, ADCE, and post-Lower16BitTexRead InstCombine+EarlyCSE.
+---
+diff --git a/src/airconv/airconv_context.cpp b/src/airconv/airconv_context.cpp
+index ffa2596..f1d2f20 100644
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -14,7 +14,11 @@
+ #include "llvm/Transforms/Scalar/SimplifyCFG.h"
+ #include "llvm/Transforms/Scalar/SROA.h"
+ #include "llvm/Transforms/Scalar/EarlyCSE.h"
++#include "llvm/Transforms/Scalar/Reassociate.h"
++#include "llvm/Transforms/Scalar/GVN.h"
++#include "llvm/Transforms/Scalar/ADCE.h"
+ #include "llvm/Transforms/IPO/AlwaysInliner.h"
++#include <cstdlib>
+ #include "llvm/Transforms/InstCombine/InstCombine.h"
+ #include "llvm/Transforms/IPO/DeadArgumentElimination.h"
+ #include "llvm/Transforms/IPO/GlobalOpt.h"
+@@ -136,14 +140,29 @@ runOptimizationPasses(llvm::Module &M) {
+   MPM.addPass(DeadArgumentEliminationPass());
+ 
+   {
++    static const bool extra_airconv_opt = []() {
++      const char *v = std::getenv("DXMT_AIRCONV_OPT");
++      return !v || v[0] != '0';
++    }();
+     // Create a small function pass pipeline to cleanup after all the global
+     // optimizations.
+     FunctionPassManager GlobalCleanupPM;
++    if (extra_airconv_opt) {
++      GlobalCleanupPM.addPass(ReassociatePass());
++      GlobalCleanupPM.addPass(GVNPass());
++    }
+     GlobalCleanupPM.addPass(InstCombinePass());
+ 
+     GlobalCleanupPM.addPass(SimplifyCFGPass(SimplifyCFGOptions().convertSwitchRangeToICmp(true)));
++    if (extra_airconv_opt) {
++      GlobalCleanupPM.addPass(ADCEPass());
++    }
+ 
+     GlobalCleanupPM.addPass(air::Lower16BitTexReadPass());
++    if (extra_airconv_opt) {
++      GlobalCleanupPM.addPass(InstCombinePass());
++      GlobalCleanupPM.addPass(EarlyCSEPass());
++    }
+     GlobalCleanupPM.addPass(air::SimdgroupImplicitMemBarrierPass());
+ 
+     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), true /* ? */));
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 597a286..7fb2070 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -420,6 +420,24 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   uint32_t bound_pipeline_kind_ = 0;
+   obj_handle_t bound_mesh_pso_ = 0;
+ 
++  /* ProtonMac: per-encoder DXIL heap binding dedup & per-CL static-sampler cache */
++  bool dirty_dxil_graphics_heaps_ = false;
++  bool dirty_dxil_compute_heaps_ = false;
++  obj_handle_t bound_dxil_render_buf_[2][32] = {};
++  obj_handle_t bound_dxil_compute_buf_[32] = {};
++  struct CachedStaticSamplers {
++    Com<MTLD3D12RootSignature, false> sig;
++    obj_handle_t buffer;
++    uint64_t offset;
++    uint64_t gpu_address;
++  };
++  small_vector<CachedStaticSamplers, 8> static_sampler_cache_;
++
++  static bool StateCacheEnabled() {
++    static const bool enabled = env::getEnvVar("DXMT_D3D12_STATE_CACHE") != "0";
++    return enabled;
++  }
++
+   /* ProtonMac: TBDR pass optimizations (discard actions, RTV dedup, fragment-only fence pipelining) */
+   bool next_render_needs_vertex_wait_ = true;
+   bool next_render_had_barrier_ = false;
+@@ -532,6 +550,11 @@ public:
+     index_offset = 0;
+ 
+     dirty_state_.clrAll();
++    dirty_dxil_graphics_heaps_ = false;
++    dirty_dxil_compute_heaps_ = false;
++    memset(bound_dxil_render_buf_, 0, sizeof(bound_dxil_render_buf_));
++    memset(bound_dxil_compute_buf_, 0, sizeof(bound_dxil_compute_buf_));
++    static_sampler_cache_.clear();
+     next_render_needs_vertex_wait_ = true;
+     next_render_had_barrier_ = false;
+     last_render_ = nullptr;
+@@ -714,6 +737,7 @@ public:
+       return E_FAIL;
+     FlushPendingClears();
+     pending_discards_.clear();
++    static_sampler_cache_.clear();
+     ClearRenderPassHints();
+     return allocator_->EndRecord(&encoder_count);
+   };
+@@ -976,6 +1000,8 @@ public:
+       dirty_state_.set(DirtyState::Viewport, DirtyState::ScissorRect);
+       dirty_state_.set(DirtyState::BlendFactor, DirtyState::StencilRef);
+       dirty_state_.set(DirtyState::GraphicsPipelineState);
++      dirty_dxil_graphics_heaps_ = true;
++      memset(bound_dxil_render_buf_, 0, sizeof(bound_dxil_render_buf_));
+       bound_pipeline_kind_ = 0;
+       bound_mesh_pso_ = 0;
+     }
+@@ -1039,25 +1065,38 @@ public:
+         bool dxil = pso_graphics_->IsDXIL;
+         auto Offset = dxil ? EncodeRootArgumentDXIL(rootsig_graphics_.ptr(), rootarg_graphics_staging_)
+                            : EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_);
+-        for (unsigned stage = 0; dxil && stage < 2; stage++) {
+-          auto &b = pso_graphics_->DXILBindings[stage];
+-          for (unsigned i = 0; i < b.count; i++) {
+-            auto &cmd_heap = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+-            cmd_heap.type = stage ? WMTRenderCommandSetFragmentBuffer : WMTRenderCommandSetVertexBuffer;
+-            cmd_heap.buffer = DXILHeapBuffer(b.sampler_heap[i]);
+-            cmd_heap.offset = 0;
+-            cmd_heap.index = b.index[i];
+-          }
+-        }
++        if (dxil)
++          dirty_dxil_graphics_heaps_ = true;
+         EncodeGraphicsStageBuffer(mesh, allocator_->gpu_heap_buffer_, Offset, SM50_BINDING_INDEX_ROOT_ARGUMENTS);
+       }
+       dirty_state_.clr(DirtyState::GraphicsRootArguments);
+     }
+ 
++    if (dirty_dxil_graphics_heaps_ && !SkipResourceBinding && rootsig_graphics_ && pso_graphics_->IsDXIL) {
++      const bool dedup = StateCacheEnabled();
++      for (unsigned stage = 0; stage < 2; stage++) {
++        auto &b = pso_graphics_->DXILBindings[stage];
++        for (unsigned i = 0; i < b.count; i++) {
++          const obj_handle_t heap_buf = DXILHeapBuffer(b.sampler_heap[i]);
++          const uint32_t idx = b.index[i];
++          if (dedup && idx < 32 && bound_dxil_render_buf_[stage][idx] == heap_buf)
++            continue;
++          if (idx < 32)
++            bound_dxil_render_buf_[stage][idx] = heap_buf;
++          auto &cmd_heap = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++          cmd_heap.type = stage ? WMTRenderCommandSetFragmentBuffer : WMTRenderCommandSetVertexBuffer;
++          cmd_heap.buffer = heap_buf;
++          cmd_heap.offset = 0;
++          cmd_heap.index = idx;
++        }
++      }
++      dirty_dxil_graphics_heaps_ = false;
++    }
++
+     if (dirty_state_.test(DirtyState::GraphicsRootSignature) && !SkipResourceBinding) {
+-      if (rootsig_graphics_) {
+-        auto Offset = EncodeStaticSamplers(rootsig_graphics_.ptr());
+-        EncodeGraphicsStageBuffer(mesh, allocator_->gpu_heap_buffer_, Offset, SM50_BINDING_INDEX_STATIC_SAMPLERS);
++      if (rootsig_graphics_ && rootsig_graphics_->NumStaticSamplers > 0) {
++        auto [Buf, Offset, Addr] = EncodeStaticSamplers(rootsig_graphics_.ptr());
++        EncodeGraphicsStageBuffer(mesh, Buf, Offset, SM50_BINDING_INDEX_STATIC_SAMPLERS);
+       }
+       dirty_state_.clr(DirtyState::GraphicsRootSignature);
+     }
+@@ -1357,12 +1396,24 @@ public:
+         Heaps[Bindings.index[i]] = Bindings.sampler_heap[i] ? dxil_sampler_heap_va_ : dxil_resource_heap_va_;
+   }
+ 
+-  uint64_t
++  std::tuple<obj_handle_t, uint64_t, uint64_t>
+   EncodeStaticSamplers(MTLD3D12RootSignature *pRootSig) {
++    if (!pRootSig || pRootSig->NumStaticSamplers == 0)
++      return {0, 0, 0};
++    if (StateCacheEnabled()) {
++      for (const auto &entry : static_sampler_cache_) {
++        if (entry.sig.ptr() == pRootSig)
++          return {entry.buffer, entry.offset, entry.gpu_address};
++      }
++    }
+     auto static_sampler_encode_size = sizeof(uint64_t) * pRootSig->NumStaticSamplers * 4;
+     auto [Ptr, Offset] = allocator_->AllocateGPUHeap(static_sampler_encode_size, 64);
+     memcpy(Ptr, pRootSig->EncodedStaticSamplers, static_sampler_encode_size);
+-    return Offset;
++    const obj_handle_t buf = allocator_->gpu_heap_buffer_.handle;
++    const uint64_t addr = allocator_->gpu_heap_buffer_address_ + Offset;
++    if (StateCacheEnabled())
++      static_sampler_cache_.push_back({pRootSig, buf, Offset, addr});
++    return {buf, Offset, addr};
+   }
+ 
+   bool
+@@ -1378,6 +1429,8 @@ public:
+       compute_dispatch_since_barrier_ = false;
+       dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
+       dirty_state_.set(DirtyState::ComputePipelineState);
++      dirty_dxil_compute_heaps_ = true;
++      memset(bound_dxil_compute_buf_, 0, sizeof(bound_dxil_compute_buf_));
+     }
+ 
+     if (!pso_compute_)
+@@ -1401,24 +1454,37 @@ public:
+         cmd_argbuf.buffer = allocator_->gpu_heap_buffer_;
+         cmd_argbuf.offset = Offset;
+         cmd_argbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+-        auto &b = pso_compute_->DXILBindings[0];
+-        for (unsigned i = 0; dxil && i < b.count; i++) {
+-          auto &cmd_heap = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+-          cmd_heap.type = WMTComputeCommandSetBuffer;
+-          cmd_heap.buffer = DXILHeapBuffer(b.sampler_heap[i]);
+-          cmd_heap.offset = 0;
+-          cmd_heap.index = b.index[i];
+-        }
++        if (dxil)
++          dirty_dxil_compute_heaps_ = true;
+       }
+       dirty_state_.clr(DirtyState::ComputeRootArguments);
+     }
+ 
++    if (dirty_dxil_compute_heaps_ && !SkipResourceBinding && rootsig_compute_ && pso_compute_->IsDXIL) {
++      const bool dedup = StateCacheEnabled();
++      auto &b = pso_compute_->DXILBindings[0];
++      for (unsigned i = 0; i < b.count; i++) {
++        const obj_handle_t heap_buf = DXILHeapBuffer(b.sampler_heap[i]);
++        const uint32_t idx = b.index[i];
++        if (dedup && idx < 32 && bound_dxil_compute_buf_[idx] == heap_buf)
++          continue;
++        if (idx < 32)
++          bound_dxil_compute_buf_[idx] = heap_buf;
++        auto &cmd_heap = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
++        cmd_heap.type = WMTComputeCommandSetBuffer;
++        cmd_heap.buffer = heap_buf;
++        cmd_heap.offset = 0;
++        cmd_heap.index = idx;
++      }
++      dirty_dxil_compute_heaps_ = false;
++    }
++
+     if (dirty_state_.test(DirtyState::ComputeRootSignature) && !SkipResourceBinding) {
+-      if (rootsig_compute_) {
+-        auto Offset = EncodeStaticSamplers(rootsig_compute_.ptr());
++      if (rootsig_compute_ && rootsig_compute_->NumStaticSamplers > 0) {
++        auto [Buf, Offset, Addr] = EncodeStaticSamplers(rootsig_compute_.ptr());
+         auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+         cmd_argbuf.type = WMTComputeCommandSetBuffer;
+-        cmd_argbuf.buffer = allocator_->gpu_heap_buffer_;
++        cmd_argbuf.buffer = Buf;
+         cmd_argbuf.offset = Offset;
+         cmd_argbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
+       }
+@@ -2149,6 +2215,9 @@ public:
+   RSSetViewports(UINT NumViewports, const D3D12_VIEWPORT *pViewports) {
+     if (NumViewports > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)
+       return;
++    if (StateCacheEnabled() && num_viewports == NumViewports &&
++        (NumViewports == 0 || memcmp(viewports, pViewports, sizeof(D3D12_VIEWPORT) * NumViewports) == 0))
++      return;
+     num_viewports = NumViewports;
+     for (auto i = 0u; i < NumViewports; i++) {
+       viewports[i] = pViewports[i];
+@@ -2160,6 +2229,9 @@ public:
+   RSSetScissorRects(UINT NumRects, const D3D12_RECT *rects) {
+     if (NumRects > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)
+       return;
++    if (StateCacheEnabled() && num_scissors == NumRects &&
++        (NumRects == 0 || memcmp(scissors, rects, sizeof(D3D12_RECT) * NumRects) == 0))
++      return;
+     num_scissors = NumRects;
+     for (auto i = 0u; i < NumRects; i++) {
+       scissors[i] = rects[i];
+@@ -2169,14 +2241,12 @@ public:
+ 
+   void STDMETHODCALLTYPE
+   OMSetBlendFactor(const FLOAT BlendFactors[4]) {
+-    if (BlendFactors) {
+-      memcpy(blend_factor_, BlendFactors, std::size(blend_factor_) * sizeof(blend_factor_[0]));
+-    } else {
+-      blend_factor_[0] = 1.0f;
+-      blend_factor_[1] = 1.0f;
+-      blend_factor_[2] = 1.0f;
+-      blend_factor_[3] = 1.0f;
+-    }
++    FLOAT next[4] = {1.0f, 1.0f, 1.0f, 1.0f};
++    if (BlendFactors)
++      memcpy(next, BlendFactors, sizeof(next));
++    if (StateCacheEnabled() && memcmp(blend_factor_, next, sizeof(next)) == 0)
++      return;
++    memcpy(blend_factor_, next, sizeof(next));
+     dirty_state_.set(DirtyState::BlendFactor);
+   };
+ 
+@@ -2203,21 +2273,38 @@ public:
+       auto compute_pso = static_cast<MTLD3D12ComputePipelineState *>(pPSO);
+       if (pso_compute_.ptr() == compute_pso)
+         return;
++      auto *prev_comp = pso_compute_.ptr();
++      const bool need_root_reupload = !StateCacheEnabled() || !prev_comp || prev_comp->IsDXIL != compute_pso->IsDXIL;
+       pso_compute_ = compute_pso;
+       pso_graphics_ = nullptr;
+       pso_graphics_null_reason_ = "a compute pipeline state replaced it";
+       dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
+-      dirty_state_.set(DirtyState::ComputeRootArguments);
++      if (need_root_reupload)
++        dirty_state_.set(DirtyState::ComputeRootArguments);
++      else if (compute_pso->IsDXIL)
++        dirty_dxil_compute_heaps_ = true;
+       return;
+     }
+ 
+     auto graphics_pso = static_cast<MTLD3D12GraphicsPipelineState *>(pPSO);
+     if (pso_graphics_.ptr() == graphics_pso)
+       return;
++    auto *prev_gfx = pso_graphics_.ptr();
++    const bool prev_mesh = prev_gfx && (prev_gfx->IsGeometry || prev_gfx->IsTessellation);
++    const bool new_mesh = graphics_pso->IsGeometry || graphics_pso->IsTessellation;
++    const bool need_vb = !StateCacheEnabled() || !prev_gfx || prev_gfx->slot_mask != graphics_pso->slot_mask ||
++                         prev_mesh != new_mesh;
++    const bool need_root = !StateCacheEnabled() || !prev_gfx || prev_gfx->IsDXIL != graphics_pso->IsDXIL ||
++                           prev_mesh != new_mesh;
+     pso_graphics_ = graphics_pso;
+     pso_compute_ = nullptr;
+-    dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState, DirtyState::VertexBuffer);
+-    dirty_state_.set(DirtyState::GraphicsRootArguments);
++    dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
++    if (need_vb)
++      dirty_state_.set(DirtyState::VertexBuffer);
++    if (need_root)
++      dirty_state_.set(DirtyState::GraphicsRootArguments);
++    else if (graphics_pso->IsDXIL)
++      dirty_dxil_graphics_heaps_ = true;
+   };
+ 
+   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
+@@ -2292,6 +2379,10 @@ public:
+   void STDMETHODCALLTYPE SetDescriptorHeaps(UINT HeapCount, ID3D12DescriptorHeap *const *Heaps) {
+     // DXBC pipelines encode the full descriptor table address in root arguments; DXIL pipelines
+     // need the heaps to turn table addresses into heap indices and to bind the heap buffers.
++    const obj_handle_t prev_res = dxil_resource_heap_;
++    const obj_handle_t prev_smp = dxil_sampler_heap_;
++    const uint64_t prev_res_va = dxil_resource_heap_va_;
++    const uint64_t prev_smp_va = dxil_sampler_heap_va_;
+     for (UINT i = 0; i < HeapCount; i++) {
+       if (!Heaps[i])
+         continue;
+@@ -2303,6 +2394,9 @@ public:
+         dxil_sampler_heap_ =
+             static_cast<MTLD3D12SamplerDescriptorHeap *>(Heaps[i])->GetShaderVisibleBuffer(&dxil_sampler_heap_va_);
+     }
++    if (StateCacheEnabled() && dxil_resource_heap_ == prev_res && dxil_sampler_heap_ == prev_smp &&
++        dxil_resource_heap_va_ == prev_res_va && dxil_sampler_heap_va_ == prev_smp_va)
++      return;
+     dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::GraphicsRootArguments);
+   };
+ 
+@@ -2337,7 +2431,10 @@ public:
+       return;
+     if (Index > rootsig_compute_->ParameterSlots)
+       return;
+-    rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = BaseDescriptor.ptr;
++    auto &slot = rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]];
++    if (StateCacheEnabled() && slot == BaseDescriptor.ptr)
++      return;
++    slot = BaseDescriptor.ptr;
+     dirty_state_.set(DirtyState::ComputeRootArguments);
+   };
+ 
+@@ -2347,7 +2444,10 @@ public:
+       return;
+     if (Index > rootsig_graphics_->ParameterSlots)
+       return;
+-    rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = BaseDescriptor.ptr;
++    auto &slot = rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]];
++    if (StateCacheEnabled() && slot == BaseDescriptor.ptr)
++      return;
++    slot = BaseDescriptor.ptr;
+     dirty_state_.set(DirtyState::GraphicsRootArguments);
+   };
+ 
+@@ -2357,6 +2457,8 @@ public:
+     if (Index > rootsig_compute_->ParameterSlots)
+       return;
+     auto dst = reinterpret_cast<uint32_t *>(rootarg_compute_staging_ + rootsig_compute_->SlotQwordOffsets[Index]);
++    if (StateCacheEnabled() && dst[DstOffset] == Data)
++      return;
+     dst[DstOffset] = Data;
+     dirty_state_.set(DirtyState::ComputeRootArguments);
+   };
+@@ -2368,6 +2470,8 @@ public:
+     if (Index > rootsig_graphics_->ParameterSlots)
+       return;
+     auto dst = reinterpret_cast<uint32_t *>(rootarg_graphics_staging_ + rootsig_graphics_->SlotQwordOffsets[Index]);
++    if (StateCacheEnabled() && dst[DstOffset] == Data)
++      return;
+     dst[DstOffset] = Data;
+     dirty_state_.set(DirtyState::GraphicsRootArguments);
+   };
+@@ -2380,6 +2484,8 @@ public:
+       return;
+     auto src = reinterpret_cast<const uint32_t *>(pData);
+     auto dst = reinterpret_cast<uint32_t *>(rootarg_compute_staging_ + rootsig_compute_->SlotQwordOffsets[Index]);
++    if (StateCacheEnabled() && (ConstantCount == 0 || memcmp(dst + DstOffset, src, ConstantCount * sizeof(uint32_t)) == 0))
++      return;
+     for (unsigned i = 0; i < ConstantCount; i++) {
+       dst[i + DstOffset] = src[i];
+     }
+@@ -2394,6 +2500,8 @@ public:
+       return;
+     auto src = reinterpret_cast<const uint32_t *>(pData);
+     auto dst = reinterpret_cast<uint32_t *>(rootarg_graphics_staging_ + rootsig_graphics_->SlotQwordOffsets[Index]);
++    if (StateCacheEnabled() && (ConstantCount == 0 || memcmp(dst + DstOffset, src, ConstantCount * sizeof(uint32_t)) == 0))
++      return;
+     for (unsigned i = 0; i < ConstantCount; i++) {
+       dst[i + DstOffset] = src[i];
+     }
+@@ -2405,7 +2513,10 @@ public:
+       return;
+     if (Index > rootsig_compute_->ParameterSlots)
+       return;
+-    rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA;
++    auto &slot = rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]];
++    if (StateCacheEnabled() && slot == VA)
++      return;
++    slot = VA;
+     dirty_state_.set(DirtyState::ComputeRootArguments);
+   };
+ 
+@@ -2415,7 +2526,10 @@ public:
+       return;
+     if (Index > rootsig_graphics_->ParameterSlots)
+       return;
+-    rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA;
++    auto &slot = rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]];
++    if (StateCacheEnabled() && slot == VA)
++      return;
++    slot = VA;
+     dirty_state_.set(DirtyState::GraphicsRootArguments);
+   };
+ 
+@@ -2424,7 +2538,10 @@ public:
+       return;
+     if (Index > rootsig_compute_->ParameterSlots)
+       return;
+-    rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA;
++    auto &slot = rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]];
++    if (StateCacheEnabled() && slot == VA)
++      return;
++    slot = VA;
+     dirty_state_.set(DirtyState::ComputeRootArguments);
+   };
+ 
+@@ -2434,7 +2551,10 @@ public:
+       return;
+     if (Index > rootsig_graphics_->ParameterSlots)
+       return;
+-    rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA;
++    auto &slot = rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]];
++    if (StateCacheEnabled() && slot == VA)
++      return;
++    slot = VA;
+     dirty_state_.set(DirtyState::GraphicsRootArguments);
+   };
+ 
+@@ -2443,7 +2563,10 @@ public:
+       return;
+     if (Index > rootsig_compute_->ParameterSlots)
+       return;
+-    rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA;
++    auto &slot = rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]];
++    if (StateCacheEnabled() && slot == VA)
++      return;
++    slot = VA;
+     dirty_state_.set(DirtyState::ComputeRootArguments);
+   };
+ 
+@@ -2453,7 +2576,10 @@ public:
+       return;
+     if (Index > rootsig_graphics_->ParameterSlots)
+       return;
+-    rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA;
++    auto &slot = rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]];
++    if (StateCacheEnabled() && slot == VA)
++      return;
++    slot = VA;
+     dirty_state_.set(DirtyState::GraphicsRootArguments);
+   };
+ 
+@@ -2474,13 +2600,19 @@ public:
+ 
+   void STDMETHODCALLTYPE
+   IASetVertexBuffers(UINT StartSlot, UINT Count, const D3D12_VERTEX_BUFFER_VIEW *Views) {
+-    if (!Views)
++    if (!Views || !Count)
+       return;
+-    
++    bool changed = !StateCacheEnabled();
+     for (unsigned Slot = StartSlot; Slot < StartSlot + Count; Slot++) {
+-      vertex_buffers_[Slot] = Views[Slot - StartSlot];
+-    }
+-    dirty_state_.set(DirtyState::VertexBuffer);
++      const auto &v = Views[Slot - StartSlot];
++      auto &cur = vertex_buffers_[Slot];
++      if (!changed && (cur.BufferLocation != v.BufferLocation || cur.SizeInBytes != v.SizeInBytes ||
++                       cur.StrideInBytes != v.StrideInBytes))
++        changed = true;
++      cur = v;
++    }
++    if (changed)
++      dirty_state_.set(DirtyState::VertexBuffer);
+   };
+ 
+   void STDMETHODCALLTYPE SOSetTargets(UINT StartSlot, UINT Count, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *Views) {
+@@ -2845,8 +2977,7 @@ public:
+           cmd->rootsig_qwords_stride = rootsig_compute_->UploadQwords;
+         }
+         cmd->rootsig_qwords += allocator_->gpu_heap_buffer_address_;
+-        cmd->static_samplers = EncodeStaticSamplers(rootsig_compute_.ptr());
+-        cmd->static_samplers += allocator_->gpu_heap_buffer_address_;
++        cmd->static_samplers = std::get<2>(EncodeStaticSamplers(rootsig_compute_.ptr()));
+       }
+ 
+       return;
+@@ -2895,8 +3026,7 @@ public:
+       cmd->rootsig_qwords_stride = rootsig_graphics_->UploadQwords;
+     }
+     cmd->rootsig_qwords += allocator_->gpu_heap_buffer_address_;
+-    cmd->static_samplers = EncodeStaticSamplers(rootsig_graphics_.ptr());
+-    cmd->static_samplers += allocator_->gpu_heap_buffer_address_;
++    cmd->static_samplers = std::get<2>(EncodeStaticSamplers(rootsig_graphics_.ptr()));
+     auto [VBOffset, VBStride] = PopulateVertexBufferTable(MaxCommandCount);
+     cmd->vertex_buffer = allocator_->gpu_heap_buffer_address_ + VBOffset;
+     cmd->vertex_argbuf_stride = VBStride;
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 7adb75e..8abc15f 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -212,7 +212,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+ 
+   bool advertise_numa_ = false;
+ 
+-  dxmt::mutex residency_lock_;
++  dxmt::shared_mutex residency_lock_;
+   WMT::Reference<WMT::ResidencySet> residency_set_;
+   std::map<uint64_t, BufferAllocation *> interval_map_;
+ 
+@@ -1605,7 +1605,7 @@ public:
+ 
+   HRESULT
+   RegisterResidency(WMT::Allocation allocation) {
+-    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    std::unique_lock<dxmt::shared_mutex> lock(residency_lock_);
+     residency_set_.addAllocations(&allocation, 1);
+     residency_set_.commit();
+     return S_OK;
+@@ -1613,7 +1613,7 @@ public:
+ 
+   HRESULT
+   UnregisterResidency(WMT::Allocation allocation) {
+-    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    std::unique_lock<dxmt::shared_mutex> lock(residency_lock_);
+     residency_set_.removeAllocations(&allocation, 1);
+     residency_set_.commit();
+     return S_OK;
+@@ -1621,7 +1621,7 @@ public:
+ 
+   HRESULT
+   RegisterResidencyAndVA(BufferAllocation *allocation) {
+-    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    std::unique_lock<dxmt::shared_mutex> lock(residency_lock_);
+     interval_map_.emplace(allocation->gpuAddress(), allocation);
+     if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
+       return S_OK;
+@@ -1633,7 +1633,7 @@ public:
+ 
+   HRESULT
+   UnregisterResidencyAndVA(BufferAllocation *allocation) {
+-    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    std::unique_lock<dxmt::shared_mutex> lock(residency_lock_);
+     interval_map_.erase(allocation->gpuAddress());
+     if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
+       return S_OK;
+@@ -1645,7 +1645,7 @@ public:
+ 
+   BufferAllocation *
+   LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) {
+-    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    std::shared_lock<dxmt::shared_mutex> lock(residency_lock_);
+     auto iter = interval_map_.upper_bound(VA);
+     if (iter == interval_map_.begin()) {
+       *pOffset = 0;
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index b990f0b..40ef5ad 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -808,6 +808,19 @@ ArgumentEncodingContext::sampleTimestamp(Rc<TimestampQuery> &&query) {
+   endPass();
+ }
+ 
++static WMTBarrierScope
++ToWMTBarrierScope(uint64_t scope_bits) {
++  static const bool scoped_barriers = env::getEnvVar("DXMT_D3D11_SCOPED_BARRIERS") != "0";
++  if (!scoped_barriers || !scope_bits)
++    return (WMTBarrierScope)(WMTBarrierScopeBuffers | WMTBarrierScopeTextures);
++  uint32_t out = 0;
++  if (scope_bits & kBarrierScopeBuffer)
++    out |= WMTBarrierScopeBuffers;
++  if (scope_bits & kBarrierScopeTexture)
++    out |= WMTBarrierScopeTextures;
++  return (WMTBarrierScope)out;
++}
++
+ void
+ ArgumentEncodingContext::resolveComputePassBarrier() {
+   assert(encoder_current);
+@@ -816,8 +829,9 @@ ArgumentEncodingContext::resolveComputePassBarrier() {
+   if (barrier_state.barrierSet & ~intrapass_barrier_control_bits_) {
+     auto &cmd = encodeComputeCommand<wmtcmd_compute_memory_barrier>();
+     cmd.type = WMTComputeCommandMemoryBarrier;
+-    cmd.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
++    cmd.scope = ToWMTBarrierScope(barrier_state.barrierScope);
+     barrier_state.barrierSet = 0;
++    barrier_state.barrierScope = 0;
+   }
+ }
+ 
+@@ -833,28 +847,34 @@ ArgumentEncodingContext::resolveRenderPassBarrier() {
+     barrier_state.barrierPreRasterSet = 0;
+     barrier_state.barrierFragmentAfterPreRasterSet = 0;
+     barrier_state.barrierPreRasterAfterFragmentSet = 0;
++    barrier_state.barrierScope = 0;
++    barrier_state.barrierPreRasterScope = 0;
++    barrier_state.barrierFragmentAfterPreRasterScope = 0;
+     return;
+   }
+   // Individual barriers
+   if (barrier_state.barrierSet & ~intrapass_barrier_control_bits_) {
+     tile_barrier_cmd.dispatch();
+     barrier_state.barrierSet = 0;
++    barrier_state.barrierScope = 0;
+   }
+   if (barrier_state.barrierPreRasterSet & ~intrapass_barrier_control_bits_) {
+     auto &cmd = encodeRenderCommand<wmtcmd_render_memory_barrier>();
+     cmd.type = WMTRenderCommandMemoryBarrier;
+-    cmd.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
++    cmd.scope = ToWMTBarrierScope(barrier_state.barrierPreRasterScope);
+     cmd.stages_before = WMTRenderStagePreRaster;
+     cmd.stages_after = WMTRenderStagePreRaster;
+     barrier_state.barrierPreRasterSet = 0;
++    barrier_state.barrierPreRasterScope = 0;
+   }
+   if (barrier_state.barrierFragmentAfterPreRasterSet & ~intrapass_barrier_control_bits_) {
+     auto &cmd = encodeRenderCommand<wmtcmd_render_memory_barrier>();
+     cmd.type = WMTRenderCommandMemoryBarrier;
+-    cmd.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
++    cmd.scope = ToWMTBarrierScope(barrier_state.barrierFragmentAfterPreRasterScope);
+     cmd.stages_before = WMTRenderStageFragment;
+     cmd.stages_after = WMTRenderStagePreRaster;
+     barrier_state.barrierFragmentAfterPreRasterSet = 0;
++    barrier_state.barrierFragmentAfterPreRasterScope = 0;
+   }
+ }
+ 
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index 0f64fca..829ee96 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -340,17 +340,17 @@ struct AllocatedTempBufferSlice {
+ class ArgumentEncodingContext {
+   friend struct SimpleCommandContext<ArgumentEncodingContext>;
+ private:
+-  template <PipelineStage stage> void track(GenericAccessTracker &tracker, int flags);
++  template <PipelineStage stage> void track(GenericAccessTracker &tracker, int flags, uint8_t scope = kBarrierScopeAll);
+ 
+ public:
+   template <PipelineStage stage>
+   void
+-  trackBuffer(BufferAllocation *allocation, int flags) {
++  trackBuffer(BufferAllocation *allocation, int flags, uint8_t scope = kBarrierScopeBuffer) {
+     retainAllocation(allocation);
+     if (allocation->flags().test(BufferAllocationFlag::GpuReadonly))
+       return;
+     auto &tracker = allocation->fenceTrackers[allocation->currentSuballocation()];
+-    track<stage>(tracker, flags);
++    track<stage>(tracker, flags, scope);
+   }
+ 
+ public:
+@@ -358,7 +358,7 @@ public:
+   std::pair<BufferAllocation *, uint64_t>
+   access(Rc<Buffer> const &buffer, unsigned offset, unsigned length, int flags) {
+     auto allocation = buffer->current();
+-    trackBuffer<stage>(allocation, flags);
++    trackBuffer<stage>(allocation, flags, kBarrierScopeBuffer);
+     return {allocation, allocation->currentSuballocationOffset()};
+   }
+ 
+@@ -366,7 +366,7 @@ public:
+   std::pair<BufferView const &, uint32_t>
+   access(Rc<Buffer> const &buffer, uint64_t viewId, int flags) {
+     auto allocation = buffer->current();
+-    trackBuffer<stage>(allocation, flags);
++    trackBuffer<stage>(allocation, flags, kBarrierScopeAll);
+     auto &view = buffer->view_(viewId, allocation);
+     return {view, allocation->currentSuballocationOffset(view.suballocation_texel)};
+   }
+@@ -379,10 +379,10 @@ public:
+     retainAllocation(allocation);
+     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
+       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
+-        track<stage>(allocation->fenceTrackers[0], flags);
++        track<stage>(allocation->fenceTrackers[0], flags, kBarrierScopeTexture);
+       } else {
+         auto &tracker = allocation->fenceTrackers[slice * allocation->descriptor->miplevelCount() + level];
+-        track<stage>(tracker, flags);
++        track<stage>(tracker, flags, kBarrierScopeTexture);
+       }
+     }
+     return allocation->texture();
+@@ -398,13 +398,13 @@ public:
+     auto &view = texture->view(viewId, allocation);
+     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
+       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
+-        track<stage>(allocation->fenceTrackers[0], flags);
++        track<stage>(allocation->fenceTrackers[0], flags, kBarrierScopeTexture);
+       } else {
+         TextureViewKey view = viewId;
+         for (unsigned slice = view.array_start; slice < view.array_end; slice++) {
+           for (unsigned level = view.mip_start; level < view.mip_end; level++) {
+             auto &tracker = allocation->fenceTrackers[slice * view.mip_count + level];
+-            track<stage>(tracker, flags);
++            track<stage>(tracker, flags, kBarrierScopeTexture);
+           }
+         }
+       }
+@@ -1061,42 +1061,42 @@ ArgumentEncodingContext::bindOutputTexture<PipelineStage::Pixel>(
+ 
+ template <PipelineStage stage>
+ inline void
+-ArgumentEncodingContext::track(GenericAccessTracker &tracker, int flags) {
++ArgumentEncodingContext::track(GenericAccessTracker &tracker, int flags, uint8_t scope) {
+   auto current_encoder = currentRenderEncoder();
+   auto id = current_encoder->encoder_id_vertex;
+   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
+   if (flags & ResourceAccess::Write)
+     tracker.accessExclusivePreRaster(
+-        id, current_encoder->fence_wait_vertex, barrier_state, flags & ResourceAccess::UAV
++        id, current_encoder->fence_wait_vertex, barrier_state, flags & ResourceAccess::UAV, scope
+     );
+   else
+-    tracker.accessSharedPreRaster(id, current_encoder->fence_wait_vertex, barrier_state);
++    tracker.accessSharedPreRaster(id, current_encoder->fence_wait_vertex, barrier_state, scope);
+ }
+ 
+ template <>
+ inline void
+-ArgumentEncodingContext::track<PipelineStage::Compute>(GenericAccessTracker &tracker, int flags) {
++ArgumentEncodingContext::track<PipelineStage::Compute>(GenericAccessTracker &tracker, int flags, uint8_t scope) {
+   auto current_encoder = currentEncoder();
+   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
+   if (flags & ResourceAccess::Write)
+     tracker.accessExclusive(
+-        currentEncoderId(), current_encoder->fence_wait, barrier_state, flags & ResourceAccess::UAV
++        currentEncoderId(), current_encoder->fence_wait, barrier_state, flags & ResourceAccess::UAV, scope
+     );
+   else
+-    tracker.accessShared(currentEncoderId(), current_encoder->fence_wait, barrier_state);
++    tracker.accessShared(currentEncoderId(), current_encoder->fence_wait, barrier_state, scope);
+ }
+ 
+ template <>
+ inline void
+-ArgumentEncodingContext::track<PipelineStage::Pixel>(GenericAccessTracker &tracker, int flags) {
++ArgumentEncodingContext::track<PipelineStage::Pixel>(GenericAccessTracker &tracker, int flags, uint8_t scope) {
+   auto current_encoder = currentRenderEncoder();
+   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
+   if (flags & ResourceAccess::Write)
+     tracker.accessExclusiveFragment(
+-        currentEncoderId(), current_encoder->fence_wait, barrier_state, flags & ResourceAccess::UAV
++        currentEncoderId(), current_encoder->fence_wait, barrier_state, flags & ResourceAccess::UAV, scope
+     );
+   else
+-    tracker.accessSharedFragment(currentEncoderId(), current_encoder->fence_wait, barrier_state);
++    tracker.accessSharedFragment(currentEncoderId(), current_encoder->fence_wait, barrier_state, scope);
+   return;
+ }
+ 
+diff --git a/src/dxmt/dxmt_deptrack.cpp b/src/dxmt/dxmt_deptrack.cpp
+index 2947f3e..7d90bda 100644
+--- a/src/dxmt/dxmt_deptrack.cpp
++++ b/src/dxmt/dxmt_deptrack.cpp
+@@ -4,12 +4,15 @@
+ namespace dxmt {
+ 
+ void
+-GenericAccessTracker::accessShared(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state) {
++GenericAccessTracker::accessShared(
++    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, uint8_t scope
++) {
+   if (exclusive_ == id) {
+     if (isShared)
+       return;
+     isShared = 1;
+     barrier_state.barrierSet |= kBarrierTypeRW;
++    barrier_state.barrierScope |= scope;
+     return;
+   }
+   assert(exclusive_ < id);
+@@ -23,15 +26,17 @@ GenericAccessTracker::accessShared(EncoderId id, FenceSet &wait_fences, EncoderB
+ 
+ void
+ GenericAccessTracker::accessExclusive(
+-    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav
++    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav, uint8_t scope
+ ) {
+   isShared = 0;
+   if (exclusive_ == id) {
+     barrier_state.barrierSet |= (1 << uav);
++    barrier_state.barrierScope |= scope;
+     return;
+   }
+   if (shared_.isLastAccess(id)) {
+     barrier_state.barrierSet |= kBarrierTypeRW;
++    barrier_state.barrierScope |= scope;
+   }
+   shared_.enumerate(id, [&](EncoderId id) { wait_fences.set(id); });
+   shared_.clear();
+@@ -41,14 +46,17 @@ GenericAccessTracker::accessExclusive(
+ }
+ 
+ void
+-GenericAccessTracker::accessSharedPreRaster(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state) {
++GenericAccessTracker::accessSharedPreRaster(
++    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, uint8_t scope
++) {
+   if (exclusive_ == id + 1) {
+     if (isSharedPreRaster)
+       return;
+     isSharedPreRaster = 1;
+-    if (lastWriteFromPreRaster)
++    if (lastWriteFromPreRaster) {
+       barrier_state.barrierPreRasterSet |= kBarrierTypeRW;
+-    else
++      barrier_state.barrierPreRasterScope |= scope;
++    } else
+       barrier_state.barrierPreRasterAfterFragmentSet |= kBarrierTypeRW;
+     return;
+   }
+@@ -57,6 +65,7 @@ GenericAccessTracker::accessSharedPreRaster(EncoderId id, FenceSet &wait_fences,
+       return;
+     isSharedPreRaster = 1;
+     barrier_state.barrierPreRasterSet |= kBarrierTypeRW;
++    barrier_state.barrierPreRasterScope |= scope;
+     return;
+   }
+   assert(exclusive_ < id);
+@@ -80,7 +89,7 @@ GenericAccessTracker::accessSharedPreRaster(EncoderId id, FenceSet &wait_fences,
+ 
+ void
+ GenericAccessTracker::accessExclusivePreRaster(
+-    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav
++    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav, uint8_t scope
+ ) {
+   auto last_exclusive = exclusive_;
+   exclusive_ = id;
+@@ -89,15 +98,17 @@ GenericAccessTracker::accessExclusivePreRaster(
+     auto last = lastWriteFromPreRaster;
+     lastWriteFromPreRaster = 1;
+     if (!isShared && !isSharedPreRaster) {
+-      if (last)
++      if (last) {
+         barrier_state.barrierPreRasterSet |= (1 << uav);
+-      else
++        barrier_state.barrierPreRasterScope |= scope;
++      } else
+         barrier_state.barrierPreRasterAfterFragmentSet |= (1 << uav);
+       return;
+     }
+     if (isSharedPreRaster) {
+       isSharedPreRaster = 0;
+       barrier_state.barrierPreRasterSet |= kBarrierTypeRW;
++      barrier_state.barrierPreRasterScope |= scope;
+     }
+     if (isShared) {
+       isShared = 0;
+@@ -108,10 +119,12 @@ GenericAccessTracker::accessExclusivePreRaster(
+   if (last_exclusive == id) {
+     if (!isShared && !isSharedPreRaster) {
+       barrier_state.barrierPreRasterSet |= (1 << uav);
++      barrier_state.barrierPreRasterScope |= scope;
+     }
+     if (isSharedPreRaster) {
+       isSharedPreRaster = 0;
+       barrier_state.barrierPreRasterSet |= kBarrierTypeRW;
++      barrier_state.barrierPreRasterScope |= scope;
+     }
+     if (isShared) {
+       isShared = 0;
+@@ -127,6 +140,7 @@ GenericAccessTracker::accessExclusivePreRaster(
+     if (isSharedPreRaster) {
+       isSharedPreRaster = 0;
+       barrier_state.barrierPreRasterSet |= kBarrierTypeRW;
++      barrier_state.barrierPreRasterScope |= scope;
+     }
+     if (isShared) {
+       isShared = 0;
+@@ -141,17 +155,22 @@ GenericAccessTracker::accessExclusivePreRaster(
+ }
+ 
+ void
+-GenericAccessTracker::accessSharedFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state) {
++GenericAccessTracker::accessSharedFragment(
++    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, uint8_t scope
++) {
+   if (exclusive_ == id) {
+     if (isShared)
+       return;
+     isShared = 1;
+     if (isSharedPreRaster)
+       return; // IMPLICIT BARRIER
+-    if (lastWriteFromPreRaster)
++    if (lastWriteFromPreRaster) {
+       barrier_state.barrierFragmentAfterPreRasterSet |= kBarrierTypeRW;
+-    else
++      barrier_state.barrierFragmentAfterPreRasterScope |= scope;
++    } else {
+       barrier_state.barrierSet |= kBarrierTypeRW;
++      barrier_state.barrierScope |= scope;
++    }
+     return;
+   }
+   if (exclusive_ == id - 1) {
+@@ -161,6 +180,7 @@ GenericAccessTracker::accessSharedFragment(EncoderId id, FenceSet &wait_fences,
+     if (isSharedPreRaster)
+       return; // IMPLICIT BARRIER
+     barrier_state.barrierFragmentAfterPreRasterSet |= kBarrierTypeRW;
++    barrier_state.barrierFragmentAfterPreRasterScope |= scope;
+     return;
+   }
+   assert(exclusive_ < id - 1);
+@@ -177,7 +197,7 @@ GenericAccessTracker::accessSharedFragment(EncoderId id, FenceSet &wait_fences,
+ 
+ void
+ GenericAccessTracker::accessExclusiveFragment(
+-    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav
++    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav, uint8_t scope
+ ) {
+   auto last_exclusive = exclusive_;
+   exclusive_ = id;
+@@ -185,19 +205,24 @@ GenericAccessTracker::accessExclusiveFragment(
+     auto last = lastWriteFromPreRaster;
+     lastWriteFromPreRaster = 0;
+     if (!isShared && !isSharedPreRaster) {
+-      if (last)
++      if (last) {
+         barrier_state.barrierFragmentAfterPreRasterSet |= (1 << uav);
+-      else
++        barrier_state.barrierFragmentAfterPreRasterScope |= scope;
++      } else {
+         barrier_state.barrierSet |= (1 << uav);
++        barrier_state.barrierScope |= scope;
++      }
+       return;
+     }
+     if (isSharedPreRaster) {
+       isSharedPreRaster = 0;
+       barrier_state.barrierFragmentAfterPreRasterSet |= kBarrierTypeRW;
++      barrier_state.barrierFragmentAfterPreRasterScope |= scope;
+     }
+     if (isShared) {
+       isShared = 0;
+       barrier_state.barrierSet |= kBarrierTypeRW;
++      barrier_state.barrierScope |= scope;
+     }
+     return;
+   }
+@@ -205,15 +230,18 @@ GenericAccessTracker::accessExclusiveFragment(
+   if (last_exclusive == id - 1) {
+     if (!isShared && !isSharedPreRaster) {
+       barrier_state.barrierFragmentAfterPreRasterSet |= (1 << uav);
++      barrier_state.barrierFragmentAfterPreRasterScope |= scope;
+       return;
+     }
+     if (isSharedPreRaster) {
+       isSharedPreRaster = 0;
+       barrier_state.barrierFragmentAfterPreRasterSet |= kBarrierTypeRW;
++      barrier_state.barrierFragmentAfterPreRasterScope |= scope;
+     }
+     if (isShared) {
+       isShared = 0;
+       barrier_state.barrierSet |= kBarrierTypeRW;
++      barrier_state.barrierScope |= scope;
+     }
+     return;
+   }
+@@ -224,10 +252,12 @@ GenericAccessTracker::accessExclusiveFragment(
+     if (isSharedPreRaster) {
+       isSharedPreRaster = 0;
+       barrier_state.barrierFragmentAfterPreRasterSet |= kBarrierTypeRW;
++      barrier_state.barrierFragmentAfterPreRasterScope |= scope;
+     }
+     if (isShared) {
+       isShared = 0;
+       barrier_state.barrierSet |= kBarrierTypeRW;
++      barrier_state.barrierScope |= scope;
+     }
+     shared_.clear();
+     return;
+diff --git a/src/dxmt/dxmt_deptrack.hpp b/src/dxmt/dxmt_deptrack.hpp
+index de3e0b1..7cd85f5 100644
+--- a/src/dxmt/dxmt_deptrack.hpp
++++ b/src/dxmt/dxmt_deptrack.hpp
+@@ -257,23 +257,30 @@ private:
+ constexpr auto kBarrierTypeRW = 1 << 0;
+ constexpr auto kBarrierTypeWaW = 1 << 1;
+ 
++constexpr uint8_t kBarrierScopeBuffer  = 1 << 0;
++constexpr uint8_t kBarrierScopeTexture = 1 << 1;
++constexpr uint8_t kBarrierScopeAll     = kBarrierScopeBuffer | kBarrierScopeTexture;
++
+ struct EncoderBarrierState {
+-  uint64_t barrierSet                       : 2 = 0;
+-  uint64_t barrierPreRasterSet              : 2 = 0;
+-  uint64_t barrierFragmentAfterPreRasterSet : 2 = 0;
+-  uint64_t barrierPreRasterAfterFragmentSet : 2 = 0;
+-  uint64_t reserved                         : 56;
++  uint64_t barrierSet                         : 2 = 0;
++  uint64_t barrierPreRasterSet                : 2 = 0;
++  uint64_t barrierFragmentAfterPreRasterSet   : 2 = 0;
++  uint64_t barrierPreRasterAfterFragmentSet   : 2 = 0;
++  uint64_t barrierScope                       : 2 = 0;
++  uint64_t barrierPreRasterScope              : 2 = 0;
++  uint64_t barrierFragmentAfterPreRasterScope : 2 = 0;
++  uint64_t reserved                           : 50;
+ };
+ 
+ class GenericAccessTracker {
+ public:
+-  void accessShared(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state);
+-  void accessExclusive(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav);
++  void accessShared(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, uint8_t scope = kBarrierScopeAll);
++  void accessExclusive(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav, uint8_t scope = kBarrierScopeAll);
+ 
+-  void accessSharedPreRaster(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state);
+-  void accessExclusivePreRaster(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav);
+-  void accessSharedFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state);
+-  void accessExclusiveFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav);
++  void accessSharedPreRaster(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, uint8_t scope = kBarrierScopeAll);
++  void accessExclusivePreRaster(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav, uint8_t scope = kBarrierScopeAll);
++  void accessSharedFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, uint8_t scope = kBarrierScopeAll);
++  void accessExclusiveFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav, uint8_t scope = kBarrierScopeAll);
+ 
+ private:
+   /**

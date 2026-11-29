@@ -1,0 +1,194 @@
+Subject: [PATCH] protonmac: flip WoW64 shadow aperture to linear geometry
+
+Use the C4 linear ABI geometry for the Steam games profile.
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index ca59310bc31baae07409dd3857c73d072e9e8fb1..ab1243ea7e018778330eafdf4b3630e2f761270b 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -781,12 +781,18 @@ static BOOL protonmac_shadow_overlaps_aperture( uintptr_t start, uintptr_t end )
+     return start < aperture_end && end > protonmac_shadow_aperture_base;
+ }
+ 
+-/* Shadow-aperture layout seam.  Layout V1 (sparse slot): each 4 KiB guest
+- * page owns a 16 KiB host slot,
+- *   host = aperture_base + ((guest >> 12) << 14) + (guest & 0xFFF).
+- * Every translated-address computation in this file must go through these
+- * helpers; never open-code the shifts.  A layout change edits only these
+- * bodies, nothing below them. */
++/* Shadow-aperture layout seam.  Layout V2 (linear): the aperture is a
++ * contiguous image of the low 4 GiB guest space,
++ *   host = aperture_base + guest.
++ * Four 4 KiB guest pages therefore share each 16 KiB Darwin host page, so
++ * every host protection decision is granule-wide -- see
++ * protonmac_shadow_protect_guest_pages, which discovers each granule from the
++ * page's real host address and needed no edit at the flip.  Only the low
++ * PM_SHADOW_IDENTITY_FLOOR_V1 bytes of the PM_SHADOW_APERTURE_SIZE_V1
++ * reservation are populated (D1); the remainder stays PROT_NONE and has no
++ * guest preimage.  Every translated-address computation in this file must go
++ * through these helpers.  A layout change edits only these bodies, nothing
++ * below them. */
+ 
+ static inline uintptr_t protonmac_shadow_host_address( uint64_t guest_address )
+ {
+@@ -795,11 +801,21 @@ static inline uintptr_t protonmac_shadow_host_address( uint64_t guest_address )
+ }
+ 
+ /* Host bytes that govern page_count guest pages; FALSE on overflow.
+- * page_count == 0 is a valid empty span, as callers rely on today. */
++ * page_count == 0 is a valid empty span, as callers rely on today.
++ * LINEAR: host space IS guest space, so N guest pages need exactly N guest
++ * pages of contiguous host bytes.  Do NOT reintroduce a
++ * PM_SHADOW_HOST_SLOT_SIZE_V1 factor here.  That is the retired sparse
++ * inflation, and under this layout it overshoots the entry by 4x into its
++ * guest-space neighbours -- which the only bounds test below cannot detect,
++ * because that test is against the 16 GiB reservation of which 12 GiB is
++ * slack under D1.  Both the divisor and the multiplier move together:
++ * `n > SIZE_MAX / K` is the exact, tight precondition for `n * K` not to
++ * wrap, so changing only the multiply is unsound and changing only the
++ * divisor is needlessly strict. */
+ static inline BOOL protonmac_shadow_host_span( SIZE_T page_count, SIZE_T *host_size )
+ {
+-    if (page_count > ~(SIZE_T)0 / PM_SHADOW_HOST_SLOT_SIZE_V1) return FALSE;
+-    *host_size = page_count * PM_SHADOW_HOST_SLOT_SIZE_V1;
++    if (page_count > ~(SIZE_T)0 / PM_SHADOW_GUEST_PAGE_SIZE_V1) return FALSE;
++    *host_size = page_count * PM_SHADOW_GUEST_PAGE_SIZE_V1;
+     return TRUE;
+ }
+ 
+@@ -814,17 +830,29 @@ static inline SIZE_T protonmac_shadow_governed_size( SIZE_T size )
+ }
+ 
+ /* Reverse mapping for a pointer already known to sit inside the aperture.
+- * FALSE when it lands in slot padding or the span leaves its guest page. */
++ * The exact inverse of protonmac_shadow_host_address over the guest domain.
++ * FALSE in exactly two cases, and each caller turns that into its own
++ * fail-closed status -- UNMAPPED for protonmac_wow64_shadow_reverse_host,
++ * CONFLICT for protonmac_wow64_shadow_validate_native_pointer:
++ *   - the pointer is in the unpopulated remainder of the reservation.  Only
++ *     the low PM_SHADOW_IDENTITY_FLOOR_V1 bytes are guest space (D1 keeps the
++ *     reservation at 16 GiB).  This test is NEW, not renamed: under sparse the
++ *     >>14 <<12 compression made every in-aperture offset have a preimage.
++ *   - the span would leave its guest page.  That is lookup_guest_locked's
++ *     `available` invariant, and it is FEX_PROTONMAC_WOW64_SHADOW_CAP_
++ *     CROSS_PAGE_SPLIT_V1, retired from the required caps mask by this same
++ *     commit: admitting such a span would advertise something no consumer
++ *     implements. */
+ static inline BOOL protonmac_shadow_reverse_address( uint64_t host_address, uint64_t span_size,
+                                                      uint64_t *guest_address )
+ {
+     const uint64_t offset = host_address - protonmac_shadow_aperture_base;
+-    const uint64_t slot_offset = offset & (PM_SHADOW_HOST_SLOT_SIZE_V1 - 1);
++    const uint64_t page_offset = offset & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1);
+ 
+-    if (slot_offset >= PM_SHADOW_GUEST_PAGE_SIZE_V1 ||
+-        span_size > PM_SHADOW_GUEST_PAGE_SIZE_V1 - slot_offset)
++    if (offset >= PM_SHADOW_IDENTITY_FLOOR_V1 ||
++        span_size > PM_SHADOW_GUEST_PAGE_SIZE_V1 - page_offset)
+         return FALSE;
+-    *guest_address = ((offset >> 14) << 12) + slot_offset;
++    *guest_address = offset;
+     return TRUE;
+ }
+ 
+@@ -1138,7 +1166,7 @@ static void protonmac_shadow_init(void)
+ 
+     protonmac_shadow_provider.struct_size = sizeof(protonmac_shadow_provider);
+     protonmac_shadow_provider.abi_version = PM_SHADOW_ABI_VERSION_V1;
+-    protonmac_shadow_provider.flags = PM_SHADOW_PROVIDER_SPARSE_SLOT_APERTURE_V1 |
++    protonmac_shadow_provider.flags = PM_SHADOW_PROVIDER_LINEAR_APERTURE_V1 |
+                                       PM_SHADOW_PROVIDER_KUSER_ONLY_V1 |
+                                       PM_SHADOW_PROVIDER_RESERVED_HOST_RANGE_V1 |
+                                       PM_SHADOW_PROVIDER_HOST_CALLBACKS_ONLY_V1 |
+@@ -1167,7 +1195,7 @@ static void protonmac_shadow_init(void)
+        provider and the later complete quiescence/epoch ABI. */
+     protonmac_wow64_shadow_provider.struct_size = sizeof(protonmac_wow64_shadow_provider);
+     protonmac_wow64_shadow_provider.abi_version = PM_SHADOW_ABI_VERSION_V1;
+-    protonmac_wow64_shadow_provider.flags = PM_SHADOW_PROVIDER_SPARSE_SLOT_APERTURE_V1 |
++    protonmac_wow64_shadow_provider.flags = PM_SHADOW_PROVIDER_LINEAR_APERTURE_V1 |
+                                             PM_SHADOW_PROVIDER_RESERVED_HOST_RANGE_V1 |
+                                             PM_SHADOW_PROVIDER_HOST_CALLBACKS_ONLY_V1 |
+                                             PM_SHADOW_PROVIDER_FROZEN_BOOTSTRAP_V1 |
+@@ -1450,8 +1478,12 @@ static BOOL protonmac_wow64_guest_range_conflicts_locked( ULONG_PTR guest_base,
+ {
+     unsigned int i;
+ 
++    /* Linear: KUSER's mprotect covers its whole 16 KiB granule, so the overlap
++       model must too.  Cannot reject a legal allocation -- the only 64 KiB
++       aligned base inside the granule is KUSER's own, already rejected. */
+     if (protonmac_wow64_ranges_overlap( guest_base, size, PROTONMAC_KUSER_SHARED_DATA,
+-                                        PM_SHADOW_GUEST_PAGE_SIZE_V1 ))
++                                        protonmac_shadow_governed_size(
++                                            PM_SHADOW_GUEST_PAGE_SIZE_V1 ) ))
+         return TRUE;
+     for (i = 0; i < protonmac_wow64_shadow_object_count; ++i)
+         if (protonmac_wow64_ranges_overlap( guest_base, size,
+@@ -1474,7 +1506,8 @@ static BOOL protonmac_wow64_lowest_conflict_locked( ULONG_PTR guest_base, SIZE_T
+     unsigned int i;
+ 
+     if (protonmac_wow64_ranges_overlap( guest_base, size, PROTONMAC_KUSER_SHARED_DATA,
+-                                        PM_SHADOW_GUEST_PAGE_SIZE_V1 ))
++                                        protonmac_shadow_governed_size(
++                                            PM_SHADOW_GUEST_PAGE_SIZE_V1 ) ))
+         lowest = PROTONMAC_KUSER_SHARED_DATA;
+     for (i = 0; i < protonmac_wow64_shadow_object_count; ++i)
+     {
+@@ -4103,7 +4136,8 @@ static NTSTATUS protonmac_wow64_register_shadow_image_locked( struct file_view *
+         return status ? status : STATUS_CONFLICTING_ADDRESSES;
+     }
+ 
+-    page_count = view->size / PM_SHADOW_GUEST_PAGE_SIZE_V1;
++    page_count = protonmac_shadow_governed_size( view->size ) /
++                 PM_SHADOW_GUEST_PAGE_SIZE_V1;
+     if (!page_count || !protonmac_shadow_host_span( page_count, &host_size ))
+         return STATUS_NO_MEMORY;
+     host = protonmac_shadow_host_address( *guest_base );
+@@ -4789,6 +4823,24 @@ static NTSTATUS protonmac_wow64_verify_catalog_protection_locked( ULONG_PTR gues
+         if (lookup != PM_SHADOW_STATUS_OK_V1 ||
+             host != protonmac_shadow_host_address( guest_base + offset ))
+             return STATUS_INVALID_DEVICE_STATE;
++        /* C4 gate item 7: protonmac_shadow_reverse_address must be the exact
++           inverse of protonmac_shadow_host_address over every catalogued
++           guest byte.  Probe the page base, base+1 and the page's last byte:
++           entry sizes are 4 KiB multiples, so the last page's last byte is the
++           entry's end-1.  A dropped intra-page offset, a doubled one, or a
++           surviving slot-hole rejection all fail here -- loudly, at finalize,
++           before any consumer sees the catalog. */
++        {
++            uint64_t back = 0;
++            if (!protonmac_shadow_reverse_address( host, 1, &back ) ||
++                back != guest_base + offset ||
++                !protonmac_shadow_reverse_address( host + 1, 1, &back ) ||
++                back != guest_base + offset + 1 ||
++                !protonmac_shadow_reverse_address(
++                    host + PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1, 1, &back ) ||
++                back != guest_base + offset + PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1)
++                return STATUS_INVALID_DEVICE_STATE;
++        }
+         if (protection & (PM_SHADOW_PROTECTION_READ_V1 | PM_SHADOW_PROTECTION_WRITE_V1 |
+                           PM_SHADOW_PROTECTION_EXECUTE_V1))
+             reported |= PROT_READ;
+@@ -8222,9 +8274,20 @@ TEB *virtual_alloc_first_teb(void)
+     SIZE_T total = 32 * block_size;
+     struct thread_data *thread_data;
+ 
+-    /* Reserve KUSER logically at 0x7ffe0000, but back it from the owned high
+-     * sparse slot when Darwin's hard __PAGEZERO makes the low host address
+-     * illegal. The immutable provider publishes the logical alias to FEX. */
++    /* Reserve KUSER logically at 0x7ffe0000, but back it from its linear alias
++     * inside the owned high aperture when Darwin's hard __PAGEZERO makes the
++     * low host address illegal.  0x7ffe0000 == 0x1FFF8 * 0x4000, so the alias
++     * is exactly host-page aligned and the mprotect below is legal.  The
++     * immutable provider publishes the logical alias to FEX.
++     * RESIDUAL (linear, NEW at C4 and distinct from B5, which covers catalog
++     * entries only): mprotect's minimum unit is one 16 KiB host page, so this
++     * also makes guest [0x7ffe1000, 0x7ffe4000) host-readable zeros while
++     * every catalog and provider path reports UNMAPPED for them.  Unreachable
++     * by allocation: find_free_guest_range_locked caps `top` at
++     * PROTONMAC_KUSER_SHARED_DATA and every guest base is 64 KiB aligned, so
++     * the next legal base is 0x7fff0000, outside this granule.  It becomes a
++     * hard blocker at the C6/C7 slice where the JIT trusts the host mapping
++     * without consulting the catalog. */
+     if (protonmac_shadow_enabled)
+     {
+         user_shared_data = (void *)protonmac_shadow_kuser_host;

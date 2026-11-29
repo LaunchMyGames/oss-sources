@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Joseph Palmer <75081147+BlockBuilderJoe@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 17:20:53 +0000
+Subject: [PATCH] dxmt: FG compositor pacing, direct upscaler fence, Wait
+ coalescing, and DXIL MSL 3.2
+
+1. MetalFX Frame Interpolation smooth compositor pacing (DXMT_FRAMEGEN_PACE_AFTER_DURATION!=0):
+   Present the delayed real frame on D3D12 and D3D11 with presentDrawableAfterMinimumDuration
+   using min(half_interval * 0.92, half_interval - 2ms) so CoreAnimation paces it smoothly
+   after the generated frame's actual GPU completion instead of presenting back-to-back.
+2. D3D12 TemporalUpscale direct fence (DXMT_D3D12_FAST_UPSCALER_FENCE!=0):
+   When pre_copies is empty and post_copy is unset, pass the queue fence directly to
+   MTLFXTemporalScaler and eliminate both empty BeginScaler and EndScaler blit encoders.
+3. D3D12 Queue::Wait() command-buffer coalescing (DXMT_D3D12_COALESCE_WAIT!=0):
+   Defer pending fence waits onto the next MTLCommandBuffer committed on the queue instead
+   of allocating and submitting an empty standalone Wait command buffer.
+4. DXIL MSL 3.2 compilation on macOS 15+ (DXMT_DXIL_MSL_VERSION!=3.1):
+   Align DXIL Metal library compilation with MTLLanguageVersion3_2 / MTLMathModeRelaxed.
+---
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 4410757..27226f8 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -87,6 +87,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   dxmt::thread inflight_cmdbuf_wait_thread_;
+ 
+   dxmt::mutex mutex_commit_;
++  struct PendingWait {
++    Rc<Fence> fence;
++    uint64_t value;
++  };
++  small_vector<PendingWait, 8> pending_waits_; /* ProtonMac: coalesced into next MTLCommandBuffer */
+ 
+   /*
+    * ProtonMac: reserved-resource mapping updates run on an MTL4CommandQueue (the only Metal queue that maps
+@@ -230,6 +235,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+         inflight(queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize]),
+         pool(WMT::MakeAutoreleasePool()) {
+       inflight.cmdbuf = queue->queue_.commandBuffer();
++      if (!queue->pending_waits_.empty()) {
++        for (auto &w : queue->pending_waits_)
++          w.fence->wait(inflight.cmdbuf, w.value);
++        queue->pending_waits_.clear();
++      }
+     };
+ 
+     ~CommittingScope() {
+@@ -931,34 +941,41 @@ public:
+         break;
+       }
+       case EncoderType::TemporalUpscale: {
++        static const bool fast_upscaler_fence = env::getEnvVar("DXMT_D3D12_FAST_UPSCALER_FENCE") != "0";
+         auto data = static_cast<TemporalUpscaleEncoderData *>(current);
+-
+-        auto begin_scaler = cmdbuf.blitCommandEncoder();
+-        begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
+-        begin_scaler.waitForFence(fence_);
+-        EncodeTemporalRegionCopies(begin_scaler, data->pre_copies.data(), data->pre_copies.size());
+-        begin_scaler.updateFence(data->scaler->fence());
+-        begin_scaler.endEncoding();
++        const bool direct_fence = fast_upscaler_fence && data->pre_copies.empty() && !data->post_copy;
++        WMT::Fence scale_fence = direct_fence ? (WMT::Fence)fence_ : data->scaler->fence();
++
++        if (!direct_fence) {
++          auto begin_scaler = cmdbuf.blitCommandEncoder();
++          begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
++          begin_scaler.waitForFence(fence_);
++          EncodeTemporalRegionCopies(begin_scaler, data->pre_copies.data(), data->pre_copies.size());
++          begin_scaler.updateFence(scale_fence);
++          begin_scaler.endEncoding();
++        }
+ 
+         if (auto mask = data->reactive_mask.texture()) {
+           ReactiveTemporalAPI::get().encode(
+               cmdbuf, data->scaler->scaler(), data->color.texture(), data->output.texture(), data->depth.texture(),
+-              data->motion_vector.texture(), data->exposure.texture(), mask, data->scaler->fence(), &data->props
++              data->motion_vector.texture(), data->exposure.texture(), mask, scale_fence, &data->props
+           );
+         } else {
+           cmdbuf.encodeTemporalScale(
+               data->scaler->scaler(), data->color.texture(), data->output.texture(), data->depth.texture(),
+-              data->motion_vector.texture(), data->exposure.texture(), data->scaler->fence(), data->props
++              data->motion_vector.texture(), data->exposure.texture(), scale_fence, data->props
+           );
+         }
+ 
+-        auto end_scaler = cmdbuf.blitCommandEncoder();
+-        end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
+-        end_scaler.waitForFence(data->scaler->fence());
+-        if (data->post_copy)
+-          EncodeTemporalRegionCopies(end_scaler, &*data->post_copy, 1);
+-        end_scaler.updateFence(fence_);
+-        end_scaler.endEncoding();
++        if (!direct_fence) {
++          auto end_scaler = cmdbuf.blitCommandEncoder();
++          end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
++          end_scaler.waitForFence(scale_fence);
++          if (data->post_copy)
++            EncodeTemporalRegionCopies(end_scaler, &*data->post_copy, 1);
++          end_scaler.updateFence(fence_);
++          end_scaler.endEncoding();
++        }
+         {
+           /* ProtonMac: keep this frame's depth, motion vectors, and linked temporal scaler for frame interpolation
+              at Present (supports XeSS, DLSS, and FSR 2/3, including DRS subrects and high-res/jittered MVs). */
+@@ -1019,6 +1036,12 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   Wait(ID3D12Fence *pFence, UINT64 Value) {
++    static const bool coalesce_wait = env::getEnvVar("DXMT_D3D12_COALESCE_WAIT") != "0";
++    if (coalesce_wait) {
++      std::lock_guard<dxmt::mutex> lock(mutex_commit_);
++      pending_waits_.push_back({static_cast<MTLD3D12Fence *>(pFence)->fence, Value});
++      return S_OK;
++    }
+     auto scope = StartCommitting();
+     auto &cmdbuf = scope.inflight.cmdbuf;
+     static_cast<MTLD3D12Fence *>(pFence)->fence->wait(cmdbuf, Value);
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 6fa7aef..66db04f 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -4072,10 +4072,21 @@ _MTLDevice_newLibraryWithSource(void *obj) {
+      * ProtonMac: the converter writes MSL 3.1 (SPIRV-Cross set_msl_version(3, 1)). Without a version Metal
+      * compiles at the default of the SDK the main executable was linked against: the Wine loader's is 12.3,
+      * so MSL 2.4, which has no texture atomics (atomic_fetch_* on a texture) and no ulong textures (64-bit
+-     * texture atomics), and every DXIL shader using them was refused.
++     * texture atomics), and every DXIL shader using them was refused. On macOS 15+, target MSL 3.2 to align
++     * with MTLMathModeRelaxed unless DXMT_DXIL_MSL_VERSION=3.1 is requested.
+      */
+-    if (@available(macOS 14.0, *))
++    const char *msl_ver = getenv("DXMT_DXIL_MSL_VERSION");
++#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
++    if (@available(macOS 15.0, *)) {
++      if (!msl_ver || strcmp(msl_ver, "3.1") != 0)
++        options.languageVersion = MTLLanguageVersion3_2;
++      else
++        options.languageVersion = MTLLanguageVersion3_1;
++    } else
++#endif
++    if (@available(macOS 14.0, *)) {
+       options.languageVersion = MTLLanguageVersion3_1;
++    }
+   }
+   params->ret_library = (obj_handle_t)[device newLibraryWithSource:source options:options error:&err];
+   wmt_record_library_source((id<MTLLibrary>)params->ret_library, params->source.ptr, params->length);

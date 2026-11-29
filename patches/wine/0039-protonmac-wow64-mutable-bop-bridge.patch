@@ -1,0 +1,103 @@
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+index f5f0cdbc459aaedac675ad79bd161d0c6b7ffb9b..4d97fe073b1d372d8ea6c6f28c2af5a3b104af0f 100644
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -1258,24 +1258,35 @@ static BOOL validate_protonmac_wow64_bop_descriptor(
+     const PMWOW64BopDescriptorV1 *descriptor, const PMShadowProviderV1 *provider,
+     uint64_t expected_generation )
+ {
++    const uint32_t mutable_provider_flags =
++        PM_SHADOW_PROVIDER_LINEAR_APERTURE_V1 |
++        PM_SHADOW_PROVIDER_RESERVED_HOST_RANGE_V1 |
++        PM_SHADOW_PROVIDER_HOST_CALLBACKS_ONLY_V1 |
++        PM_SHADOW_PROVIDER_MUTABLE_V1;
+     uint64_t generation, expected_host;
++    BOOL provider_valid;
+ 
+     if (!descriptor || !provider ||
+         provider->shadow_aperture_base >
+             UINTPTR_MAX - provider->shadow_aperture_size)
+         return FALSE;
++    provider_valid = provider->flags == mutable_provider_flags ||
++                     ((provider->flags &
++                        PM_SHADOW_PROVIDER_FROZEN_BOOTSTRAP_V1) &&
++                      !!(provider->flags &
++                         PM_SHADOW_PROVIDER_OWNER_FINALIZE_ONCE_V1) !=
++                      !!(provider->flags &
++                         PM_SHADOW_PROVIDER_OWNER_INITIAL_STACK_ONCE_V1) &&
++                      !(provider->flags &
++                        (PM_SHADOW_PROVIDER_KUSER_ONLY_V1 |
++                         PM_SHADOW_PROVIDER_IMMUTABLE_V1 |
++                         PM_SHADOW_PROVIDER_MUTABLE_V1)));
+     generation = __atomic_load_n( &descriptor->catalog_generation,
+                                   __ATOMIC_ACQUIRE );
+     expected_host = pm_shadow_host_address_v1( provider->shadow_aperture_base,
+                                                descriptor->guest_bop );
+     return descriptor->struct_size == sizeof(*descriptor) &&
+-           (provider->flags & PM_SHADOW_PROVIDER_FROZEN_BOOTSTRAP_V1) &&
+-           !!(provider->flags & PM_SHADOW_PROVIDER_OWNER_FINALIZE_ONCE_V1) !=
+-           !!(provider->flags &
+-              PM_SHADOW_PROVIDER_OWNER_INITIAL_STACK_ONCE_V1) &&
+-           !(provider->flags & (PM_SHADOW_PROVIDER_KUSER_ONLY_V1 |
+-                                PM_SHADOW_PROVIDER_IMMUTABLE_V1 |
+-                                PM_SHADOW_PROVIDER_MUTABLE_V1)) &&
++           provider_valid &&
+            descriptor->abi_version == PM_WOW64_BOP_ABI_VERSION_V1 &&
+            descriptor->flags == PM_WOW64_BOP_FLAGS_REQUIRED_V1 &&
+            descriptor->code_size == 4 &&
+@@ -1434,17 +1445,24 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **context
+         const PMWOW64BootstrapDescriptorV1 *bootstrap_descriptor =
+             p__wine_protonmac_wow64_bootstrap_descriptor_v1 ?
+             *p__wine_protonmac_wow64_bootstrap_descriptor_v1 : NULL;
++        const PMWOW64BopDescriptorV1 *bop_descriptor =
++            p__wine_protonmac_wow64_bop_descriptor_v1 ?
++            *p__wine_protonmac_wow64_bop_descriptor_v1 : NULL;
+ 
+         if (!provider || !extension || !logical_protection ||
+-            !bootstrap_descriptor ||
++            !bootstrap_descriptor || !bop_descriptor ||
+             !validate_protonmac_shadow_mutable_extension_v2(
+                 extension, provider ) ||
+             !validate_protonmac_shadow_logical_protection_v1(
+                 logical_protection, provider ) ||
+             !validate_protonmac_wow64_bootstrap_descriptor(
+                 bootstrap_descriptor ) ||
++            !validate_protonmac_wow64_bop_descriptor(
++                bop_descriptor, provider,
++                bootstrap_descriptor->catalog_generation ) ||
+             !pBTCpuProtonMacConfigureShadowMutableExtensionV2 ||
+             !pBTCpuProtonMacConfigureWOW64BootstrapDescriptorV1 ||
++            !pBTCpuProtonMacConfigureBopDescriptorV1 ||
+             !pBTCpuProtonMacBeginWOW64InternalMutationV1 ||
+             !pBTCpuProtonMacEndWOW64InternalMutationV1 ||
+             !p__wine_protonmac_register_wow64_internal_mutation_v1 ||
+@@ -1459,6 +1477,9 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **context
+         if (!status)
+             status = pBTCpuProtonMacConfigureWOW64BootstrapDescriptorV1(
+                 bootstrap_descriptor );
++        if (!status)
++            status = pBTCpuProtonMacConfigureBopDescriptorV1(
++                bop_descriptor );
+         if (status)
+         {
+             ERR( "ProtonMac mutable-provider admission failed, status %08lx\n",
+@@ -1495,6 +1516,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **context
+             return FALSE;
+         }
+         protonmac_wow64_bootstrap_descriptor = bootstrap_descriptor;
++        protonmac_wow64_bop_descriptor = bop_descriptor;
+         protonmac_wow64_mutable_execution = TRUE;
+         mutable_execution = TRUE;
+     }
+@@ -1637,9 +1659,9 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **context
+         (protonmac_wow64_bop_descriptor &&
+          (uintptr_t)protonmac_bop_code !=
+              protonmac_wow64_bop_descriptor->guest_bop) ||
+-        (dispatcher_proof &&
++        (protonmac_wow64_bop_descriptor &&
+          (uintptr_t)protonmac_unix_opcode !=
+-             (uintptr_t)protonmac_bop_code + 2))
++             protonmac_wow64_bop_descriptor->guest_bop + 2))
+     {
+         ERR( "ProtonMac WoW64 BOP address is invalid\n" );
+         NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_DEVICE_STATE );

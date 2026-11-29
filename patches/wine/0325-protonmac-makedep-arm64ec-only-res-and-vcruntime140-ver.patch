@@ -1,0 +1,56 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] makedep: link resources for ARM64EC-only DLLs and version vcruntime140
+
+  When building Wine in ARM64X mode (--enable-archs=arm64ec,aarch64,i386),
+  ARM64EC-only modules such as vcruntime140_1.dll have make->disabled[aarch64]
+  set while link_arch resolves to arm64ec.  output_source_ver() and
+  output_source_rc() only populate make->res_files[arch] for enabled arches,
+  leaving make->res_files[aarch64] empty while make->res_files[arm64ec] holds
+  version.res.  output_module() emitted object_files[link_arch] when
+  link_arch != arch, but still referenced make->res_files[arch], silently
+  dropping version.res (and any .rc resources) from ARM64EC-only DLLs.
+
+  As a result, GetFileVersionInfoW("vcruntime140_1.dll") returned
+  ERROR_RESOURCE_DATA_NOT_FOUND (1812), causing Unreal Engine 5's
+  BootstrapPackagedGame prerequisite check to fail with "Microsoft Visual C++
+  Runtime is required" on any prefix using Wine's builtin VC14 runtime.
+
+  Use make->res_files[make->disabled[arch] ? link_arch : arch] in
+  output_module() so ARM64EC-only DLLs link their compiled resources, and add
+  the matching 14,50,35719,0 VER_PRODUCTVERSION metadata to
+  dlls/vcruntime140/Makefile.in alongside vcruntime140_1 and msvcp140.
+---
+diff --git a/tools/makedep.c b/tools/makedep.c
+--- a/tools/makedep.c
++++ b/tools/makedep.c
+@@ -3910,7 +3910,7 @@ static void output_module( struct makefile *make, unsigned int arch )
+     if (spec_file) output_filename( spec_file );
+     output_filenames_obj_dir( make, make->object_files[arch] );
+     if (link_arch != arch) output_filenames_obj_dir( make, make->object_files[link_arch] );
+-    output_filenames_obj_dir( make, make->res_files[arch] );
++    output_filenames_obj_dir( make, make->res_files[make->disabled[arch] ? link_arch : arch] );
+     output_filenames( dep_libs );
+     output_filename( winebuild );
+     output_filename( winegcc );
+@@ -3930,7 +3930,7 @@ static void output_module( struct makefile *make, unsigned int arch )
+     if (link_arch) output_filenames( get_expanded_arch_var_array( make, "EXTRADLLFLAGS", link_arch ));
+     output_filenames_obj_dir( make, make->object_files[arch] );
+     if (link_arch != arch) output_filenames_obj_dir( make, make->object_files[link_arch] );
+-    output_filenames_obj_dir( make, make->res_files[arch] );
++    output_filenames_obj_dir( make, make->res_files[make->disabled[arch] ? link_arch : arch] );
+     output_debug_files( make, module_name, link_arch );
+     output_filenames( all_libs );
+     output_filename( arch_make_variable( "LDFLAGS", link_arch ));
+diff --git a/dlls/vcruntime140/Makefile.in b/dlls/vcruntime140/Makefile.in
+--- a/dlls/vcruntime140/Makefile.in
++++ b/dlls/vcruntime140/Makefile.in
+@@ -1,6 +1,9 @@
+ MODULE    = vcruntime140.dll
+ IMPORTLIB = vcruntime140
+ 
++VER_FILEDESCRIPTION_STR = "Wine runtime library"
++VER_PRODUCTVERSION      = 14,50,35719,0
++
+ SOURCES = \
+ 	init_thread.c \
+ 	misc.c \

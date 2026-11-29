@@ -1,0 +1,100 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: reserve every TEB block as host memory under the shadow address model
+
+  virtual_alloc_teb() carves TEBs out of 32-entry blocks.  The first block is
+  reserved at start-up as host memory, top down.  When it runs out, the next
+  block was reserved with NtAllocateVirtualMemory and the WoW64 address limit.
+  Under the shadow address model that is wrong twice: memory below 4 GiB is the
+  guest's logical space and is not host addressable at its raw address, and
+  NtCreateThreadEx runs inside FEX's thread-mutation epoch, where the owning
+  thread's base-NULL allocations are routed to the guest band anyway.
+  init_teb() then wrote the TEB64/WOW_TEB through the raw pointer (the guest
+  TEB32 is a separate shadow object) and faulted.
+
+  The fault happened with virtual_mutex held.  handle_syscall_fault() returned
+  STATUS_ACCESS_VIOLATION from the syscall and abandoned the unix stack, so the
+  recursive virtual_mutex stayed owned by the creating thread.  CreateThread
+  failed with ERROR_NOACCESS and every other thread blocked on its next virtual
+  memory call.  Because those threads still had IN_JIT set, the creator's next
+  thread-mutation park spun on them for ever.
+
+  Resident Evil 6 Benchmark Tool (229950), through Steam on core0233: the 31st
+  thread's TEB block landed at 0x3930c000, init_teb() faulted writing
+  teb32->Peb (write at 0x3930e030, pc virtual_alloc_teb+188), and the process
+  stayed alive at 300% CPU with a black 1920x1080 window: the device thread
+  spun in PMWOW64ParkRemoteTranslatedThreadsLocked and owned virtual_mutex;
+  FAudio and another thread were blocked in get_basic_memory_info.
+
+  Reserve further TEB blocks with map_view() under virtual_mutex: host memory,
+  top down, refused below PROTONMAC_HOST_ALLOCATION_FLOOR, as
+  virtual_protonmac_prepare_wow64_thread_teb() does for its host view.  Also
+  stop ignoring the commit status, so init_teb() never runs on an uncommitted
+  block.  Non-shadow processes are unchanged.
+
+  Reproducer: Support/Repro/core0233/re6 threadstorm.exe (i386).  core0233:
+  "FAIL CreateThread 30 err=998", then the joins hang.  With this patch 96/96
+  threads are created and joined.
+
+---
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -12908,9 +12908,40 @@
+         {
+             SIZE_T total = 32 * block_size;
+ 
+-            if ((status = NtAllocateVirtualMemory( NtCurrentProcess(), &ptr, user_space_wow_limit,
+-                                                   &total, MEM_RESERVE, PAGE_READWRITE )))
++            /* ProtonMac (Wine 0290): under the shadow address model memory
++             * below 4 GiB is the guest's logical space, not host addressable at
++             * its raw address, and NtCreateThreadEx runs inside FEX's thread
++             * mutation epoch, where every base-NULL NtAllocateVirtualMemory of
++             * the owning thread is routed to that guest band.  init_teb() and
++             * every native user write the TEB64/WOW_TEB through raw pointers
++             * (the guest TEB32 is a separate shadow object), so reserve the
++             * block as host memory, top down like the first block.  Before
++             * this the 31st thread's block landed below 2 GiB, init_teb()
++             * faulted with virtual_mutex held, and the syscall fault handler
++             * returned STATUS_ACCESS_VIOLATION with the mutex leaked: every
++             * other thread then blocked on its next virtual call. */
++            if (protonmac_shadow_enabled && is_wow64())
+             {
++                struct file_view *view;
++
++                status = map_view( &view, NULL, total, MEM_TOP_DOWN, VPROT_READ | VPROT_WRITE,
++                                   0, 0, granularity_mask, FALSE );
++                if (!status && (ULONG_PTR)view->base < PROTONMAC_HOST_ALLOCATION_FLOOR)
++                {
++                    delete_view( view );
++                    status = STATUS_NO_MEMORY;
++                }
++                if (status)
++                {
++                    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++                    return status;
++                }
++                VIRTUAL_DEBUG_DUMP_VIEW( view );
++                ptr = view->base;
++            }
++            else if ((status = NtAllocateVirtualMemory( NtCurrentProcess(), &ptr, user_space_wow_limit,
++                                                        &total, MEM_RESERVE, PAGE_READWRITE )))
++            {
+                 server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+                 return status;
+             }
+@@ -12918,8 +12949,14 @@
+             teb_block_pos = 32;
+         }
+         ptr = ((char *)teb_block + --teb_block_pos * block_size);
+-        NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&ptr, 0, &block_size,
+-                                 MEM_COMMIT, PAGE_READWRITE );
++        /* ProtonMac (Wine 0290): never let init_teb() fault on an uncommitted
++         * block with virtual_mutex held. */
++        if ((status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&ptr, 0, &block_size,
++                                               MEM_COMMIT, PAGE_READWRITE )))
++        {
++            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++            return status;
++        }
+     }
+     data->teb = init_teb( ptr, is_wow64() );
+     list_add_head( &teb_list, &data->entry );

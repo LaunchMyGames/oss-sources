@@ -1,0 +1,115 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] wow64: alertable waits take the released-pin scope
+
+  NtWaitForSingleObject, NtWaitForMultipleObjects and NtDelayExecution used
+  the FEX Begin/End released-pin scope only when not alertable; an
+  alertable wait held the FEX execution pin for its whole duration and made
+  every other thread's guest-memory mutation fail its park
+  (remote-thread-park-rejected): Wine Mono x86, Qubicle.
+
+  Take the scope for alertable waits too.  The guest timeout and handle
+  array are already copied into native storage under the pin, so nothing
+  reads guest memory while the pin is released.  Begin is told the wait is
+  alertable (PM_WOW64_WAIT_ALERTABLE_V1) and the native wait keeps its
+  alertable argument, so user APCs are still delivered; FEX borrows the pin
+  back for each APC (FEX 0175).  When FEX answers ALERTABLE without
+  RELEASED_PIN (a wait inside an APC or exception dispatch), the wait runs
+  with the pin held, as before, and End is a no-op.
+
+  Requires FEX 0175: an older FEX refuses the new flag (Begin returns
+  STATUS_INVALID_PARAMETER).  The flag definition in
+  include/wine/protonmac_wow64_wait_single_v1.h is kept byte-for-byte in sync
+  with FEX's copy.
+
+---
+--- a/dlls/wow64/sync.c
++++ b/dlls/wow64/sync.c
+@@ -595,17 +595,19 @@
+     NTSTATUS status;
+ 
+     if ((status = protonmac_wow64_copy_timeout( &timeout, &native_timeout ))) return status;
+-    if (protonmac_shadow_required && protonmac_wow64_mutable_execution && !alertable)
++    /* ProtonMac 0240: alertable delays too; see NtWaitForSingleObject. */
++    if (protonmac_shadow_required && protonmac_wow64_mutable_execution)
+     {
+         PMWOW64DelayExecutionScopeV1 scope = {
+-            sizeof(scope), PM_WOW64_DELAY_EXECUTION_ABI_VERSION_V1
++            sizeof(scope), PM_WOW64_DELAY_EXECUTION_ABI_VERSION_V1,
++            alertable ? PM_WOW64_WAIT_ALERTABLE_V1 : 0
+         };
+ 
+         if (!pBTCpuProtonMacBeginWOW64DelayExecutionV1 ||
+             !pBTCpuProtonMacEndWOW64DelayExecutionV1)
+             return STATUS_NOT_SUPPORTED;
+         if ((status = pBTCpuProtonMacBeginWOW64DelayExecutionV1( &scope ))) return status;
+-        status = NtDelayExecution( FALSE, timeout );
++        status = NtDelayExecution( alertable, timeout );
+         {
+             NTSTATUS end_status = pBTCpuProtonMacEndWOW64DelayExecutionV1( &scope );
+             if (end_status)
+@@ -2200,10 +2202,12 @@
+         if ((status = protonmac_wow64_copy_timeout( &timeout, &native_timeout )))
+             return status;
+ 
+-        if (protonmac_wow64_mutable_execution && !alertable)
++        /* ProtonMac 0240: alertable waits too; see NtWaitForSingleObject. */
++        if (protonmac_wow64_mutable_execution)
+         {
+             PMWOW64WaitMultipleObjectsScopeV1 scope = {
+-                sizeof(scope), PM_WOW64_WAIT_MULTIPLE_OBJECTS_ABI_VERSION_V1
++                sizeof(scope), PM_WOW64_WAIT_MULTIPLE_OBJECTS_ABI_VERSION_V1,
++                alertable ? PM_WOW64_WAIT_ALERTABLE_V1 : 0
+             };
+ 
+             if (!pBTCpuProtonMacBeginWOW64WaitMultipleObjectsV1 ||
+@@ -2211,7 +2215,7 @@
+                 return STATUS_NOT_SUPPORTED;
+             if ((status = pBTCpuProtonMacBeginWOW64WaitMultipleObjectsV1( &scope )))
+                 return status;
+-            status = NtWaitForMultipleObjects( count, handles, type, FALSE, timeout );
++            status = NtWaitForMultipleObjects( count, handles, type, alertable, timeout );
+             {
+                 NTSTATUS end_status =
+                     pBTCpuProtonMacEndWOW64WaitMultipleObjectsV1( &scope );
+@@ -2240,11 +2244,14 @@
+ {
+     const LARGE_INTEGER *native_timeout = timeout;
+ 
+-    if (protonmac_shadow_required && protonmac_wow64_mutable_execution &&
+-        !alertable)
++    /* ProtonMac 0240: alertable waits take the released-pin scope too.  The
++     * timeout is copied under the pin; FEX answers Begin with ALERTABLE alone
++     * when this wait must keep the pin (inside an APC/exception borrow). */
++    if (protonmac_shadow_required && protonmac_wow64_mutable_execution)
+     {
+         PMWOW64WaitSingleObjectScopeV1 scope = {
+-            sizeof(scope), PM_WOW64_WAIT_SINGLE_OBJECT_ABI_VERSION_V1
++            sizeof(scope), PM_WOW64_WAIT_SINGLE_OBJECT_ABI_VERSION_V1,
++            alertable ? PM_WOW64_WAIT_ALERTABLE_V1 : 0
+         };
+         LARGE_INTEGER native_timeout_storage;
+         NTSTATUS status;
+@@ -2262,7 +2269,7 @@
+             return STATUS_NOT_SUPPORTED;
+         if ((status = pBTCpuProtonMacBeginWOW64WaitSingleObjectV1( &scope )))
+             return status;
+-        status = NtWaitForSingleObject( handle, FALSE, native_timeout );
++        status = NtWaitForSingleObject( handle, alertable, native_timeout );
+         {
+             NTSTATUS end_status =
+                 pBTCpuProtonMacEndWOW64WaitSingleObjectV1( &scope );
+--- a/include/wine/protonmac_wow64_wait_single_v1.h
++++ b/include/wine/protonmac_wow64_wait_single_v1.h
+@@ -5,6 +5,12 @@
+ 
+ #define PM_WOW64_WAIT_SINGLE_OBJECT_ABI_VERSION_V1 UINT32_C(1)
+ #define PM_WOW64_WAIT_SINGLE_OBJECT_RELEASED_PIN_V1 (UINT32_C(1) << 0)
++/* Input and output: the native wait is alertable (user APCs may run inside it).
++ * Begin answers with RELEASED_PIN|ALERTABLE when the pin was released, or with
++ * ALERTABLE alone when the wait must keep it (the service was entered inside an
++ * APC/exception borrow, or FEX did not admit it); End then has nothing to
++ * reacquire. */
++#define PM_WOW64_WAIT_ALERTABLE_V1 (UINT32_C(1) << 1)
+ 
+ typedef struct PMWOW64WaitSingleObjectScopeV1
+ {

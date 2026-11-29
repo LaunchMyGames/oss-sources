@@ -1,0 +1,109 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: skip occupied host ranges when probing for free memory on macOS
+
+  try_map_free_area() probes Wine's believed-free ranges with fixed
+  mach_vm_map calls and, on KERN_NO_SPACE, advanced one allocation granule
+  (64 KiB) at a time.  Wine's view tree does not know about host mappings, so
+  an occupied host span is crossed probe by probe.
+
+  macOS 27.2 reserves the whole span from 6 GiB to 448 GiB for its shared
+  region and a guard (Mac mini M1, 27.2 26B123: a fixed map anywhere in
+  0x180000000-0x7000000000 is refused; on macOS 26.6.2 0x300000000-0x4f0000000
+  and 0xaf0000000-0xfc0000000 are free).  ProtonMac's legacy host floor is
+  16 GiB, so Steam's startup allocations each made millions of refused
+  mach_vm_map calls: steam.exe spun at 100% CPU in map_free_area ->
+  try_map_free_area -> anon_mmap_tryfixed -> mach_vm_map (922 of 940 samples)
+  and never reached its library on core0244.
+
+  On a refused probe, ask mach_vm_region for the occupying region and jump to
+  its edge (above it bottom-up, below it top-down).  When the occupant is not
+  visible to mach_vm_region, as with the shared-region reservation, double the
+  stride after every 16 consecutive misses up to 1 GiB, so crossing hundreds of
+  GiB takes a few hundred probes.  Probes stay aligned to the requested
+  alignment and inside [base, end]; only the placement inside an invisible
+  occupied span changes.  Non-Darwin hosts are unchanged.
+
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index a3f4bf0..04f2f32 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -6345,9 +6345,66 @@ static void protonmac_namer_emit( const char *fmt, ... );
+ static void protonmac_namer_mark( const char *fmt, ... );
+ static unsigned long protonmac_namer_ra( void *ra );
+ 
++#ifdef __APPLE__
++/* ProtonMac (Wine 0630): the next probe address after a fixed mapping at
++ * [start, start + size) was refused as occupied.  Wine's view tree does not
++ * know about host mappings, so the old loop advanced one allocation granule at
++ * a time.  macOS 27.2 reserves the whole span from 6 GiB to 448 GiB for its
++ * shared region and guard (a fixed map at 16 GiB, ProtonMac's legacy host
++ * floor, is refused; macOS 26.6 left that free), and Steam's startup
++ * allocations then made millions of failed mach_vm_map calls each.  Jump to
++ * the edge of the occupying region when mach_vm_region can see it; when it
++ * cannot (the shared-region reservation is not reported), widen the stride
++ * geometrically, so crossing hundreds of GiB takes a few hundred probes.  The
++ * result stays aligned to step and inside [base, end]; only placement within
++ * an invisible occupied span changes, never correctness. */
++static void *darwin_next_free_probe( void *base, void *end, ptrdiff_t step, ptrdiff_t *stride,
++                                     unsigned int *misses, void *start, size_t size )
++{
++    mach_vm_address_t region = (mach_vm_address_t)start;
++    mach_vm_size_t region_size = 0;
++    vm_region_basic_info_data_64_t info;
++    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
++    mach_port_t object = MACH_PORT_NULL;
++    char *next;
++
++    kern_return_t ret = mach_vm_region( mach_task_self(), &region, &region_size, VM_REGION_BASIC_INFO_64,
++                                        (vm_region_info_t)&info, &count, &object );
++
++    if (object != MACH_PORT_NULL) mach_port_deallocate( mach_task_self(), object );
++    if (!ret && region < (mach_vm_address_t)start + size && region + region_size > (mach_vm_address_t)start)
++    {
++        *stride = step;
++        *misses = 0;
++        if (step > 0)
++        {
++            next = (char *)ROUND_ADDR( region + region_size + step - 1, step - 1 );
++            return next > (char *)start && next < (char *)end ? next : NULL;
++        }
++        if (region < (mach_vm_address_t)base + size) return NULL;
++        next = (char *)ROUND_ADDR( region - size, -step - 1 );
++        return next < (char *)start && next >= (char *)base ? next : NULL;
++    }
++    if (++*misses >= 16 && (*stride > 0 ? *stride : -*stride) < ((ptrdiff_t)1 << 30))
++    {
++        *stride *= 2;
++        *misses = 0;
++    }
++    if ((*stride > 0 && (char *)end - (char *)start < *stride) ||
++        (*stride < 0 && (char *)start - (char *)base < -*stride))
++        return NULL;
++    return (char *)start + *stride;
++}
++#endif
++
+ static void* try_map_free_area( void *base, void *end, ptrdiff_t step,
+                                 void *start, size_t size, int unix_prot )
+ {
++#ifdef __APPLE__
++    ptrdiff_t stride = step;
++    unsigned int misses = 0;
++#endif
++
+     while (start && base <= start && (char*)start + size <= (char*)end)
+     {
+         if (anon_mmap_tryfixed( start, size, unix_prot, 0 ) != MAP_FAILED) return start;
+@@ -6364,7 +6421,11 @@ static void* try_map_free_area( void *base, void *end, ptrdiff_t step,
+             (step < 0 && (char *)start - (char *)base < -step) ||
+             step == 0)
+             break;
++#ifdef __APPLE__
++        start = darwin_next_free_probe( base, end, step, &stride, &misses, start, size );
++#else
+         start = (char *)start + step;
++#endif
+     }
+ 
+     return NULL;

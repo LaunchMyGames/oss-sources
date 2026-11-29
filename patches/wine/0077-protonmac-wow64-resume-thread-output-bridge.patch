@@ -1,0 +1,18 @@
+diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
+index 5e4dac9..f0bdd21 100644
+--- a/dlls/wow64/process.c
++++ b/dlls/wow64/process.c
+@@ -1280,6 +1280,13 @@ NTSTATUS WINAPI wow64_NtResumeThread( UINT *args )
+     HANDLE handle = get_handle( &args );
+     ULONG *count = get_ptr( &args );
+ 
++    if (protonmac_shadow_required && count)
++    {
++        count = protonmac_wow64_guest_ptr(
++            count, sizeof(*count), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!count) return STATUS_ACCESS_VIOLATION;
++    }
++
+     return NtResumeThread( handle, count );
+ }
+ 

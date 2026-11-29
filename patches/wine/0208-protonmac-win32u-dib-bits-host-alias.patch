@@ -1,0 +1,38 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] win32u: draw a WoW64 DIB section through its guest range's host alias
+
+  A 32-bit process's DIB section bits are guest memory; under the shadow
+  address model their logical address falls in the host's reserved low
+  4 GiB.  The software renderer (dibdrv) drew through that logical address,
+  so every store faulted and was completed one at a time by the raw-access
+  emulation (Wine 0219).  AoE II HD's dialog text rendering
+  (NtGdiExtTextOutW -> render_string -> draw_subpixel_glyph_8888) spent
+  ~85% of its main thread in _sigtramp and never repainted.
+
+  init_dib_info now translates a WoW64 process's bits pointer below 4 GiB to
+  its host alias (ntdll_protonmac_wow64_host_ptr, which returns the input
+  unchanged when shadow addressing is off).  The application keeps its own
+  logical pointer.  Sampled on AoE II HD, signal frames fall from ~1300 to 12
+  per 3 s sample.
+
+---
+--- a/dlls/win32u/dibdrv/dc.c
++++ b/dlls/win32u/dibdrv/dc.c
+@@ -75,6 +75,17 @@
+ static void init_dib_info(dib_info *dib, const BITMAPINFOHEADER *bi, int stride,
+                           const DWORD *bit_fields, const RGBQUAD *color_table, void *bits)
+ {
++#ifdef _WIN64
++    /* ProtonMac (Wine 0226): a 32-bit process's DIB section bits are guest
++     * memory, and its logical address falls in the host's reserved low 4 GiB
++     * under the shadow address model.  Drawing through that address faulted
++     * on every store, each one completed by the raw-access emulation (0219):
++     * AoE II HD's dialog text took minutes per repaint.  The software renderer
++     * draws through the guest range's host alias; the application keeps its
++     * own logical pointer. */
++    if (bits && (ULONG_PTR)bits <= 0xffffffff && NtCurrentTeb()->WowTebOffset)
++        bits = ntdll_protonmac_wow64_host_ptr( (ULONG_PTR)bits );
++#endif
+     dib->bit_count    = bi->biBitCount;
+     dib->width        = bi->biWidth;
+     dib->height       = bi->biHeight;

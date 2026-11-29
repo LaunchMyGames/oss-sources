@@ -1,0 +1,1431 @@
+From: ProtonMac <dev@protonmac.local>
+Subject: [PATCH] coremessaging: implement WinRT DispatcherQueue, DispatcherQueueController, and timers
+
+Implement Windows.System.DispatcherQueue, IDispatcherQueue, IDispatcherQueue2,
+IDispatcherQueueStatics, IDispatcherQueueTimer, IDispatcherQueueController, and
+IDispatcherQueueControllerStatics along with CreateDispatcherQueueController,
+CreateDispatcherQueueForCurrentThread, and GetDispatcherQueueForCurrentThread.
+
+Supports dedicated worker threads (DQTYPE_THREAD_DEDICATED) and current-thread
+queues (DQTYPE_THREAD_CURRENT) with thread-local storage lookup, priority work
+enqueueing, repeating/one-shot timers, and graceful shutdown events.
+
+diff --git a/dlls/coremessaging/Makefile.in b/dlls/coremessaging/Makefile.in
+--- a/dlls/coremessaging/Makefile.in
++++ b/dlls/coremessaging/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = coremessaging.dll
+-IMPORTS   = combase
++IMPORTS   = combase user32
+ IMPORTLIB = coremessaging
+ 
+ SOURCES = \
+diff --git a/dlls/coremessaging/classes.idl b/dlls/coremessaging/classes.idl
+--- a/dlls/coremessaging/classes.idl
++++ b/dlls/coremessaging/classes.idl
+@@ -24,5 +24,6 @@
+ import "windows.system.idl";
+ 
+ namespace Windows.System {
++    runtimeclass DispatcherQueue;
+     runtimeclass DispatcherQueueController;
+ }
+diff --git a/dlls/coremessaging/coremessaging.spec b/dlls/coremessaging/coremessaging.spec
+--- a/dlls/coremessaging/coremessaging.spec
++++ b/dlls/coremessaging/coremessaging.spec
+@@ -16,11 +16,11 @@
+ @ stub CoreUIRouteToTestRegistrar
+ @ stub CoreUIUninitializeTestService
+ @ stdcall CreateDispatcherQueueController(long long long ptr)
+-@ stub CreateDispatcherQueueForCurrentThread
++@ stdcall CreateDispatcherQueueForCurrentThread(ptr)
+ @ stdcall -private DllCanUnloadNow()
+ @ stdcall -private DllGetActivationFactory(ptr ptr)
+ @ stub DllGetClassObject
+-@ stub GetDispatcherQueueForCurrentThread
++@ stdcall GetDispatcherQueueForCurrentThread(ptr)
+ @ stub MsgBlobCreateShared
+ @ stub MsgBlobCreateStack
+ @ stub MsgBufferShare
+diff --git a/dlls/coremessaging/main.c b/dlls/coremessaging/main.c
+--- a/dlls/coremessaging/main.c
++++ b/dlls/coremessaging/main.c
+@@ -20,16 +20,1146 @@
+ #include "initguid.h"
+ #include "private.h"
+ #include "dispatcherqueue.h"
++#include "wine/list.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(messaging);
+ 
++#define WM_DQ_PROCESS_ITEMS   (WM_APP + 1)
++#define WM_DQ_SHUTDOWN        (WM_APP + 2)
++#define WM_DQ_TIMER_START     (WM_APP + 3)
++#define WM_DQ_TIMER_STOP      (WM_APP + 4)
++
++static const WCHAR dq_window_class[] = L"WineCoreMessagingDispatcherQueue";
++static DWORD dq_tls_index = TLS_OUT_OF_INDEXES;
++static INIT_ONCE dq_class_once = INIT_ONCE_STATIC_INIT;
++
++struct queue_item
++{
++    struct list entry;
++    IDispatcherQueueHandler *callback;
++    DispatcherQueuePriority priority;
++};
++
++struct shutdown_starting_listener
++{
++    struct list entry;
++    EventRegistrationToken token;
++    ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs *handler;
++};
++
++struct shutdown_completed_listener
++{
++    struct list entry;
++    EventRegistrationToken token;
++    ITypedEventHandler_DispatcherQueue_IInspectable *handler;
++};
++
++struct tick_listener
++{
++    struct list entry;
++    EventRegistrationToken token;
++    ITypedEventHandler_DispatcherQueueTimer_IInspectable *handler;
++};
++
++struct dispatcher_queue
++{
++    IDispatcherQueue IDispatcherQueue_iface;
++    IDispatcherQueue2 IDispatcherQueue2_iface;
++    LONG ref;
++
++    CRITICAL_SECTION cs;
++    struct list items;
++    struct list shutdown_starting_listeners;
++    struct list shutdown_completed_listeners;
++    struct list timers;
++    INT64 next_token;
++    UINT_PTR next_timer_id;
++
++    DISPATCHERQUEUE_THREAD_TYPE thread_type;
++    DISPATCHERQUEUE_THREAD_APARTMENTTYPE apartment_type;
++    DWORD thread_id;
++    HANDLE thread_handle;
++    HANDLE ready_event;
++    HANDLE shutdown_done_event;
++    HWND hwnd;
++    BOOL shutting_down;
++    BOOL shut_down;
++};
++
++struct dispatcher_queue_timer
++{
++    IDispatcherQueueTimer IDispatcherQueueTimer_iface;
++    LONG ref;
++
++    struct list entry;
++    struct dispatcher_queue *queue;
++    UINT_PTR timer_id;
++    TimeSpan interval;
++    BOOL is_running;
++    BOOL is_repeating;
++    struct list tick_listeners;
++    INT64 next_token;
++};
++
++struct dispatcher_queue_shutdown_starting_args
++{
++    IDispatcherQueueShutdownStartingEventArgs IDispatcherQueueShutdownStartingEventArgs_iface;
++    LONG ref;
++};
++
++struct dispatcher_queue_controller
++{
++    IDispatcherQueueController IDispatcherQueueController_iface;
++    LONG ref;
++    struct dispatcher_queue *queue;
++};
++
++struct dispatcher_queue_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IDispatcherQueueStatics IDispatcherQueueStatics_iface;
++    LONG ref;
++};
++
+ struct dispatcher_queue_controller_statics
+ {
+     IActivationFactory IActivationFactory_iface;
+     IDispatcherQueueControllerStatics IDispatcherQueueControllerStatics_iface;
+     LONG ref;
++};
++
++static LRESULT CALLBACK dq_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam );
++
++static BOOL CALLBACK register_dq_window_class( INIT_ONCE *once, void *param, void **context )
++{
++    WNDCLASSEXW wc = { sizeof( wc ) };
++    wc.lpfnWndProc = dq_wndproc;
++    wc.lpszClassName = dq_window_class;
++    RegisterClassExW( &wc );
++    return TRUE;
++}
++
++static void dq_drain_items( struct dispatcher_queue *queue )
++{
++    for (;;)
++    {
++        struct queue_item *item = NULL;
++        struct list *head;
++
++        EnterCriticalSection( &queue->cs );
++        if ((head = list_head( &queue->items )))
++        {
++            item = LIST_ENTRY( head, struct queue_item, entry );
++            list_remove( &item->entry );
++        }
++        LeaveCriticalSection( &queue->cs );
++
++        if (!item) break;
++        IDispatcherQueueHandler_Invoke( item->callback );
++        IDispatcherQueueHandler_Release( item->callback );
++        free( item );
++    }
++}
++
++static inline struct dispatcher_queue_shutdown_starting_args *impl_from_IDispatcherQueueShutdownStartingEventArgs(
++        IDispatcherQueueShutdownStartingEventArgs *iface )
++{
++    return CONTAINING_RECORD( iface, struct dispatcher_queue_shutdown_starting_args,
++            IDispatcherQueueShutdownStartingEventArgs_iface );
++}
++
++static HRESULT WINAPI shutdown_args_QueryInterface( IDispatcherQueueShutdownStartingEventArgs *iface,
++        REFIID iid, void **out )
++{
++    struct dispatcher_queue_shutdown_starting_args *impl = impl_from_IDispatcherQueueShutdownStartingEventArgs( iface );
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IDispatcherQueueShutdownStartingEventArgs ))
++    {
++        *out = &impl->IDispatcherQueueShutdownStartingEventArgs_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI shutdown_args_AddRef( IDispatcherQueueShutdownStartingEventArgs *iface )
++{
++    struct dispatcher_queue_shutdown_starting_args *impl = impl_from_IDispatcherQueueShutdownStartingEventArgs( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI shutdown_args_Release( IDispatcherQueueShutdownStartingEventArgs *iface )
++{
++    struct dispatcher_queue_shutdown_starting_args *impl = impl_from_IDispatcherQueueShutdownStartingEventArgs( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI shutdown_args_GetIids( IDispatcherQueueShutdownStartingEventArgs *iface, ULONG *count, IID **iids )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI shutdown_args_GetRuntimeClassName( IDispatcherQueueShutdownStartingEventArgs *iface, HSTRING *name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_System_DispatcherQueueShutdownStartingEventArgs,
++            wcslen( RuntimeClass_Windows_System_DispatcherQueueShutdownStartingEventArgs ), name );
++}
++
++static HRESULT WINAPI shutdown_args_GetTrustLevel( IDispatcherQueueShutdownStartingEventArgs *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI shutdown_args_GetDeferral( IDispatcherQueueShutdownStartingEventArgs *iface, IDeferral **result )
++{
++    FIXME( "iface %p, result %p stub!\n", iface, result );
++    if (!result) return E_POINTER;
++    *result = NULL;
++    return E_NOTIMPL;
++}
++
++static const struct IDispatcherQueueShutdownStartingEventArgsVtbl shutdown_args_vtbl =
++{
++    shutdown_args_QueryInterface,
++    shutdown_args_AddRef,
++    shutdown_args_Release,
++    shutdown_args_GetIids,
++    shutdown_args_GetRuntimeClassName,
++    shutdown_args_GetTrustLevel,
++    shutdown_args_GetDeferral,
++};
++
++static void dq_fire_shutdown_events( struct dispatcher_queue *queue )
++{
++    struct shutdown_starting_listener *sl;
++    struct shutdown_completed_listener *cl;
++    ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs **starting_arr = NULL;
++    ITypedEventHandler_DispatcherQueue_IInspectable **completed_arr = NULL;
++    size_t starting_cnt = 0, completed_cnt = 0, i;
++
++    EnterCriticalSection( &queue->cs );
++    LIST_FOR_EACH_ENTRY( sl, &queue->shutdown_starting_listeners, struct shutdown_starting_listener, entry )
++        starting_cnt++;
++    if (starting_cnt && (starting_arr = calloc( starting_cnt, sizeof( *starting_arr ) )))
++    {
++        i = 0;
++        LIST_FOR_EACH_ENTRY( sl, &queue->shutdown_starting_listeners, struct shutdown_starting_listener, entry )
++        {
++            ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs_AddRef( sl->handler );
++            starting_arr[i++] = sl->handler;
++        }
++    }
++    LIST_FOR_EACH_ENTRY( cl, &queue->shutdown_completed_listeners, struct shutdown_completed_listener, entry )
++        completed_cnt++;
++    if (completed_cnt && (completed_arr = calloc( completed_cnt, sizeof( *completed_arr ) )))
++    {
++        i = 0;
++        LIST_FOR_EACH_ENTRY( cl, &queue->shutdown_completed_listeners, struct shutdown_completed_listener, entry )
++        {
++            ITypedEventHandler_DispatcherQueue_IInspectable_AddRef( cl->handler );
++            completed_arr[i++] = cl->handler;
++        }
++    }
++    LeaveCriticalSection( &queue->cs );
++
++    if (starting_arr)
++    {
++        struct dispatcher_queue_shutdown_starting_args *args = calloc( 1, sizeof( *args ) );
++        if (args)
++        {
++            args->IDispatcherQueueShutdownStartingEventArgs_iface.lpVtbl = &shutdown_args_vtbl;
++            args->ref = 1;
++            for (i = 0; i < starting_cnt; i++)
++            {
++                ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs_Invoke(
++                        starting_arr[i], &queue->IDispatcherQueue_iface,
++                        &args->IDispatcherQueueShutdownStartingEventArgs_iface );
++                ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs_Release( starting_arr[i] );
++            }
++            IDispatcherQueueShutdownStartingEventArgs_Release( &args->IDispatcherQueueShutdownStartingEventArgs_iface );
++        }
++        else
++        {
++            for (i = 0; i < starting_cnt; i++)
++                ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs_Release( starting_arr[i] );
++        }
++        free( starting_arr );
++    }
++
++    /* Drain any callbacks enqueued by ShutdownStarting handlers */
++    dq_drain_items( queue );
++
++    EnterCriticalSection( &queue->cs );
++    queue->shut_down = TRUE;
++    LeaveCriticalSection( &queue->cs );
++
++    if (completed_arr)
++    {
++        for (i = 0; i < completed_cnt; i++)
++        {
++            ITypedEventHandler_DispatcherQueue_IInspectable_Invoke( completed_arr[i],
++                    &queue->IDispatcherQueue_iface, NULL );
++            ITypedEventHandler_DispatcherQueue_IInspectable_Release( completed_arr[i] );
++        }
++        free( completed_arr );
++    }
++}
++
++static void dq_handle_timer( struct dispatcher_queue *queue, UINT_PTR timer_id )
++{
++    struct dispatcher_queue_timer *timer = NULL, *cur;
++    struct tick_listener *tl;
++    ITypedEventHandler_DispatcherQueueTimer_IInspectable **handlers = NULL;
++    size_t count = 0, i;
++    BOOL repeating = FALSE;
++
++    EnterCriticalSection( &queue->cs );
++    LIST_FOR_EACH_ENTRY( cur, &queue->timers, struct dispatcher_queue_timer, entry )
++    {
++        if (cur->timer_id == timer_id && cur->is_running)
++        {
++            timer = cur;
++            IDispatcherQueueTimer_AddRef( &timer->IDispatcherQueueTimer_iface );
++            repeating = timer->is_repeating;
++            if (!repeating)
++            {
++                timer->is_running = FALSE;
++                KillTimer( queue->hwnd, timer_id );
++            }
++            LIST_FOR_EACH_ENTRY( tl, &timer->tick_listeners, struct tick_listener, entry )
++                count++;
++            if (count && (handlers = calloc( count, sizeof( *handlers ) )))
++            {
++                i = 0;
++                LIST_FOR_EACH_ENTRY( tl, &timer->tick_listeners, struct tick_listener, entry )
++                {
++                    ITypedEventHandler_DispatcherQueueTimer_IInspectable_AddRef( tl->handler );
++                    handlers[i++] = tl->handler;
++                }
++            }
++            break;
++        }
++    }
++    LeaveCriticalSection( &queue->cs );
++
++    if (handlers)
++    {
++        for (i = 0; i < count; i++)
++        {
++            ITypedEventHandler_DispatcherQueueTimer_IInspectable_Invoke( handlers[i],
++                    &timer->IDispatcherQueueTimer_iface, NULL );
++            ITypedEventHandler_DispatcherQueueTimer_IInspectable_Release( handlers[i] );
++        }
++        free( handlers );
++    }
++    if (timer) IDispatcherQueueTimer_Release( &timer->IDispatcherQueueTimer_iface );
++}
++
++static LRESULT CALLBACK dq_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    struct dispatcher_queue *queue = (struct dispatcher_queue *)GetWindowLongPtrW( hwnd, GWLP_USERDATA );
++
++    if (!queue) return DefWindowProcW( hwnd, msg, wparam, lparam );
++
++    switch (msg)
++    {
++    case WM_DQ_PROCESS_ITEMS:
++        dq_drain_items( queue );
++        return 0;
++
++    case WM_DQ_TIMER_START:
++    {
++        struct dispatcher_queue_timer *timer = (struct dispatcher_queue_timer *)lparam;
++        if (timer)
++        {
++            UINT ms = (UINT)(timer->interval.Duration / 10000);
++            if (ms < 1) ms = 1;
++            EnterCriticalSection( &queue->cs );
++            if (timer->is_running && !queue->shut_down)
++                SetTimer( hwnd, timer->timer_id, ms, NULL );
++            LeaveCriticalSection( &queue->cs );
++            IDispatcherQueueTimer_Release( &timer->IDispatcherQueueTimer_iface );
++        }
++        return 0;
++    }
++
++    case WM_DQ_TIMER_STOP:
++        KillTimer( hwnd, (UINT_PTR)wparam );
++        return 0;
++
++    case WM_TIMER:
++        dq_handle_timer( queue, (UINT_PTR)wparam );
++        return 0;
++
++    case WM_DQ_SHUTDOWN:
++        dq_drain_items( queue );
++        dq_fire_shutdown_events( queue );
++        if (dq_tls_index != TLS_OUT_OF_INDEXES && TlsGetValue( dq_tls_index ) == queue)
++            TlsSetValue( dq_tls_index, NULL );
++        EnterCriticalSection( &queue->cs );
++        queue->hwnd = NULL;
++        LeaveCriticalSection( &queue->cs );
++        DestroyWindow( hwnd );
++        SetEvent( queue->shutdown_done_event );
++        if (queue->thread_type == DQTYPE_THREAD_DEDICATED)
++            PostQuitMessage( 0 );
++        return 0;
++    }
++
++    return DefWindowProcW( hwnd, msg, wparam, lparam );
++}
++
++static HWND dq_create_message_window( struct dispatcher_queue *queue )
++{
++    HWND hwnd;
++    InitOnceExecuteOnce( &dq_class_once, register_dq_window_class, NULL, NULL );
++    hwnd = CreateWindowExW( 0, dq_window_class, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL );
++    if (hwnd) SetWindowLongPtrW( hwnd, GWLP_USERDATA, (LONG_PTR)queue );
++    return hwnd;
++}
++
++static DWORD WINAPI dq_dedicated_thread_proc( void *param )
++{
++    struct dispatcher_queue *queue = param;
++    BOOL com_init = FALSE, ro_init = FALSE;
++    MSG msg;
++
++    if (queue->apartment_type == DQTAT_COM_STA)
++        com_init = SUCCEEDED( CoInitializeEx( NULL, COINIT_APARTMENTTHREADED ) );
++    else if (queue->apartment_type == DQTAT_COM_ASTA)
++        ro_init = SUCCEEDED( RoInitialize( RO_INIT_SINGLETHREADED ) );
++
++    queue->thread_id = GetCurrentThreadId();
++    queue->hwnd = dq_create_message_window( queue );
++    if (dq_tls_index != TLS_OUT_OF_INDEXES)
++        TlsSetValue( dq_tls_index, queue );
++
++    SetEvent( queue->ready_event );
++
++    while (GetMessageW( &msg, NULL, 0, 0 ) > 0)
++    {
++        TranslateMessage( &msg );
++        DispatchMessageW( &msg );
++    }
++
++    if (dq_tls_index != TLS_OUT_OF_INDEXES && TlsGetValue( dq_tls_index ) == queue)
++        TlsSetValue( dq_tls_index, NULL );
++
++    if (ro_init) RoUninitialize();
++    if (com_init) CoUninitialize();
++    IDispatcherQueue_Release( &queue->IDispatcherQueue_iface );
++    return 0;
++}
++
++/* IDispatcherQueueTimer */
++
++static inline struct dispatcher_queue_timer *impl_from_IDispatcherQueueTimer( IDispatcherQueueTimer *iface )
++{
++    return CONTAINING_RECORD( iface, struct dispatcher_queue_timer, IDispatcherQueueTimer_iface );
++}
++
++static HRESULT WINAPI timer_QueryInterface( IDispatcherQueueTimer *iface, REFIID iid, void **out )
++{
++    struct dispatcher_queue_timer *impl = impl_from_IDispatcherQueueTimer( iface );
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IDispatcherQueueTimer ))
++    {
++        *out = &impl->IDispatcherQueueTimer_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI timer_AddRef( IDispatcherQueueTimer *iface )
++{
++    struct dispatcher_queue_timer *impl = impl_from_IDispatcherQueueTimer( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI timer_Release( IDispatcherQueueTimer *iface )
++{
++    struct dispatcher_queue_timer *impl = impl_from_IDispatcherQueueTimer( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        struct tick_listener *tl, *next;
++        struct dispatcher_queue *queue = impl->queue;
++        EnterCriticalSection( &queue->cs );
++        list_remove( &impl->entry );
++        if (impl->is_running && queue->hwnd)
++            PostMessageW( queue->hwnd, WM_DQ_TIMER_STOP, impl->timer_id, 0 );
++        LeaveCriticalSection( &queue->cs );
++
++        LIST_FOR_EACH_ENTRY_SAFE( tl, next, &impl->tick_listeners, struct tick_listener, entry )
++        {
++            list_remove( &tl->entry );
++            ITypedEventHandler_DispatcherQueueTimer_IInspectable_Release( tl->handler );
++            free( tl );
++        }
++        IDispatcherQueue_Release( &queue->IDispatcherQueue_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI timer_GetIids( IDispatcherQueueTimer *iface, ULONG *count, IID **iids )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI timer_GetRuntimeClassName( IDispatcherQueueTimer *iface, HSTRING *name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_System_DispatcherQueueTimer,
++            wcslen( RuntimeClass_Windows_System_DispatcherQueueTimer ), name );
++}
++
++static HRESULT WINAPI timer_GetTrustLevel( IDispatcherQueueTimer *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI timer_get_Interval( IDispatcherQueueTimer *iface, TimeSpan *value )
++{
++    struct dispatcher_queue_timer *impl = impl_from_IDispatcherQueueTimer( iface );
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->queue->cs );
++    *value = impl->interval;
++    LeaveCriticalSection( &impl->queue->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI timer_put_Interval( IDispatcherQueueTimer *iface, TimeSpan value )
++{
++    struct dispatcher_queue_timer *impl = impl_from_IDispatcherQueueTimer( iface );
++    if (value.Duration < 0) return E_INVALIDARG;
++    EnterCriticalSection( &impl->queue->cs );
++    impl->interval = value;
++    LeaveCriticalSection( &impl->queue->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI timer_get_IsRunning( IDispatcherQueueTimer *iface, boolean *value )
++{
++    struct dispatcher_queue_timer *impl = impl_from_IDispatcherQueueTimer( iface );
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->queue->cs );
++    *value = impl->is_running ? TRUE : FALSE;
++    LeaveCriticalSection( &impl->queue->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI timer_get_IsRepeating( IDispatcherQueueTimer *iface, boolean *value )
++{
++    struct dispatcher_queue_timer *impl = impl_from_IDispatcherQueueTimer( iface );
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->queue->cs );
++    *value = impl->is_repeating ? TRUE : FALSE;
++    LeaveCriticalSection( &impl->queue->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI timer_put_IsRepeating( IDispatcherQueueTimer *iface, boolean value )
++{
++    struct dispatcher_queue_timer *impl = impl_from_IDispatcherQueueTimer( iface );
++    EnterCriticalSection( &impl->queue->cs );
++    impl->is_repeating = !!value;
++    LeaveCriticalSection( &impl->queue->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI timer_Start( IDispatcherQueueTimer *iface )
++{
++    struct dispatcher_queue_timer *impl = impl_from_IDispatcherQueueTimer( iface );
++    HWND hwnd;
++    EnterCriticalSection( &impl->queue->cs );
++    if (impl->queue->shut_down || !impl->queue->hwnd)
++    {
++        LeaveCriticalSection( &impl->queue->cs );
++        return S_OK;
++    }
++    impl->is_running = TRUE;
++    hwnd = impl->queue->hwnd;
++    IDispatcherQueueTimer_AddRef( iface );
++    LeaveCriticalSection( &impl->queue->cs );
++    if (!PostMessageW( hwnd, WM_DQ_TIMER_START, 0, (LPARAM)impl ))
++        IDispatcherQueueTimer_Release( iface );
++    return S_OK;
++}
++
++static HRESULT WINAPI timer_Stop( IDispatcherQueueTimer *iface )
++{
++    struct dispatcher_queue_timer *impl = impl_from_IDispatcherQueueTimer( iface );
++    HWND hwnd;
++    EnterCriticalSection( &impl->queue->cs );
++    impl->is_running = FALSE;
++    hwnd = impl->queue->hwnd;
++    LeaveCriticalSection( &impl->queue->cs );
++    if (hwnd) PostMessageW( hwnd, WM_DQ_TIMER_STOP, impl->timer_id, 0 );
++    return S_OK;
++}
++
++static HRESULT WINAPI timer_add_Tick( IDispatcherQueueTimer *iface,
++        ITypedEventHandler_DispatcherQueueTimer_IInspectable *handler, EventRegistrationToken *token )
++{
++    struct dispatcher_queue_timer *impl = impl_from_IDispatcherQueueTimer( iface );
++    struct tick_listener *tl;
++    if (!handler || !token) return E_POINTER;
++    if (!(tl = calloc( 1, sizeof( *tl ) ))) return E_OUTOFMEMORY;
++    ITypedEventHandler_DispatcherQueueTimer_IInspectable_AddRef( handler );
++    tl->handler = handler;
++    EnterCriticalSection( &impl->queue->cs );
++    tl->token.value = ++impl->next_token;
++    list_add_tail( &impl->tick_listeners, &tl->entry );
++    *token = tl->token;
++    LeaveCriticalSection( &impl->queue->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI timer_remove_Tick( IDispatcherQueueTimer *iface, EventRegistrationToken token )
++{
++    struct dispatcher_queue_timer *impl = impl_from_IDispatcherQueueTimer( iface );
++    struct tick_listener *tl, *next;
++    ITypedEventHandler_DispatcherQueueTimer_IInspectable *to_release = NULL;
++    EnterCriticalSection( &impl->queue->cs );
++    LIST_FOR_EACH_ENTRY_SAFE( tl, next, &impl->tick_listeners, struct tick_listener, entry )
++    {
++        if (tl->token.value == token.value)
++        {
++            list_remove( &tl->entry );
++            to_release = tl->handler;
++            free( tl );
++            break;
++        }
++    }
++    LeaveCriticalSection( &impl->queue->cs );
++    if (to_release) ITypedEventHandler_DispatcherQueueTimer_IInspectable_Release( to_release );
++    return S_OK;
++}
++
++static const struct IDispatcherQueueTimerVtbl dispatcher_queue_timer_vtbl =
++{
++    timer_QueryInterface,
++    timer_AddRef,
++    timer_Release,
++    timer_GetIids,
++    timer_GetRuntimeClassName,
++    timer_GetTrustLevel,
++    timer_get_Interval,
++    timer_put_Interval,
++    timer_get_IsRunning,
++    timer_get_IsRepeating,
++    timer_put_IsRepeating,
++    timer_Start,
++    timer_Stop,
++    timer_add_Tick,
++    timer_remove_Tick,
+ };
+ 
++/* IDispatcherQueue & IDispatcherQueue2 */
++
++static inline struct dispatcher_queue *impl_from_IDispatcherQueue( IDispatcherQueue *iface )
++{
++    return CONTAINING_RECORD( iface, struct dispatcher_queue, IDispatcherQueue_iface );
++}
++
++static HRESULT WINAPI dispatcher_queue_QueryInterface( IDispatcherQueue *iface, REFIID iid, void **out )
++{
++    struct dispatcher_queue *impl = impl_from_IDispatcherQueue( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IDispatcherQueue ))
++    {
++        *out = &impl->IDispatcherQueue_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    if (IsEqualGUID( iid, &IID_IDispatcherQueue2 ))
++    {
++        *out = &impl->IDispatcherQueue2_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI dispatcher_queue_AddRef( IDispatcherQueue *iface )
++{
++    struct dispatcher_queue *impl = impl_from_IDispatcherQueue( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p increasing ref to %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI dispatcher_queue_Release( IDispatcherQueue *iface )
++{
++    struct dispatcher_queue *impl = impl_from_IDispatcherQueue( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    TRACE( "iface %p decreasing ref to %lu.\n", iface, ref );
++    if (!ref)
++    {
++        struct queue_item *item, *next_item;
++        struct shutdown_starting_listener *sl, *next_sl;
++        struct shutdown_completed_listener *cl, *next_cl;
++
++        if (dq_tls_index != TLS_OUT_OF_INDEXES && TlsGetValue( dq_tls_index ) == impl)
++            TlsSetValue( dq_tls_index, NULL );
++        if (impl->hwnd && GetCurrentThreadId() == impl->thread_id)
++            DestroyWindow( impl->hwnd );
++
++        LIST_FOR_EACH_ENTRY_SAFE( item, next_item, &impl->items, struct queue_item, entry )
++        {
++            list_remove( &item->entry );
++            IDispatcherQueueHandler_Release( item->callback );
++            free( item );
++        }
++        LIST_FOR_EACH_ENTRY_SAFE( sl, next_sl, &impl->shutdown_starting_listeners, struct shutdown_starting_listener, entry )
++        {
++            list_remove( &sl->entry );
++            ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs_Release( sl->handler );
++            free( sl );
++        }
++        LIST_FOR_EACH_ENTRY_SAFE( cl, next_cl, &impl->shutdown_completed_listeners, struct shutdown_completed_listener, entry )
++        {
++            list_remove( &cl->entry );
++            ITypedEventHandler_DispatcherQueue_IInspectable_Release( cl->handler );
++            free( cl );
++        }
++
++        if (impl->thread_handle) CloseHandle( impl->thread_handle );
++        if (impl->ready_event) CloseHandle( impl->ready_event );
++        if (impl->shutdown_done_event) CloseHandle( impl->shutdown_done_event );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI dispatcher_queue_GetIids( IDispatcherQueue *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI dispatcher_queue_GetRuntimeClassName( IDispatcherQueue *iface, HSTRING *class_name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_System_DispatcherQueue,
++            wcslen( RuntimeClass_Windows_System_DispatcherQueue ), class_name );
++}
++
++static HRESULT WINAPI dispatcher_queue_GetTrustLevel( IDispatcherQueue *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI dispatcher_queue_CreateTimer( IDispatcherQueue *iface, IDispatcherQueueTimer **result )
++{
++    struct dispatcher_queue *impl = impl_from_IDispatcherQueue( iface );
++    struct dispatcher_queue_timer *timer;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++    if (!result) return E_POINTER;
++    *result = NULL;
++
++    if (!(timer = calloc( 1, sizeof( *timer ) ))) return E_OUTOFMEMORY;
++    timer->IDispatcherQueueTimer_iface.lpVtbl = &dispatcher_queue_timer_vtbl;
++    timer->ref = 1;
++    timer->queue = impl;
++    timer->is_repeating = TRUE;
++    list_init( &timer->tick_listeners );
++
++    IDispatcherQueue_AddRef( iface );
++    EnterCriticalSection( &impl->cs );
++    timer->timer_id = ++impl->next_timer_id;
++    list_add_tail( &impl->timers, &timer->entry );
++    LeaveCriticalSection( &impl->cs );
++
++    *result = &timer->IDispatcherQueueTimer_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI dispatcher_queue_TryEnqueueWithPriority( IDispatcherQueue *iface,
++        DispatcherQueuePriority priority, IDispatcherQueueHandler *callback, boolean *result )
++{
++    struct dispatcher_queue *impl = impl_from_IDispatcherQueue( iface );
++    struct queue_item *item, *cur;
++    struct list *insert_before;
++    HWND hwnd;
++
++    TRACE( "iface %p, priority %d, callback %p, result %p.\n", iface, priority, callback, result );
++
++    if (!callback || !result) return E_POINTER;
++    *result = FALSE;
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->shut_down || !impl->hwnd)
++    {
++        LeaveCriticalSection( &impl->cs );
++        return S_OK;
++    }
++
++    if (!(item = calloc( 1, sizeof( *item ) )))
++    {
++        LeaveCriticalSection( &impl->cs );
++        return E_OUTOFMEMORY;
++    }
++    item->callback = callback;
++    item->priority = priority;
++    IDispatcherQueueHandler_AddRef( callback );
++
++    /* Maintain descending priority order (High=10 > Normal=0 > Low=-10), FIFO within same priority */
++    insert_before = &impl->items;
++    LIST_FOR_EACH_ENTRY( cur, &impl->items, struct queue_item, entry )
++    {
++        if (cur->priority < priority)
++        {
++            insert_before = &cur->entry;
++            break;
++        }
++    }
++    list_add_before( insert_before, &item->entry );
++    hwnd = impl->hwnd;
++    LeaveCriticalSection( &impl->cs );
++
++    PostMessageW( hwnd, WM_DQ_PROCESS_ITEMS, 0, 0 );
++    *result = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI dispatcher_queue_TryEnqueue( IDispatcherQueue *iface,
++        IDispatcherQueueHandler *callback, boolean *result )
++{
++    return dispatcher_queue_TryEnqueueWithPriority( iface, DispatcherQueuePriority_Normal, callback, result );
++}
++
++static HRESULT WINAPI dispatcher_queue_add_ShutdownStarting( IDispatcherQueue *iface,
++        ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs *handler,
++        EventRegistrationToken *token )
++{
++    struct dispatcher_queue *impl = impl_from_IDispatcherQueue( iface );
++    struct shutdown_starting_listener *listener;
++
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++    if (!handler || !token) return E_POINTER;
++    if (!(listener = calloc( 1, sizeof( *listener ) ))) return E_OUTOFMEMORY;
++
++    ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs_AddRef( handler );
++    listener->handler = handler;
++
++    EnterCriticalSection( &impl->cs );
++    listener->token.value = ++impl->next_token;
++    list_add_tail( &impl->shutdown_starting_listeners, &listener->entry );
++    *token = listener->token;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI dispatcher_queue_remove_ShutdownStarting( IDispatcherQueue *iface,
++        EventRegistrationToken token )
++{
++    struct dispatcher_queue *impl = impl_from_IDispatcherQueue( iface );
++    struct shutdown_starting_listener *sl, *next;
++    ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs *to_release = NULL;
++
++    EnterCriticalSection( &impl->cs );
++    LIST_FOR_EACH_ENTRY_SAFE( sl, next, &impl->shutdown_starting_listeners, struct shutdown_starting_listener, entry )
++    {
++        if (sl->token.value == token.value)
++        {
++            list_remove( &sl->entry );
++            to_release = sl->handler;
++            free( sl );
++            break;
++        }
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (to_release) ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs_Release( to_release );
++    return S_OK;
++}
++
++static HRESULT WINAPI dispatcher_queue_add_ShutdownCompleted( IDispatcherQueue *iface,
++        ITypedEventHandler_DispatcherQueue_IInspectable *handler, EventRegistrationToken *token )
++{
++    struct dispatcher_queue *impl = impl_from_IDispatcherQueue( iface );
++    struct shutdown_completed_listener *listener;
++
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++    if (!handler || !token) return E_POINTER;
++    if (!(listener = calloc( 1, sizeof( *listener ) ))) return E_OUTOFMEMORY;
++
++    ITypedEventHandler_DispatcherQueue_IInspectable_AddRef( handler );
++    listener->handler = handler;
++
++    EnterCriticalSection( &impl->cs );
++    listener->token.value = ++impl->next_token;
++    list_add_tail( &impl->shutdown_completed_listeners, &listener->entry );
++    *token = listener->token;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI dispatcher_queue_remove_ShutdownCompleted( IDispatcherQueue *iface,
++        EventRegistrationToken token )
++{
++    struct dispatcher_queue *impl = impl_from_IDispatcherQueue( iface );
++    struct shutdown_completed_listener *cl, *next;
++    ITypedEventHandler_DispatcherQueue_IInspectable *to_release = NULL;
++
++    EnterCriticalSection( &impl->cs );
++    LIST_FOR_EACH_ENTRY_SAFE( cl, next, &impl->shutdown_completed_listeners, struct shutdown_completed_listener, entry )
++    {
++        if (cl->token.value == token.value)
++        {
++            list_remove( &cl->entry );
++            to_release = cl->handler;
++            free( cl );
++            break;
++        }
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (to_release) ITypedEventHandler_DispatcherQueue_IInspectable_Release( to_release );
++    return S_OK;
++}
++
++static const struct IDispatcherQueueVtbl dispatcher_queue_vtbl =
++{
++    dispatcher_queue_QueryInterface,
++    dispatcher_queue_AddRef,
++    dispatcher_queue_Release,
++    /* IInspectable methods */
++    dispatcher_queue_GetIids,
++    dispatcher_queue_GetRuntimeClassName,
++    dispatcher_queue_GetTrustLevel,
++    /* IDispatcherQueue methods */
++    dispatcher_queue_CreateTimer,
++    dispatcher_queue_TryEnqueue,
++    dispatcher_queue_TryEnqueueWithPriority,
++    dispatcher_queue_add_ShutdownStarting,
++    dispatcher_queue_remove_ShutdownStarting,
++    dispatcher_queue_add_ShutdownCompleted,
++    dispatcher_queue_remove_ShutdownCompleted,
++};
++
++DEFINE_IINSPECTABLE( dispatcher_queue2, IDispatcherQueue2, struct dispatcher_queue, IDispatcherQueue_iface )
++
++static HRESULT WINAPI dispatcher_queue2_get_HasThreadAccess( IDispatcherQueue2 *iface, boolean *value )
++{
++    struct dispatcher_queue *impl = impl_from_IDispatcherQueue2( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = (GetCurrentThreadId() == impl->thread_id) ? TRUE : FALSE;
++    return S_OK;
++}
++
++static const struct IDispatcherQueue2Vtbl dispatcher_queue2_vtbl =
++{
++    dispatcher_queue2_QueryInterface,
++    dispatcher_queue2_AddRef,
++    dispatcher_queue2_Release,
++    dispatcher_queue2_GetIids,
++    dispatcher_queue2_GetRuntimeClassName,
++    dispatcher_queue2_GetTrustLevel,
++    dispatcher_queue2_get_HasThreadAccess,
++};
++
++static HRESULT create_dispatcher_queue( DISPATCHERQUEUE_THREAD_TYPE thread_type,
++        DISPATCHERQUEUE_THREAD_APARTMENTTYPE apartment_type, struct dispatcher_queue **out )
++{
++    struct dispatcher_queue *impl;
++
++    if (!(impl = calloc( 1, sizeof( *impl ) ))) return E_OUTOFMEMORY;
++    impl->IDispatcherQueue_iface.lpVtbl = &dispatcher_queue_vtbl;
++    impl->IDispatcherQueue2_iface.lpVtbl = &dispatcher_queue2_vtbl;
++    impl->ref = 1;
++    impl->thread_type = thread_type;
++    impl->apartment_type = apartment_type;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": dispatcher_queue.cs");
++    list_init( &impl->items );
++    list_init( &impl->shutdown_starting_listeners );
++    list_init( &impl->shutdown_completed_listeners );
++    list_init( &impl->timers );
++
++    if (!(impl->shutdown_done_event = CreateEventW( NULL, TRUE, FALSE, NULL )))
++    {
++        IDispatcherQueue_Release( &impl->IDispatcherQueue_iface );
++        return HRESULT_FROM_WIN32( GetLastError() );
++    }
++
++    if (thread_type == DQTYPE_THREAD_CURRENT)
++    {
++        impl->thread_id = GetCurrentThreadId();
++        impl->hwnd = dq_create_message_window( impl );
++        if (!impl->hwnd)
++        {
++            HRESULT hr = HRESULT_FROM_WIN32( GetLastError() );
++            IDispatcherQueue_Release( &impl->IDispatcherQueue_iface );
++            return hr;
++        }
++        if (dq_tls_index != TLS_OUT_OF_INDEXES)
++            TlsSetValue( dq_tls_index, impl );
++    }
++    else
++    {
++        if (!(impl->ready_event = CreateEventW( NULL, TRUE, FALSE, NULL )))
++        {
++            HRESULT hr = HRESULT_FROM_WIN32( GetLastError() );
++            IDispatcherQueue_Release( &impl->IDispatcherQueue_iface );
++            return hr;
++        }
++        /* Dedicated thread holds one reference until it exits */
++        IDispatcherQueue_AddRef( &impl->IDispatcherQueue_iface );
++        if (!(impl->thread_handle = CreateThread( NULL, 0, dq_dedicated_thread_proc, impl, 0, NULL )))
++        {
++            HRESULT hr = HRESULT_FROM_WIN32( GetLastError() );
++            IDispatcherQueue_Release( &impl->IDispatcherQueue_iface );
++            IDispatcherQueue_Release( &impl->IDispatcherQueue_iface );
++            return hr;
++        }
++        WaitForSingleObject( impl->ready_event, INFINITE );
++    }
++
++    *out = impl;
++    return S_OK;
++}
++
++/* Windows.System.DispatcherQueue activation factory + IDispatcherQueueStatics */
++
++static inline struct dispatcher_queue_statics *impl_from_dq_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct dispatcher_queue_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI dq_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct dispatcher_queue_statics *impl = impl_from_dq_IActivationFactory( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = &impl->IActivationFactory_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    if (IsEqualGUID( iid, &IID_IDispatcherQueueStatics ))
++    {
++        *out = &impl->IDispatcherQueueStatics_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI dq_factory_AddRef( IActivationFactory *iface )
++{
++    struct dispatcher_queue_statics *impl = impl_from_dq_IActivationFactory( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI dq_factory_Release( IActivationFactory *iface )
++{
++    struct dispatcher_queue_statics *impl = impl_from_dq_IActivationFactory( iface );
++    return InterlockedDecrement( &impl->ref );
++}
++
++static HRESULT WINAPI dq_factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI dq_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI dq_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI dq_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl dq_factory_vtbl =
++{
++    dq_factory_QueryInterface,
++    dq_factory_AddRef,
++    dq_factory_Release,
++    dq_factory_GetIids,
++    dq_factory_GetRuntimeClassName,
++    dq_factory_GetTrustLevel,
++    dq_factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( dq_statics, IDispatcherQueueStatics, struct dispatcher_queue_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI dq_statics_GetForCurrentThread( IDispatcherQueueStatics *iface, IDispatcherQueue **result )
++{
++    struct dispatcher_queue *queue;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++    if (!result) return E_POINTER;
++    *result = NULL;
++
++    if (dq_tls_index == TLS_OUT_OF_INDEXES) return S_OK;
++    queue = TlsGetValue( dq_tls_index );
++    if (queue)
++    {
++        IDispatcherQueue_AddRef( &queue->IDispatcherQueue_iface );
++        *result = &queue->IDispatcherQueue_iface;
++    }
++    return S_OK;
++}
++
++static const struct IDispatcherQueueStaticsVtbl dq_statics_vtbl =
++{
++    dq_statics_QueryInterface,
++    dq_statics_AddRef,
++    dq_statics_Release,
++    dq_statics_GetIids,
++    dq_statics_GetRuntimeClassName,
++    dq_statics_GetTrustLevel,
++    dq_statics_GetForCurrentThread,
++};
++
++static struct dispatcher_queue_statics dispatcher_queue_statics =
++{
++    {&dq_factory_vtbl},
++    {&dq_statics_vtbl},
++    1,
++};
++
++/* Windows.System.DispatcherQueueController activation factory + statics */
++
+ static inline struct dispatcher_queue_controller_statics *impl_from_IActivationFactory( IActivationFactory *iface )
+ {
+     return CONTAINING_RECORD( iface, struct dispatcher_queue_controller_statics, IActivationFactory_iface );
+@@ -93,8 +1223,8 @@
+ 
+ static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
+ {
+-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
++    *trust_level = BaseTrust;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
+@@ -116,11 +1246,7 @@
+     factory_ActivateInstance,
+ };
+ 
+-struct dispatcher_queue_controller
+-{
+-    IDispatcherQueueController IDispatcherQueueController_iface;
+-    LONG ref;
+-};
++/* IDispatcherQueueController */
+ 
+ static inline struct dispatcher_queue_controller *impl_from_IDispatcherQueueController( IDispatcherQueueController *iface )
+ {
+@@ -163,7 +1289,11 @@
+ 
+     TRACE( "iface %p decreasing ref to %lu.\n", iface, ref );
+ 
+-    if (!ref) free( impl );
++    if (!ref)
++    {
++        if (impl->queue) IDispatcherQueue_Release( &impl->queue->IDispatcherQueue_iface );
++        free( impl );
++    }
+     return ref;
+ }
+ 
+@@ -175,36 +1305,64 @@
+ 
+ static HRESULT WINAPI dispatcher_queue_controller_GetRuntimeClassName( IDispatcherQueueController *iface, HSTRING *class_name )
+ {
+-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+-    return E_NOTIMPL;
++    return WindowsCreateString( RuntimeClass_Windows_System_DispatcherQueueController,
++            wcslen( RuntimeClass_Windows_System_DispatcherQueueController ), class_name );
+ }
+ 
+ static HRESULT WINAPI dispatcher_queue_controller_GetTrustLevel( IDispatcherQueueController *iface, TrustLevel *trust_level )
+ {
+-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
++    *trust_level = BaseTrust;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI dispatcher_queue_controller_get_DispatcherQueue( IDispatcherQueueController *iface, IDispatcherQueue **value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    struct dispatcher_queue_controller *impl = impl_from_IDispatcherQueueController( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = &impl->queue->IDispatcherQueue_iface;
++    IDispatcherQueue_AddRef( *value );
++    return S_OK;
+ }
+ 
+ static HRESULT shutdown_queue_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
+ {
++    struct dispatcher_queue *queue = impl_from_IDispatcherQueue( (IDispatcherQueue *)invoker );
+     if (!called_async) return STATUS_PENDING;
++    WaitForSingleObject( queue->shutdown_done_event, INFINITE );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI dispatcher_queue_controller_ShutdownQueueAsync( IDispatcherQueueController *iface, IAsyncAction **operation )
+ {
+-    FIXME( "iface %p, operation %p stub!\n", iface, operation );
++    struct dispatcher_queue_controller *impl = impl_from_IDispatcherQueueController( iface );
++    struct dispatcher_queue *queue = impl->queue;
++    HWND hwnd = NULL;
++    BOOL need_post = FALSE;
+ 
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++
+     if (!operation) return E_POINTER;
+     *operation = NULL;
+ 
+-    return async_action_create( NULL, shutdown_queue_async, operation );
++    EnterCriticalSection( &queue->cs );
++    if (!queue->shutting_down)
++    {
++        queue->shutting_down = TRUE;
++        hwnd = queue->hwnd;
++        need_post = (hwnd != NULL);
++        if (!need_post)
++        {
++            queue->shut_down = TRUE;
++            SetEvent( queue->shutdown_done_event );
++        }
++    }
++    LeaveCriticalSection( &queue->cs );
++
++    if (need_post) PostMessageW( hwnd, WM_DQ_SHUTDOWN, 0, 0 );
++
++    return async_action_create( (IUnknown *)&queue->IDispatcherQueue_iface, shutdown_queue_async, operation );
+ }
+ 
+ static const struct IDispatcherQueueControllerVtbl dispatcher_queue_controller_vtbl =
+@@ -223,10 +1381,18 @@
+ 
+ DEFINE_IINSPECTABLE( dispatcher_queue_controller_statics, IDispatcherQueueControllerStatics, struct dispatcher_queue_controller_statics, IActivationFactory_iface )
+ 
+-static HRESULT WINAPI dispatcher_queue_controller_statics_CreateOnDedicatedThread( IDispatcherQueueControllerStatics *iface, IDispatcherQueueController **result )
++static HRESULT WINAPI dispatcher_queue_controller_statics_CreateOnDedicatedThread(
++        IDispatcherQueueControllerStatics *iface, IDispatcherQueueController **result )
+ {
+-    FIXME( "iface %p, result %p stub!\n", iface, result );
+-    return E_NOTIMPL;
++    DispatcherQueueOptions options;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++    if (!result) return E_POINTER;
++
++    options.dwSize = sizeof( options );
++    options.threadType = DQTYPE_THREAD_DEDICATED;
++    options.apartmentType = DQTAT_COM_ASTA;
++    return CreateDispatcherQueueController( options, result );
+ }
+ 
+ static const struct IDispatcherQueueControllerStaticsVtbl dispatcher_queue_controller_statics_vtbl =
+@@ -249,8 +1415,28 @@
+     1,
+ };
+ 
++static IActivationFactory *dispatcher_queue_factory = &dispatcher_queue_statics.IActivationFactory_iface;
+ static IActivationFactory *dispatcher_queue_controller_factory = &dispatcher_queue_controller_statics.IActivationFactory_iface;
+ 
++BOOL WINAPI DllMain( HINSTANCE hinst, DWORD reason, void *reserved )
++{
++    switch (reason)
++    {
++    case DLL_PROCESS_ATTACH:
++        DisableThreadLibraryCalls( hinst );
++        dq_tls_index = TlsAlloc();
++        break;
++    case DLL_PROCESS_DETACH:
++        if (!reserved && dq_tls_index != TLS_OUT_OF_INDEXES)
++        {
++            TlsFree( dq_tls_index );
++            dq_tls_index = TLS_OUT_OF_INDEXES;
++        }
++        break;
++    }
++    return TRUE;
++}
++
+ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **factory )
+ {
+     const WCHAR *name = WindowsGetStringRawBuffer( classid, NULL );
+@@ -261,6 +1447,8 @@
+ 
+     if (!wcscmp( name, RuntimeClass_Windows_System_DispatcherQueueController ))
+         IActivationFactory_QueryInterface( dispatcher_queue_controller_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( name, RuntimeClass_Windows_System_DispatcherQueue ))
++        IActivationFactory_QueryInterface( dispatcher_queue_factory, &IID_IActivationFactory, (void **)factory );
+ 
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+@@ -269,19 +1457,58 @@
+ HRESULT WINAPI CreateDispatcherQueueController( DispatcherQueueOptions options, PDISPATCHERQUEUECONTROLLER *queue_controller )
+ {
+     struct dispatcher_queue_controller *impl;
++    struct dispatcher_queue *queue;
++    HRESULT hr;
+ 
+-    FIXME( "options.dwSize = %lu, options.threadType = %d, options.apartmentType = %d, queue_controller %p semi-stub!\n",
++    TRACE( "options.dwSize = %lu, options.threadType = %d, options.apartmentType = %d, queue_controller %p.\n",
+             options.dwSize, options.threadType, options.apartmentType, queue_controller );
+ 
+     if (!queue_controller) return E_POINTER;
+     if (options.dwSize != sizeof( DispatcherQueueOptions )) return E_INVALIDARG;
+     if (options.threadType != DQTYPE_THREAD_DEDICATED && options.threadType != DQTYPE_THREAD_CURRENT) return E_INVALIDARG;
+-    if (!(impl = calloc( 1, sizeof( *impl ) ))) return E_OUTOFMEMORY;
+ 
++    if (FAILED(hr = create_dispatcher_queue( options.threadType, options.apartmentType, &queue )))
++        return hr;
++
++    if (!(impl = calloc( 1, sizeof( *impl ) )))
++    {
++        IDispatcherQueue_Release( &queue->IDispatcherQueue_iface );
++        return E_OUTOFMEMORY;
++    }
++
+     impl->IDispatcherQueueController_iface.lpVtbl = &dispatcher_queue_controller_vtbl;
+     impl->ref = 1;
++    impl->queue = queue;
+ 
+     *queue_controller = &impl->IDispatcherQueueController_iface;
+-    TRACE( "created IDispatcherQueueController %p.\n", *queue_controller );
++    TRACE( "created IDispatcherQueueController %p (queue %p).\n", *queue_controller, queue );
+     return S_OK;
+ }
++
++HRESULT WINAPI GetDispatcherQueueForCurrentThread( PDISPATCHERQUEUE *queue )
++{
++    return dq_statics_GetForCurrentThread( &dispatcher_queue_statics.IDispatcherQueueStatics_iface, queue );
++}
++
++HRESULT WINAPI CreateDispatcherQueueForCurrentThread( PDISPATCHERQUEUE *queue )
++{
++    struct dispatcher_queue *existing, *created;
++    HRESULT hr;
++
++    TRACE( "queue %p.\n", queue );
++    if (!queue) return E_POINTER;
++    *queue = NULL;
++
++    if (dq_tls_index != TLS_OUT_OF_INDEXES && (existing = TlsGetValue( dq_tls_index )))
++    {
++        IDispatcherQueue_AddRef( &existing->IDispatcherQueue_iface );
++        *queue = &existing->IDispatcherQueue_iface;
++        return S_OK;
++    }
++
++    if (FAILED(hr = create_dispatcher_queue( DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE, &created )))
++        return hr;
++
++    *queue = &created->IDispatcherQueue_iface;
++    return S_OK;
++}

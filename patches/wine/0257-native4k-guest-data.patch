@@ -1,0 +1,105 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -6080,7 +6080,11 @@
+     int prot = get_unix_prot( vprot );
+ 
+     *invalid = FALSE;
+-    if (!protonmac_shadow_enabled) return prot;
++    if (!protonmac_shadow_enabled)
++    {
++        if (view && (view->protect & VPROT_GUEST_EXEC_DATA)) return prot & ~PROT_EXEC;
++        return prot;
++    }
+     if (!view)
+     {
+         /* Every logical executable range in shadow mode must have an explicit
+@@ -6111,6 +6115,53 @@
+         }
+     }
+     return prot;
++}
++
++/* This private native-page mode is separate from the 16K shadow/C7 policy.
++ * PE32 identity is available before the initial main image creates WOW state. */
++static BOOL protonmac_native4k_guest_mode( void )
++{
++#if defined(__APPLE__) && defined(__aarch64__)
++    const char *flag = getenv( PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_FLAG_V1 );
++    if (!flag || strcmp( flag, "1" ) || protonmac_shadow_enabled || getenv( "PROTONMAC_SHADOW_ADDRESS_V1" ) ||
++        current_machine != IMAGE_FILE_MACHINE_ARM64 || host_page_size != 4096 || getpagesize() != 4096 ||
++        arm64ec_view || (peb && peb->EcCodeBitMap)) return FALSE;
++    return TRUE;
++#else
++    return FALSE;
++#endif
++}
++
++static BOOL protonmac_native4k_low_range( void *base, SIZE_T size, ULONG_PTR low, ULONG_PTR high )
++{
++    ULONG_PTR start = (ULONG_PTR)base;
++
++    if (!size) return FALSE;
++    if (base)
++    {
++        if (start > UINT32_MAX || size - 1 > UINT32_MAX - start) return FALSE;
++        if (low && start < low) return FALSE;
++        if (high && (start > high || size - 1 > high - start)) return FALSE;
++        return TRUE;
++    }
++    /* A ZeroBits ceiling may legitimately have a zero lower bound.  A null
++       base without an explicit low-32 ceiling does not identify guest data. */
++    return high && high <= UINT32_MAX && low <= high && size - 1 <= high - low;
++}
++
++static BOOL protonmac_native4k_guest_private( void *base, SIZE_T size, ULONG_PTR low, ULONG_PTR high, unsigned int vprot )
++{
++    return protonmac_native4k_guest_mode() && peb && is_wow64() && main_image_info.Machine == IMAGE_FILE_MACHINE_I386 &&
++           protonmac_native4k_low_range( base, size, low, high ) &&
++           !(vprot & (VPROT_SYSTEM|VPROT_ARM64EC|VPROT_JIT|VPROT_PLACEHOLDER|VPROT_FREE_PLACEHOLDER|SEC_IMAGE));
++}
++
++static BOOL protonmac_native4k_pe32_image( const struct pe_image_info *info, SIZE_T size, unsigned int vprot )
++{
++    return protonmac_native4k_guest_mode() && info && info->machine == IMAGE_FILE_MACHINE_I386 &&
++           size && size - 1 <= UINT32_MAX &&
++           !(vprot & (VPROT_SYSTEM | VPROT_ARM64EC | VPROT_JIT |
++                      VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER));
+ }
+ 
+ 
+@@ -6924,6 +6975,7 @@
+ 
+ static BOOL is_managed_exec_view( const struct file_view *view )
+ {
++    if (!protonmac_shadow_enabled && view && (view->protect & VPROT_GUEST_EXEC_DATA)) return TRUE;
+     return protonmac_shadow_enabled && view &&
+            ((view->protect & (VPROT_JIT | VPROT_GUEST_EXEC_DATA)) ||
+             (is_arm64ec() && (view->protect & VPROT_ARM64EC)));
+@@ -10447,6 +10499,8 @@
+         !(vprot & (VPROT_ARM64EC | VPROT_SYSTEM | VPROT_PLACEHOLDER |
+                    VPROT_FREE_PLACEHOLDER | VPROT_JIT | SEC_IMAGE)))
+         vprot |= VPROT_GUEST_EXEC_DATA;
++    if (protonmac_native4k_guest_private( base, size, limit_low, limit_high, vprot ))
++        vprot |= VPROT_GUEST_EXEC_DATA;
+     unix_prot = get_unix_prot( vprot );
+ 
+ #if !defined(__APPLE__) || !defined(__aarch64__) || !defined(MAP_JIT)
+@@ -11958,6 +12012,10 @@
+     ULONG_PTR start, end;
+     BOOL top_down = (image_info->image_charact & IMAGE_FILE_DLL) &&
+                     (image_info->image_flags & IMAGE_FLAGS_ImageDynamicallyRelocated);
++
++    /* PE32 is authoritative guest identity before main PEB/WOW64 state exists. */
++    if (protonmac_native4k_pe32_image( image_info, size, vprot ))
++        vprot |= VPROT_GUEST_EXEC_DATA;
+ 
+     if (protonmac_fixed_identity_image_eligible( image_info, size ))
+     {
+@@ -15064,7 +15122,6 @@
+             if (attributes & MEM_EXTENDED_PARAMETER_EC_CODE) vprot |= VPROT_JIT;
+             if (protonmac_native4k_jit) vprot |= VPROT_JIT | VPROT_NATIVE4K_DIAGNOSTIC_JIT;
+ #endif
+-
+             if (vprot & VPROT_WRITECOPY) status = STATUS_INVALID_PAGE_PROTECTION;
+             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
+             else if (shadow_request)

@@ -1,0 +1,56 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: check a WoW64 alias buffer's write access on its guest pages
+
+  Under the shadow address model a 32-bit buffer reaches native code as the
+  aperture alias of its guest range.  The alias is deliberately not a view,
+  so check_write_access read its protection bytes as zero and refused every
+  alias buffer with STATUS_INVALID_USER_BUFFER.  That broke each server ioctl
+  with a reply buffer (virtual_locked_server_call) and each retried read or
+  recvmsg into guest memory.  Winsock bind() is one: 32-bit Source games
+  quit with "Couldn't allocate any server IP port".
+
+  check_write_access now resolves an alias to its logical view, the way
+  update_write_watches already does, and checks the guest pages at guest page
+  size, temporarily lifting write watches on them exactly as before.  Every
+  other address takes the unchanged host-page path.
+
+
+---
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -14080,8 +14080,34 @@
+ static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_watch )
+ {
+     size_t i;
+-    char *addr = ROUND_ADDR( base, host_page_mask );
++    char *addr;
++    struct file_view *view;
++    void *logical = base;
++
++    /* ProtonMac (Wine 0220): a 32-bit WoW64 buffer reaches native code as the
++     * aperture alias of its guest range, and the alias is not a view, so its
++     * protection bytes read as zero and every alias buffer (an AFD ioctl reply,
++     * a retried read) was refused with STATUS_INVALID_USER_BUFFER.  Check the
++     * logical guest pages the alias stands for instead, at guest page size. */
++    if (protonmac_shadow_enabled && size && !find_view( base, size ) &&
++        (view = protonmac_resolve_view_range_locked( &logical, size )) &&
++        protonmac_is_shadow_view( view ))
++    {
++        addr = ROUND_ADDR( logical, page_mask );
++        size = ROUND_SIZE( logical, size, page_mask );
++        for (i = 0; i < size; i += page_size)
++        {
++            BYTE vprot = get_page_vprot( addr + i );
++            if (vprot & VPROT_WRITEWATCH) *has_write_watch = TRUE;
++            if (!(get_unix_prot( vprot & ~VPROT_WRITEWATCH ) & PROT_WRITE))
++                return STATUS_INVALID_USER_BUFFER;
++        }
++        if (*has_write_watch && mprotect_range( addr, size, 0, VPROT_WRITEWATCH ))
++            return STATUS_ACCESS_DENIED;  /* failed to temporarily enable write access */
++        return STATUS_SUCCESS;
++    }
+ 
++    addr = ROUND_ADDR( base, host_page_mask );
+     size = ROUND_SIZE( base, size, host_page_mask );
+     for (i = 0; i < size; i += host_page_size)
+     {

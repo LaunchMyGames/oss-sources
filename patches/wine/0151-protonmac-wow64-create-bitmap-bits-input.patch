@@ -1,0 +1,58 @@
+--- a/dlls/wow64win/gdi.c
++++ b/dlls/wow64win/gdi.c
+@@ -386,21 +386,54 @@
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreateBitmap( UINT *args )
+ {
+     INT width = get_ulong( &args );
+     INT height = get_ulong( &args );
+     UINT planes = get_ulong( &args );
+     UINT bpp = get_ulong( &args );
+     const void *bits = get_ptr( &args );
+ 
+-    return HandleToUlong( NtGdiCreateBitmap( width, height, planes, bpp, bits ));
++    ULONGLONG abs_width, abs_height, stride, size;
++    UINT native_bpp;
++    BYTE *owned;
++
++    if (!bits) return HandleToUlong( NtGdiCreateBitmap( width, height, planes, bpp, NULL ));
++    /* Match native bitmap input layout, including WORD-aligned rows and
++     * native rounding of noncanonical bit depths. Never pass logical bits
++     * through CreateBitmap's internal SetBitmapBits call. */
++    if (!width || !height || width > 0x7ffffff || height > 0x7ffffff || planes != 1 || bpp > 32)
++        return HandleToUlong( NtGdiCreateBitmap( width, height, planes, bpp, NULL ));
++    abs_width = width < 0 ? -(LONGLONG)width : width;
++    abs_height = height < 0 ? -(LONGLONG)height : height;
++    if (abs_width > 0x7ffffff || abs_height > 0x7ffffff) goto invalid;
++    native_bpp = bpp == 1 ? 1 : bpp <= 4 ? 4 : bpp <= 8 ? 8 :
++                 bpp <= 16 ? 16 : bpp <= 24 ? 24 : 32;
++    stride = ((abs_width * native_bpp + 15) >> 3) & ~1ull;
++    size = stride * abs_height;
++    /* Native initialization passes its byte count through a signed LONG. */
++    if (!size || size > INT_MAX) goto invalid;
++    if (!(owned = Wow64AllocateTemp( size )))
++    {
++        set_last_error32( ERROR_NOT_ENOUGH_MEMORY );
++        return 0;
++    }
++    if (ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( bits ), size,
++            PROTONMAC_WOW64_GUEST_ACCESS_READ, owned ))
++    {
++        set_last_error32( ERROR_NOACCESS );
++        return 0;
++    }
++    return HandleToUlong( NtGdiCreateBitmap( width, height, planes, bpp, owned ));
++invalid:
++    set_last_error32( ERROR_INVALID_PARAMETER );
++    return 0;
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreateClientObj( UINT *args )
+ {
+     ULONG type = get_ulong( &args );
+ 
+     return HandleToUlong( NtGdiCreateClientObj( type ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreateCompatibleBitmap( UINT *args )

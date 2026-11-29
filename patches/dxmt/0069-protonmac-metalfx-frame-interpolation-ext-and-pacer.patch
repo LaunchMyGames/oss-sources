@@ -1,0 +1,345 @@
+Subject: [PATCH] protonmac: D3D12 COM extensions for optional frame interpolation
+
+Add IMTLD3D12GraphicsCommandListFrameGen and IMTLD3D12SwapChainFrameGen
+COM interfaces so external upscaler/FG loaders can pass frame inputs
+and programmatic activation through DXMT's hook ABI.
+---
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index 9c91ee9..9b9b2f6 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -33,6 +33,7 @@ enum class EncoderType {
+   Compute,
+   Resolve,
+   TemporalUpscale,
++  FrameGenInputs,
+ };
+ 
+ struct EncoderData {
+@@ -150,4 +151,17 @@ struct TemporalUpscaleEncoderData : EncoderData {
+   WMTFXTemporalScalerProps props;
+ };
+ 
++struct FrameGenInputsEncoderData : EncoderData {
++  TextureViewRef depth;
++  TextureViewRef motion_vector;
++  WMTFXTemporalScalerProps props{};
++  float delta_time_seconds = 0.0f;
++  float near_plane = 0.0f;
++  float far_plane = 0.0f;
++  float field_of_view_degrees = 0.0f;
++  float aspect_ratio = 0.0f;
++  UINT motion_modes = 0;
++  bool update_camera_only = false;
++};
++
+ }; // namespace dxmt
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 071f446..a628118 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -353,6 +353,20 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+     BOOL STDMETHODCALLTYPE SupportsTemporalUpscale() final { return owner->device_->GetMTLDevice().supportsFXTemporalScaler(); }
+   } ext3_{this};
+ 
++  struct FrameGenImpl final : public IMTLD3D12GraphicsCommandListFrameGen {
++    explicit FrameGenImpl(MTLD3D12GraphicsCommandListImpl *list) : owner(list) {}
++    MTLD3D12GraphicsCommandListImpl *const owner;
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) final { return owner->QueryInterface(riid, ppvObject); }
++    ULONG STDMETHODCALLTYPE AddRef() final { return owner->AddRef(); }
++    ULONG STDMETHODCALLTYPE Release() final { return owner->Release(); }
++    HRESULT STDMETHODCALLTYPE RecordFrameGenInputs(const MTL_FRAMEGEN_INPUTS_D3D12_DESC *pDesc) final {
++      return owner->RecordFrameGenInputs(pDesc);
++    }
++    BOOL STDMETHODCALLTYPE SupportsFrameInterpolation() final {
++      return owner->device_->GetMTLDevice().supportsFXFrameInterpolator();
++    }
++  } framegen_ext_{this};
++
+   Com<MTLD3D12CommandAllocatorImpl, false> allocator_;
+ 
+   /* state */
+@@ -573,6 +587,11 @@ public:
+       *ppvObject = static_cast<IMTLD3D12GraphicsCommandListExt3 *>(&ext3_);
+       return S_OK;
+     }
++    if (riid == __uuidof(IMTLD3D12GraphicsCommandListFrameGen)) {
++      AddRef();
++      *ppvObject = static_cast<IMTLD3D12GraphicsCommandListFrameGen *>(&framegen_ext_);
++      return S_OK;
++    }
+ 
+     if (logQueryInterfaceError(__uuidof(ID3D12GraphicsCommandList), riid)) {
+       WARN("D3D12GraphicsCommandList: Unknown interface query ", str::format(riid));
+@@ -2048,6 +2067,51 @@ public:
+     return S_OK;
+   };
+ 
++  HRESULT
++  RecordFrameGenInputs(const MTL_FRAMEGEN_INPUTS_D3D12_DESC *pDesc) {
++    if (!pDesc)
++      return E_INVALIDARG;
++    const bool has_textures = pDesc->Depth && pDesc->MotionVector;
++    Rc<Texture> depth, motion;
++    WMTPixelFormat motion_format = WMTPixelFormatInvalid;
++    if (has_textures) {
++      depth = static_cast<MTLD3D12Resource *>(pDesc->Depth)->texture;
++      motion = static_cast<MTLD3D12Resource *>(pDesc->MotionVector)->texture;
++      if (!depth || !motion)
++        return E_INVALIDARG;
++      motion_format = TemporalMotionVectorFormat(motion->pixelFormat());
++      if (motion_format == WMTPixelFormatInvalid)
++        return E_FAIL;
++    }
++    allocator_->InvalidateCurrentPass();
++    auto pass = allocator_->AllocatePass<FrameGenInputsEncoderData>();
++    pass->type = EncoderType::FrameGenInputs;
++    pass->update_camera_only = !has_textures;
++    if (has_textures) {
++      pass->depth = depth->view(depth->fullView);
++      TextureViewDescriptor mv_desc;
++      mv_desc.format = motion_format;
++      mv_desc.type = WMTTextureType2D;
++      mv_desc.firstMiplevel = 0;
++      mv_desc.miplevelCount = 1;
++      mv_desc.firstArraySlice = 0;
++      mv_desc.arraySize = 1;
++      pass->motion_vector = motion->view(motion->createView(mv_desc));
++      pass->props = WMTFXTemporalScalerProps{
++          pDesc->InputContentWidth, pDesc->InputContentHeight, (bool)pDesc->InReset, (bool)pDesc->DepthReversed,
++          pDesc->MotionVectorScaleX, pDesc->MotionVectorScaleY, pDesc->JitterOffsetX, pDesc->JitterOffsetY, 1.0f,
++      };
++      pass->motion_modes = pDesc->MotionModes;
++    }
++    pass->delta_time_seconds = pDesc->DeltaTimeSeconds;
++    pass->near_plane = pDesc->NearPlane;
++    pass->far_plane = pDesc->FarPlane;
++    pass->field_of_view_degrees = pDesc->FieldOfViewDegrees;
++    pass->aspect_ratio = pDesc->AspectRatio;
++    allocator_->InvalidateCurrentPass();
++    return S_OK;
++  };
++
+   void STDMETHODCALLTYPE
+   IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY Topology) {
+     topology_ = Topology;
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index a2ce994..c79c299 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -546,15 +546,41 @@ public:
+             EncodeTemporalRegionCopies(end_scaler, &*data->post_copy, 1);
+           end_scaler.updateFence(fence_);
+           end_scaler.endEncoding();
+-          if (FrameGenerator::enabled()) {
+-            /* ProtonMac: keep this frame's depth and motion vectors for frame interpolation at Present */
+-            // A cropped atlas output supplies motion for just one viewport.
+-            // The frame interpolator needs matching motion for the whole frame.
+-            // The current frame interpolator expects unjittered, render-resolution vectors.
+-            const bool compatible_input = !data->post_copy && !data->motion_modes;
++          {
++            /* ProtonMac: keep this frame's depth, motion vectors, and linked temporal scaler for frame interpolation
++               at Present (supports XeSS, DLSS, and FSR 2/3, including DRS subrects and high-res/jittered MVs). */
++            const bool compatible_input = !data->post_copy;
+             framegen_inputs_.depth = compatible_input ? data->depth : TextureViewRef{};
+             framegen_inputs_.motion = compatible_input ? data->motion_vector : TextureViewRef{};
++            framegen_inputs_.scaler =
++                (compatible_input && data->scaler) ? WMT::Reference<WMT::FXTemporalScaler>(data->scaler->scaler())
++                                                   : WMT::Reference<WMT::FXTemporalScaler>{};
++            framegen_inputs_.props = data->props;
++            framegen_inputs_.motion_modes = data->motion_modes;
++            framegen_inputs_.serial++;
++          }
++          break;
++        }
++        case EncoderType::FrameGenInputs: {
++          auto data = static_cast<FrameGenInputsEncoderData *>(current);
++          if (data->near_plane > 0.0f) {
++            framegen_inputs_.near_plane = data->near_plane;
++            framegen_inputs_.far_plane = data->far_plane;
++            framegen_inputs_.field_of_view_degrees = data->field_of_view_degrees;
++            framegen_inputs_.aspect_ratio = data->aspect_ratio;
++          }
++          if (data->delta_time_seconds > 0.0f)
++            framegen_inputs_.delta_time_seconds = data->delta_time_seconds;
++          if (!data->update_camera_only) {
++            const bool same_inputs = framegen_inputs_.scaler &&
++                data->depth.texture() == framegen_inputs_.depth.texture() &&
++                data->motion_vector.texture() == framegen_inputs_.motion.texture();
++            framegen_inputs_.depth = data->depth;
++            framegen_inputs_.motion = data->motion_vector;
++            if (!same_inputs)
++              framegen_inputs_.scaler = {};
+             framegen_inputs_.props = data->props;
++            framegen_inputs_.motion_modes = data->motion_modes;
+             framegen_inputs_.serial++;
+           }
+           break;
+diff --git a/src/d3d12/d3d12_interfaces.hpp b/src/d3d12/d3d12_interfaces.hpp
+index 63f25bf..28c30df 100644
+--- a/src/d3d12/d3d12_interfaces.hpp
++++ b/src/d3d12/d3d12_interfaces.hpp
+@@ -75,3 +75,35 @@ DEFINE_COM_INTERFACE("018ce219-8afe-4b3a-8fa5-cfc4cde84fc6", IMTLD3D12DeviceTemp
+   virtual BOOL STDMETHODCALLTYPE SupportsReactiveMask() = 0;
+   virtual HRESULT STDMETHODCALLTYPE ReleaseTemporalScalerHistory(UINT64 HistoryOwner) = 0;
+ };
++
++/* ProtonMac: Frame generation inputs & programmatic swapchain activation (FSR 3 FG / DLSS-G / XeSS / DLSS). */
++struct MTL_FRAMEGEN_INPUTS_D3D12_DESC {
++  ID3D12Resource *Depth;        // optional when only updating camera frustum after TemporalUpscale
++  ID3D12Resource *MotionVector; // optional when only updating camera frustum after TemporalUpscale
++  UINT InputContentWidth;
++  UINT InputContentHeight;
++  BOOL InReset;
++  BOOL DepthReversed;
++  BOOL MotionVectorInDisplayRes;
++  FLOAT MotionVectorScaleX;
++  FLOAT MotionVectorScaleY;
++  FLOAT JitterOffsetX;
++  FLOAT JitterOffsetY;
++  FLOAT DeltaTimeSeconds;
++  FLOAT NearPlane;
++  FLOAT FarPlane;
++  FLOAT FieldOfViewDegrees;
++  FLOAT AspectRatio;
++  UINT MotionModes;
++};
++
++DEFINE_COM_INTERFACE("3d8e1a92-6f4b-4c71-b205-9e4f8c1d2a73", IMTLD3D12GraphicsCommandListFrameGen) : public IUnknown {
++  virtual HRESULT STDMETHODCALLTYPE RecordFrameGenInputs(const MTL_FRAMEGEN_INPUTS_D3D12_DESC *pDesc) = 0;
++  virtual BOOL STDMETHODCALLTYPE SupportsFrameInterpolation() = 0;
++};
++
++DEFINE_COM_INTERFACE("9b5c2f41-8a3e-4d19-9c67-4e2b1a8f5d30", IMTLD3D12SwapChainFrameGen) : public IUnknown {
++  virtual BOOL STDMETHODCALLTYPE IsFrameGenerationSupported() = 0;
++  virtual HRESULT STDMETHODCALLTYPE SetFrameGenerationEnabled(BOOL Enabled) = 0;
++  virtual HRESULT STDMETHODCALLTYPE SetFrameGenerationUITexture(ID3D12Resource *pUITexture, BOOL Composited) = 0;
++};
+diff --git a/src/d3d12/d3d12_swapchain.cpp b/src/d3d12/d3d12_swapchain.cpp
+index c81af92..c44df24 100644
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "d3d12_device.hpp"
+ #include "d3d12_framegen.hpp"
++#include "d3d12_interfaces.hpp"
+ #include "dxmt_protonmac_frame_file.hpp"
+ #include "dxgi_interfaces.h"
+ #include "dxgi_object.hpp"
+@@ -154,7 +155,27 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
+   ProtonMacFrameFile frame_file_{12};
+   Rc<SpatialScaler> metalfx_scaler_;
+   WMT::Reference<WMT::Texture> upscaled_;
+-  std::unique_ptr<FrameGenerator> framegen_; /* ProtonMac: only with DXMT_METALFX_FRAME_INTERPOLATION=1 */
++  std::unique_ptr<FrameGenerator> framegen_; /* ProtonMac: DXMT_METALFX_FRAME_INTERPOLATION=1 or FSR3/DLSS-G API */
++  bool env_framegen_forced_ = false;
++
++  struct SwapChainFrameGenImpl final : public IMTLD3D12SwapChainFrameGen {
++    MTLD3D12SwapChain *owner;
++    explicit SwapChainFrameGenImpl(MTLD3D12SwapChain *sc) : owner(sc) {}
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) final {
++      return owner->QueryInterface(riid, ppvObject);
++    }
++    ULONG STDMETHODCALLTYPE AddRef() final { return owner->AddRef(); }
++    ULONG STDMETHODCALLTYPE Release() final { return owner->Release(); }
++    BOOL STDMETHODCALLTYPE IsFrameGenerationSupported() final {
++      return owner->device_->GetMTLDevice().supportsFXFrameInterpolator();
++    }
++    HRESULT STDMETHODCALLTYPE SetFrameGenerationEnabled(BOOL Enabled) final {
++      return owner->SetProgrammaticFrameGeneration(Enabled != FALSE);
++    }
++    HRESULT STDMETHODCALLTYPE SetFrameGenerationUITexture(ID3D12Resource *pUITexture, BOOL Composited) final {
++      return owner->SetFrameGenerationUITexture(pUITexture, Composited != FALSE);
++    }
++  } framegen_iface_{this};
+   HUDState hud;
+   double init_refresh_rate_ = DBL_MAX;
+   int preferred_max_frame_rate = 0;
+@@ -204,7 +225,8 @@ public:
+     if (FrameGenerator::enabled()) {
+       if (pDevice->GetMTLDevice().supportsFXFrameInterpolator()) {
+         framegen_ = std::make_unique<FrameGenerator>(pDevice->GetMTLDevice());
+-        WARN("MetalFX frame interpolation: enabled for this swap chain (needs a temporal upscaler: XeSS or DLSS)");
++        env_framegen_forced_ = true;
++        WARN("MetalFX frame interpolation: enabled for this swap chain (XeSS, DLSS, or FSR 2/3)");
+       } else {
+         WARN("MetalFX frame interpolation: requested but not supported by this macOS version or device");
+       }
+@@ -280,6 +302,12 @@ public:
+       return S_OK;
+     }
+ 
++    if (riid == __uuidof(IMTLD3D12SwapChainFrameGen)) {
++      AddRef();
++      *ppvObject = static_cast<IMTLD3D12SwapChainFrameGen *>(&framegen_iface_);
++      return S_OK;
++    }
++
+     if (logQueryInterfaceError(__uuidof(IDXGISwapChain1), riid)) {
+       WARN("DXGISwapChain: Unknown interface query ", str::format(riid));
+     }
+@@ -822,6 +850,42 @@ public:
+     return E_NOTIMPL;
+   };
+ 
++  HRESULT
++  SetProgrammaticFrameGeneration(bool enabled) {
++    if (enabled) {
++      if (!device_->GetMTLDevice().supportsFXFrameInterpolator())
++        return DXGI_ERROR_UNSUPPORTED;
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      if (!framegen_) {
++        framegen_ = std::make_unique<FrameGenerator>(device_->GetMTLDevice());
++        WARN("MetalFX frame interpolation: activated via in-game Frame Generation API (FSR 3 / DLSS-G)");
++      }
++      framegen_->setRuntimeEnabled(true);
++      return S_OK;
++    }
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    if (framegen_ && !env_framegen_forced_) {
++      framegen_->cancelAndWait();
++      framegen_->setRuntimeEnabled(false);
++    }
++    return S_OK;
++  }
++
++  HRESULT
++  SetFrameGenerationUITexture(ID3D12Resource *ui, bool composited) {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    if (!framegen_)
++      return S_OK;
++    TextureViewRef view;
++    if (ui) {
++      auto res = static_cast<MTLD3D12Resource *>(ui);
++      if (res->texture)
++        view = res->texture->view(res->texture->fullView);
++    }
++    framegen_->setUITexture(std::move(view), composited);
++    return S_OK;
++  }
++
+   DXMT_HOTPATCHABLE
+   HRESULT
+   STDMETHODCALLTYPE
+@@ -841,9 +905,10 @@ public:
+ 
+     RefitToLayer();
+ 
++    FrameGenerator *active_fg = (framegen_ && framegen_->valid() && framegen_->runtimeEnabled()) ? framegen_.get() : nullptr;
+     auto &backbuffer = backbuffers_[presentation_count_ % backbuffers_.size()];
+     hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, vsync_duration,
+-                         metalfx_scaler_.ptr(), upscaled_, framegen_.get());
++                         metalfx_scaler_.ptr(), upscaled_, active_fg);
+ 
+     presentation_count_ += 1;
+ 
+@@ -852,7 +917,7 @@ public:
+     if (hr == S_OK) {
+       uint64_t busy = frame_file_.canMeasureQueue() ? queue_->TakeFrameStatsBusy(reinterpret_cast<uintptr_t>(this)) : UINT64_MAX;
+       frame_file_.end(desc_.Width, desc_.Height, layer_width_, layer_height_, metalfx_scaler_ != nullptr,
+-                      framegen_ != nullptr, busy);
++                      active_fg != nullptr, busy);
+     } else {
+       frame_file_.restart();
+     }

@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "sources": {
+    "dxmt": {
+      "commit": "50102f994b406f58f56d5d09f2ad20f9b90390a2",
+      "license": "LGPL-2.1-or-later",
+      "ref": "main@50102f9",
+      "repository": "https://github.com/3Shain/dxmt.git",
+      "requiredPaths": [
+        "build-arm64ec.txt",
+        "meson.build",
+        "src/d3d11/meson.build",
+        "src/dxgi/meson.build",
+        "src/winemetal/unix/meson.build"
+      ],
+      "submodules": true
+    },
+    "llvm-mingw": {
+      "commit": "170b7e1ec4ad1d9264e6ba320cd4d02f96299c60",
+      "license": "Apache-2.0 WITH LLVM-exception",
+      "ref": "20260616",
+      "repository": "https://github.com/mstorsjo/llvm-mingw.git",
+      "requiredPaths": [
+        "build-all.sh",
+        "build-llvm.sh"
+      ],
+      "submodules": false
+    },
+    "wine": {
+      "commit": "f6c044e1890e84a4aa5e77e76ba7276a615630e1",
+      "license": "LGPL-2.1-or-later",
+      "ref": "wine-11.11",
+      "repository": "https://gitlab.winehq.org/wine/wine.git",
+      "requiredPaths": [
+        "configure",
+        "dlls/ntdll/unix/virtual.c",
+        "dlls/winemac.drv"
+      ],
+      "submodules": false
+    }
+  }
+}

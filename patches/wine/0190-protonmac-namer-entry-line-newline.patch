@@ -1,0 +1,31 @@
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 0aa6ce1..d1a5e2b 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -14620,7 +14620,7 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
+      * share its thread and would inherit a stale tag. */
+     if (protonmac_shadow_enabled && zero_bits && *size_ptr >= 0x100000)
+     {
+-        protonmac_namer_emit( "entry AVM zb %#lx -> limit %p size %08lx base %p type %#x prot %#x ra +%lx",
++        protonmac_namer_emit( "entry AVM zb %#lx -> limit %p size %08lx base %p type %#x prot %#x ra +%lx\n",
+                               zero_bits, (void *)get_zero_bits_limit( zero_bits ),
+                               *size_ptr, *ret, type, protect,
+                               protonmac_namer_ra( __builtin_return_address( 0 ) ) );
+@@ -14630,7 +14630,7 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
+      * has to be produced below this point, so name the plain calls too.  Large
+      * anonymous reserves are rare enough to afford. */
+     if (protonmac_shadow_enabled && !zero_bits && !*ret && *size_ptr >= 0x100000)
+-        protonmac_namer_emit( "entry AVM zb 0 size %08lx type %#x ra +%lx",
++        protonmac_namer_emit( "entry AVM zb 0 size %08lx type %#x ra +%lx\n",
+                               *size_ptr, type,
+                               protonmac_namer_ra( __builtin_return_address( 0 ) ) );
+ 
+@@ -14790,7 +14790,7 @@ NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *s
+      * MEM_ADDRESS_REQUIREMENTS at all. */
+     if (protonmac_shadow_enabled && *size_ptr >= 0x100000)
+         protonmac_namer_emit( "entry AVX count %u low %p high %p align %p attrs %#x machine %#x"
+-                              " size %08lx base %p type %#x prot %#x ra +%lx",
++                              " size %08lx base %p type %#x prot %#x ra +%lx\n",
+                               count, (void *)limit_low, (void *)limit_high, (void *)align,
+                               attributes, machine, *size_ptr, *ret, type, protect,
+                               protonmac_namer_ra( __builtin_return_address( 0 ) ) );

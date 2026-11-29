@@ -1,0 +1,200 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] win32u: guest-visible Vulkan host memory under the shadow address model
+
+  A 32-bit vkMapMemory must return a pointer the guest can use.  On WoW64,
+  win32u allocates host-visible memory with NtAllocateVirtualMemory(zero_bits)
+  and imports it with VK_EXT_external_memory_host.  Under the shadow address
+  model that allocation is refused from unix code (the mirror must follow
+  every guest mutation), and a host mapping is never below 4 GiB, so every
+  32-bit map would fail ("returned mapping ... does not fit 32-bit pointer").
+
+  - Under shadow addressing the memory comes from the FEX-coordinated
+    private allocation that 32-bit DIB sections use
+    (virtual_protonmac_wow64_dib_memory_v1), sized to MoltenVK's
+    minImportedHostPointerAlignment.  MoltenVK imports its host alias.  The
+    allocation is released by its owner cookie when the memory is freed, and
+    on every failure path.
+  - vkMapMemory accepts a mapping inside the shadow aperture: winevulkan's
+    WoW64 thunk (Wine 0300) hands the guest its 32-bit address.
+  - Without shadow addressing, or in a 64-bit process, nothing changes.
+
+  Needs Wine 0300.  Reproducer: Support/Repro/batch7/vulkan vktri-i686.exe
+  (readback through vkMapMemory at guest 0x00250000 matches the rendered
+  triangle).
+
+---
+diff -ru a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+--- a/dlls/win32u/vulkan.c	2026-10-06 10:11:16
++++ b/dlls/win32u/vulkan.c	2026-10-06 10:11:16
+@@ -31,6 +31,7 @@
+ #include "ntstatus.h"
+ #include "win32u_private.h"
+ #include "ntuser_private.h"
++#include "wine/protonmac_wow64_dib_memory_v1.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
+ 
+@@ -120,6 +121,7 @@
+     struct vulkan_device_memory obj;
+     VkDeviceSize size;
+     void *vm_map;
++    UINT64 vm_cookie;  /* ProtonMac: owner of guest-visible host memory, 0 if none */
+ 
+     D3DKMT_HANDLE local;
+     D3DKMT_HANDLE global;
+@@ -191,8 +193,39 @@
+     return CONTAINING_RECORD( obj, struct fence, obj );
+ }
+ 
++/* ProtonMac (Wine 0301): under the shadow address model a 32-bit guest
++ * pointer is not a host address; guest memory lives at a linear aperture
++ * alias.  Unix code cannot NtAllocateVirtualMemory guest memory there (the
++ * mirror must follow every guest mutation), so memory that a WoW64 caller maps
++ * comes from the FEX-coordinated private allocation 32-bit DIB sections use.
++ * MoltenVK imports its host alias (VK_EXT_external_memory_host), and
++ * vkMapMemory returns that alias; winevulkan's thunk hands the guest its
++ * 32-bit address. */
++static ULONG_PTR wow64_shadow_aperture(void)
++{
++    if (!zero_bits) return 0;
++    return (ULONG_PTR)ntdll_protonmac_wow64_host_ptr( 0x10000 ) - 0x10000;
++}
++
++static void release_wow64_host_memory( UINT64 cookie )
++{
++    PMWOW64DibMemoryRequestV1 request =
++    {
++        .struct_size = sizeof(request),
++        .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1,
++        .operation = PM_WOW64_DIB_RELEASE_V1,
++        .owner_cookie = cookie,
++    };
++    PMWOW64DibMemoryCallV1 call = {.struct_size = sizeof(call), .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1};
++    BOOL selected = FALSE;
++    NTSTATUS status;
++
++    if ((status = virtual_protonmac_wow64_dib_memory_v1( &request, &selected, &call )))
++        WARN( "releasing guest-visible memory %#llx failed: %#x\n", (unsigned long long)cookie, (unsigned int)status );
++}
++
+ static VkResult allocate_external_host_memory( struct vulkan_device *device, VkMemoryAllocateInfo *alloc_info, uint32_t mem_flags,
+-                                               VkImportMemoryHostPointerInfoEXT *import_info )
++                                               VkImportMemoryHostPointerInfoEXT *import_info, UINT64 *cookie )
+ {
+     struct vulkan_physical_device *physical_device = device->physical_device;
+     VkMemoryHostPointerPropertiesEXT props =
+@@ -207,8 +240,39 @@
+ 
+     if (!once++) FIXME( "Using VK_EXT_external_memory_host\n" );
+ 
+-    if (NtAllocateVirtualMemory( GetCurrentProcess(), &mapping, zero_bits, &alloc_size, MEM_COMMIT, PAGE_READWRITE ))
++    if (wow64_shadow_aperture())
+     {
++        PMWOW64DibMemoryRequestV1 request =
++        {
++            .struct_size = sizeof(request),
++            .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1,
++            .operation = PM_WOW64_DIB_ALLOC_PRIVATE_V1,
++            .allocation_type = MEM_RESERVE | MEM_COMMIT,
++            .protect = PAGE_READWRITE,
++            .kind = PM_WOW64_DIB_PRIVATE_V1,
++            .zero_bits = zero_bits,
++            .size = ROUND_SIZE( alloc_size, align ),
++        };
++        PMWOW64DibMemoryCallV1 call = {.struct_size = sizeof(call), .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1};
++        BOOL selected = FALSE;
++        NTSTATUS status = virtual_protonmac_wow64_dib_memory_v1( &request, &selected, &call );
++
++        if (selected)
++        {
++            if (status)
++            {
++                ERR( "guest-visible memory allocation failed: %#x\n", (unsigned int)status );
++                return VK_ERROR_OUT_OF_HOST_MEMORY;
++            }
++            mapping = (void *)(ULONG_PTR)call.host_base;
++            *cookie = call.owner_cookie;
++            TRACE( "guest %#llx host %p size %#llx\n", (unsigned long long)call.logical_base, mapping,
++                   (unsigned long long)call.size );
++        }
++    }
++
++    if (!mapping && NtAllocateVirtualMemory( GetCurrentProcess(), &mapping, zero_bits, &alloc_size, MEM_COMMIT, PAGE_READWRITE ))
++    {
+         ERR( "NtAllocateVirtualMemory failed\n" );
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+     }
+@@ -217,6 +281,8 @@
+                                                               mapping, &props )))
+     {
+         ERR( "vkGetMemoryHostPointerPropertiesEXT failed: %d\n", res );
++        if (*cookie) release_wow64_host_memory( *cookie );
++        *cookie = 0;
+         return res;
+     }
+ 
+@@ -237,7 +303,9 @@
+         {
+             FIXME( "Not found compatible memory type\n" );
+             alloc_size = 0;
+-            NtFreeVirtualMemory( GetCurrentProcess(), &mapping, &alloc_size, MEM_RELEASE );
++            if (*cookie) release_wow64_host_memory( *cookie );
++            else NtFreeVirtualMemory( GetCurrentProcess(), &mapping, &alloc_size, MEM_RELEASE );
++            *cookie = 0;
+         }
+     }
+ 
+@@ -878,6 +946,7 @@
+     BOOL nt_shared = FALSE;
+     uint32_t mem_flags;
+     void *mapping = NULL;
++    UINT64 vm_cookie = 0;
+     VkResult res;
+ 
+     for (next = &prev->pNext; *next; prev = *next, next = &(*next)->pNext)
+@@ -919,10 +988,15 @@
+     /* For host visible memory, we try to use VK_EXT_external_memory_host on wow64 to ensure that mapped pointer is 32-bit. */
+     mem_flags = physical_device->memory_properties.memoryTypes[alloc_info->memoryTypeIndex].propertyFlags;
+     if (physical_device->external_memory_align && (mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !pointer_info &&
+-        (res = allocate_external_host_memory( device, alloc_info, mem_flags, &host_pointer_info )))
++        (res = allocate_external_host_memory( device, alloc_info, mem_flags, &host_pointer_info, &vm_cookie )))
+         return res;
+ 
+-    if (!(memory = calloc( 1, sizeof(*memory) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    if (!(memory = calloc( 1, sizeof(*memory) )))
++    {
++        if (vm_cookie) release_wow64_host_memory( vm_cookie );
++        return VK_ERROR_OUT_OF_HOST_MEMORY;
++    }
++    memory->vm_cookie = vm_cookie;
+ 
+     if (import_win32)
+     {
+@@ -1023,6 +1097,7 @@
+     d3dkmt_destroy_resource( memory->local );
+     d3dkmt_destroy_mutex( memory->mutex );
+     d3dkmt_destroy_sync( memory->sync );
++    if (memory->vm_cookie) release_wow64_host_memory( memory->vm_cookie );
+     free( memory );
+     return VK_ERROR_OUT_OF_HOST_MEMORY;
+ }
+@@ -1050,6 +1125,7 @@
+ 
+     device->p_vkFreeMemory( device->host.device, memory->obj.host.device_memory, NULL );
+     instance->p_remove_object( instance, &memory->obj.obj );
++    if (memory->vm_cookie) release_wow64_host_memory( memory->vm_cookie );
+ 
+     if (memory->vm_map)
+     {
+@@ -1174,6 +1250,11 @@
+     }
+ 
+ #ifdef _WIN64
++    /* ProtonMac (Wine 0301): under shadow addressing a mapping the guest can use
++     * is the aperture alias of its 32-bit address. */
++    if (NtCurrentTeb()->WowTebOffset && res == VK_SUCCESS && wow64_shadow_aperture() &&
++        (UINT_PTR)*data - wow64_shadow_aperture() <= 0xffffffff)
++        return res;
+     if (NtCurrentTeb()->WowTebOffset && res == VK_SUCCESS && (UINT_PTR)*data >> 32)
+     {
+         FIXME( "returned mapping %p does not fit 32-bit pointer\n", *data );

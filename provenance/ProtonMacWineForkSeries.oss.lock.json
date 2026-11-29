@@ -1,0 +1,2033 @@
+{
+  "abiHeader": {
+    "path": "Support/ARM64ECFork/include/protonmac_shadow_address_v1.h",
+    "sha256": "a71b5a999b9693a5385722ca0c75742e88008c1d08b568a6ab905fd3824a676a",
+    "version": "0x00010000"
+  },
+  "license": "LGPL-2.1-or-later",
+  "schemaVersion": 1,
+  "seriesID": "protonmac-steam-games-v1",
+  "wine": {
+    "baseCommit": "f6c044e1890e84a4aa5e77e76ba7276a615630e1",
+    "overlays": [
+      {
+        "destination": "include/wine/protonmac_shadow_address_v1.h",
+        "sha256": "a71b5a999b9693a5385722ca0c75742e88008c1d08b568a6ab905fd3824a676a",
+        "source": "Support/ARM64ECFork/include/protonmac_shadow_address_v1.h"
+      },
+      {
+        "destination": "include/wine/protonmac_shadow_copy_v2.h",
+        "sha256": "dec94a2815faf009d55fe2e7befd3aadf783d87c9e7811e111b6ab757f6caf67",
+        "source": "Support/ARM64ECFork/include/protonmac_shadow_copy_v2.h"
+      },
+      {
+        "destination": "include/wine/protonmac_wow64_bootstrap_v1.h",
+        "sha256": "a269a9c24ed4ea8ad5a705e5bf3728ca69bc4dd936cc280eee585a4cb080e2b5",
+        "source": "Support/ARM64ECFork/include/protonmac_wow64_bootstrap_v1.h"
+      },
+      {
+        "destination": "include/wine/protonmac_shadow_mutable_v2.h",
+        "sha256": "93db8855c2183bd99f69517073f516b0fbc6ae862574eb9249978e65747b905d",
+        "source": "Support/ARM64ECFork/include/protonmac_shadow_mutable_v2.h"
+      },
+      {
+        "destination": "include/wine/protonmac_shadow_logical_protection_v1.h",
+        "sha256": "bc29a5019e87055edf7c659e4bbc68b6036096e3a80873a6c5cf77d13e554782",
+        "source": "Support/ARM64ECFork/include/protonmac_shadow_logical_protection_v1.h"
+      },
+      {
+        "destination": "include/wine/protonmac_image_map_pool_v1.h",
+        "sha256": "f92157fd38c80af2f868311a862fc1c665313db25a5a05a578940c92e73fdbe9",
+        "source": "Support/ARM64ECFork/include/protonmac_image_map_pool_v1.h"
+      }
+    ],
+    "patches": [
+      {
+        "id": "protonmac-shadow-kuser-bootstrap-v1",
+        "order": 1,
+        "path": "Support/ARM64ECFork/patches/wine/0001-protonmac-shadow-kuser-bootstrap.patch",
+        "sha256": "9f4a6897a0fe42ba9c98d1acf777f35c93b4996e4161b584d3685da0a177bede"
+      },
+      {
+        "id": "protonmac-map-jit-one-way-arena-v1",
+        "order": 2,
+        "path": "Support/ARM64ECFork/patches/wine/0002-protonmac-map-jit-one-way-arena.patch",
+        "sha256": "1f4b0c9044b7d8388fb5d516c1e540ff395fdad9331c9e269e17163a6ff91839"
+      },
+      {
+        "id": "protonmac-high-host-layout-v1",
+        "order": 3,
+        "path": "Support/ARM64ECFork/patches/wine/0003-protonmac-high-host-layout.patch",
+        "sha256": "0254f98c27c652724d735211db69b1128651d55e54d1d1096e59b9a454b588fa"
+      },
+      {
+        "id": "protonmac-guest-executable-host-data-v1",
+        "order": 4,
+        "path": "Support/ARM64ECFork/patches/wine/0004-protonmac-guest-executable-host-data.patch",
+        "sha256": "842e23539153076ca031b9f12a21701d29b4b1a8ee2854a23961e1693c8ca638"
+      },
+      {
+        "id": "protonmac-transactional-shadow-protection-v1",
+        "order": 5,
+        "path": "Support/ARM64ECFork/patches/wine/0005-protonmac-transactional-shadow-protection.patch",
+        "sha256": "d08e58ad82108a24c6872f48b430350e30d4ae6ae5978d57cce2f917675ee551"
+      },
+      {
+        "id": "protonmac-arm64ec-emulator-lifecycle-v1",
+        "order": 6,
+        "path": "Support/ARM64ECFork/patches/wine/0006-protonmac-arm64ec-emulator-lifecycle.patch",
+        "sha256": "4573d5b51ebf8add74f1d0bd0414149f1e81b0eb426cfa373d5c92be5344916b"
+      },
+      {
+        "id": "protonmac-arm64ec-loader-relocation-scope-v1",
+        "order": 7,
+        "path": "Support/ARM64ECFork/patches/wine/0007-protonmac-arm64ec-loader-relocation-scope.patch",
+        "sha256": "c7c3317f3fb838d164dcb0c763a057497e09cc981f6d5b6fe4a042288a0df11c"
+      },
+      {
+        "id": "protonmac-macdrv-dxmt-metal-bridge-v1",
+        "order": 8,
+        "path": "Support/ARM64ECFork/patches/wine/0008-protonmac-macdrv-dxmt-metal-bridge.patch",
+        "sha256": "664412afc779a849e5da92863cf8993b12cfe3281d3b6747a0d3002c4f84d4ae"
+      },
+      {
+        "id": "protonmac-arm64ec-mapped-image-sections-v1",
+        "order": 9,
+        "path": "Support/ARM64ECFork/patches/wine/0009-protonmac-arm64ec-mapped-image-sections.patch",
+        "sha256": "3e2bff3dfc5fa27d1ca4235d7b08a6806312fc91b2bec1f8d86be13aa9aba107"
+      },
+      {
+        "id": "protonmac-arm64ec-sechost-rpc-abi-v1",
+        "order": 10,
+        "path": "Support/ARM64ECFork/patches/wine/0010-protonmac-arm64ec-sechost-rpc-abi.patch",
+        "sha256": "5f8db1d0240ab9da212cef9dd2e8a4a9cc896715338ba3406969133f070dd798"
+      },
+      {
+        "id": "protonmac-steamwebhelper-cef-flags-v1",
+        "order": 11,
+        "path": "Support/ARM64ECFork/patches/wine/0011-protonmac-steamwebhelper-cef-flags.patch",
+        "sha256": "e22054f6c0ed95e0774ebadbb82ac04b98ed40c3f4d1ced7146e505be557cd91"
+      },
+      {
+        "id": "protonmac-wow64-shadow-bootstrap-v1",
+        "order": 12,
+        "path": "Support/ARM64ECFork/patches/wine/0012-protonmac-wow64-shadow-bootstrap.patch",
+        "sha256": "2a05d73e2e3a82ef31fee1d67a786e333fd98c14f93383ad89e45c5ceea782d7"
+      },
+      {
+        "id": "protonmac-wow64-shadow-image-bootstrap-v1",
+        "order": 13,
+        "path": "Support/ARM64ECFork/patches/wine/0013-protonmac-wow64-shadow-image-bootstrap.patch",
+        "sha256": "9bb2070724cf151f420b84bb764639dd2aff5f670905449e314f41fb6ea582be"
+      },
+      {
+        "id": "protonmac-wow64-optional-init-block-exports-v1",
+        "order": 14,
+        "path": "Support/ARM64ECFork/patches/wine/0014-protonmac-wow64-optional-init-block-exports.patch",
+        "sha256": "ecd5bdd0f37d2924bfb3d1e636e2c5f94b403e021c347538bc2f30f8c4229b10"
+      },
+      {
+        "id": "protonmac-wow64-shadow-provider-publication-v1",
+        "order": 15,
+        "path": "Support/ARM64ECFork/patches/wine/0015-protonmac-wow64-shadow-provider-publication.patch",
+        "sha256": "24986a62866bb2605f78be5b9290155da595c55969d81e6b08da93e14ab6d555"
+      },
+      {
+        "id": "protonmac-main-thread-stack-fail-closed-v1",
+        "order": 16,
+        "path": "Support/ARM64ECFork/patches/wine/0016-protonmac-main-thread-stack-fail-closed.patch",
+        "sha256": "2272af3220fd29f188ad5c19963b6c31d327a7dfa5935f09c0b98d703019b967"
+      },
+      {
+        "id": "protonmac-wow64-frozen-stack-catalog-v1",
+        "order": 17,
+        "path": "Support/ARM64ECFork/patches/wine/0017-protonmac-wow64-frozen-stack-catalog.patch",
+        "sha256": "9d2cf8fdf2e30485a3e46d2a3f1f30e557b8bae8eb0408d462d22b16a6863190"
+      },
+      {
+        "id": "protonmac-wow64-canonical-bootstrap-v1",
+        "order": 18,
+        "path": "Support/ARM64ECFork/patches/wine/0018-protonmac-wow64-canonical-bootstrap.patch",
+        "sha256": "3ce2365c6d86e59acca3b3d8954f4daf6fa179f3306836183436eee085b694f7"
+      },
+      {
+        "id": "protonmac-wow64-dual-view-bootstrap-v1",
+        "order": 19,
+        "path": "Support/ARM64ECFork/patches/wine/0019-protonmac-wow64-dual-view-bootstrap.patch",
+        "sha256": "65dcf108a601f52fbab26e2f99e6a07c5caee81e48ac2bb4d1cb6f9d3039c915"
+      },
+      {
+        "id": "protonmac-wow64-provider-owned-guest-read-v2",
+        "order": 20,
+        "path": "Support/ARM64ECFork/patches/wine/0020-protonmac-wow64-provider-owned-guest-read.patch",
+        "sha256": "83cac2c67800b2ae985a5b862bdab7c0dabf9c55a2a372a53aba9a007df3e2ca"
+      },
+      {
+        "id": "protonmac-native-wow64-map-jit-arena-v1",
+        "order": 21,
+        "path": "Support/ARM64ECFork/patches/wine/0021-protonmac-native-wow64-map-jit-arena.patch",
+        "sha256": "4b32da4d08068ba7d723fbed858d7af1eeddb3088e51597ccdc035bb0c6643ee"
+      },
+      {
+        "id": "protonmac-wow64-early-native-tls-v1",
+        "order": 22,
+        "path": "Support/ARM64ECFork/patches/wine/0022-protonmac-wow64-early-native-tls.patch",
+        "sha256": "1b56f9a009575fb183b6e28f361f68f7af292d93b35361acccd30a88b2d0581d"
+      },
+      {
+        "id": "protonmac-wow64-native-ntdll-handle-v1",
+        "order": 23,
+        "path": "Support/ARM64ECFork/patches/wine/0023-protonmac-wow64-native-ntdll-handle.patch",
+        "sha256": "a455a2765a130a17594c4303383063fde194629e22ac846f3514ffdbeaedda8c"
+      },
+      {
+        "id": "protonmac-wow64-dispatcher-publication-v1",
+        "order": 24,
+        "path": "Support/ARM64ECFork/patches/wine/0024-protonmac-wow64-dispatcher-publication.patch",
+        "sha256": "9a8ca3f3c3d3175ccd53ac16586231694a1e5c20199afe455822d8fbfa94c10b"
+      },
+      {
+        "id": "protonmac-wow64-ntquery-bop-proof-v1",
+        "order": 25,
+        "path": "Support/ARM64ECFork/patches/wine/0025-protonmac-wow64-ntquery-information-process-bop-proof.patch",
+        "sha256": "1f8a423b0629f57bb190001f6f606d9a73e5b341deeac9988fa67a594b9fa0b2"
+      },
+      {
+        "id": "protonmac-wow64-initial-stack-transaction-v1",
+        "order": 26,
+        "path": "Support/ARM64ECFork/patches/wine/0026-protonmac-wow64-initial-stack-transaction.patch",
+        "sha256": "66a525a3285160be049166389eb4121cf42c7338d666e3b77c208ddbe1a5e341"
+      },
+      {
+        "id": "protonmac-crossprocess-window-surface-v1",
+        "order": 27,
+        "path": "Support/ARM64ECFork/patches/wine/0033-protonmac-crossprocess-window-surface.patch",
+        "sha256": "c30c82cc1c951ae83776344d48c7e8eeb3c9c6330f08e4a656270d814097a732"
+      },
+      {
+        "id": "protonmac-fixed-identity-image-v1",
+        "order": 28,
+        "path": "Support/ARM64ECFork/Experiments/AtomfallFixedIdentityV1/0001-protonmac-fixed-identity-image-v1.patch",
+        "sha256": "a4d3c71d72b0d4572c08a6546065483018f46e211bcf0d7078337df9b5d2894c"
+      },
+      {
+        "id": "protonmac-pe-shared-subpage-private-v1",
+        "order": 29,
+        "path": "Support/ARM64ECFork/Experiments/PESharedSubpagePrivateV1/0001-protonmac-pe-shared-subpage-private-v1.patch",
+        "sha256": "19f71293012cafc99da6bdd174067cbbffad4f0b25e71e99b9953b1f88240199"
+      },
+      {
+        "id": "protonmac-lego-worlds-x64-redirect-v1",
+        "order": 30,
+        "path": "Support/ARM64ECFork/Experiments/LEGOWorldsX64RedirectV1/0001-protonmac-lego-worlds-x64-redirect-v1.patch",
+        "sha256": "54a543c6c63d7da9207f200ff10f5370f1b480ddc80f77f37bf1da122d52a1c6"
+      },
+      {
+        "id": "protonmac-arm64ec-dynamic-image-map-v1",
+        "order": 31,
+        "path": "Support/ARM64ECFork/Experiments/ARM64ECDynamicImageMapV1/0001-protonmac-arm64ec-dynamic-image-map-v1.patch",
+        "sha256": "dbfef1d5e09be36265228095e82c840df7d3ef5fd1e3dff6bf2daadeca98e712"
+      },
+      {
+        "id": "protonmac-mgsv-root-trust-v1",
+        "order": 32,
+        "path": "Support/ARM64ECFork/Experiments/MGSVRootTrustV1/0001-protonmac-certutil-root-v1.patch",
+        "sha256": "b40e3b3d7044eab6af0bf9d751d6d3925419098c567c76d96448319e49944f63"
+      },
+      {
+        "id": "protonmac-shadow-layout-seam-v1",
+        "order": 33,
+        "path": "Support/ARM64ECFork/patches/wine/0034-protonmac-shadow-layout-seam.patch",
+        "sha256": "fe5b1d066681950965b21ed54dbd352ef7141cce98c0e19fbe1ca7f8bc5225ad"
+      },
+      {
+        "id": "protonmac-shadow-shared-formula-v1",
+        "order": 34,
+        "path": "Support/ARM64ECFork/patches/wine/0035-protonmac-shadow-shared-formula.patch",
+        "sha256": "848673af88e02ebcca57e3bf58b79a62774ee79069a38b3257b68c8833f9889f"
+      },
+      {
+        "id": "protonmac-wow64-host-granule-catalog-v1",
+        "order": 35,
+        "path": "Support/ARM64ECFork/patches/wine/0036-protonmac-wow64-host-granule-catalog.patch",
+        "sha256": "4a60c2a3517f97da0c27711547c4652957b0ff3fc9ebf417c0a7cbd39dce6a5b"
+      },
+      {
+        "id": "protonmac-shadow-linear-aperture-v1",
+        "order": 36,
+        "path": "Support/ARM64ECFork/patches/wine/0037-protonmac-shadow-linear-aperture.patch",
+        "sha256": "6352200383c81abd3844416341b87c8bc2d1077fb452397e28b7dd9c07231664"
+      },
+      {
+        "id": "protonmac-wow64-production-mutable-provider-v1",
+        "order": 37,
+        "path": "Support/ARM64ECFork/patches/wine/0038-protonmac-wow64-production-mutable-provider.patch",
+        "sha256": "2616323f94cc52f9a76577316126184daa5c41cc439bb819caea230a99c9bc04"
+      },
+      {
+        "id": "protonmac-wow64-c7-full-capability-support-v1",
+        "order": 38,
+        "path": "Support/ARM64ECFork/patches/wine/0039-protonmac-wow64-c7-full-capability-support.patch",
+        "sha256": "f2399a6f07defa9bdd77dabc3dd853b530be7b63bb50177b39d6a0de65237b2c"
+      },
+      {
+        "id": "protonmac-wow64-mutable-bop-bridge-v1",
+        "order": 39,
+        "path": "Support/ARM64ECFork/patches/wine/0040-protonmac-wow64-mutable-bop-bridge.patch",
+        "sha256": "5715f4f203e2e3dae440bae51ac6fc6c40b197d99c08c038b21fde1df6cc76b3"
+      },
+      {
+        "id": "protonmac-steam-child-launch-broker-v1",
+        "order": 40,
+        "path": "Support/ARM64ECFork/patches/wine/0041-protonmac-steam-child-launch-broker.patch",
+        "sha256": "4bd738f17a31405c307cf04b09d7f0f2fa396efde802c07ed3417f71f6abddc9"
+      },
+      {
+        "id": "protonmac-wow64-c7-process-create-v1",
+        "order": 41,
+        "path": "Support/ARM64ECFork/patches/wine/0042-protonmac-wow64-c7-process-create.patch",
+        "sha256": "69299eb9745901704cfc6f279291d97e68756d44a3cf7e1c035124b32792b503"
+      },
+      {
+        "id": "protonmac-wow64-c7-unixcall-bridge-v1",
+        "order": 42,
+        "path": "Support/ARM64ECFork/patches/wine/0043-protonmac-wow64-c7-unixcall-bridge.patch",
+        "sha256": "0d0da12bebd0d853a57251289e65935e91ce955c0f21f69520819cae2fc5a6de"
+      },
+      {
+        "id": "protonmac-wow64-c7-deferred-fault-apc-v1",
+        "order": 43,
+        "path": "Support/ARM64ECFork/patches/wine/0044-protonmac-wow64-c7-deferred-fault-apc.patch",
+        "sha256": "6b7327a45668693894b7394b98b66fdcd3e74ec0f5879d2bda1b5cef6508d2cf"
+      },
+      {
+        "id": "protonmac-wow64-c7-async-io-v1",
+        "order": 44,
+        "path": "Support/ARM64ECFork/patches/wine/0045-protonmac-wow64-c7-async-io.patch",
+        "sha256": "d04e44704a31797d5812a08ec599074f64a1d72f298809eb4af64d49e393dfe8"
+      },
+      {
+        "id": "protonmac-wow64-c7-remote-vm-transactions-v1",
+        "order": 45,
+        "path": "Support/ARM64ECFork/patches/wine/0046-protonmac-wow64-c7-remote-vm-transactions.patch",
+        "sha256": "ee252056b63bef81c80a702c445c38f959398ec64885a70dba97b4d73c8f5e67"
+      },
+      {
+        "id": "protonmac-wow64-c7-initial-thread-activation-v1",
+        "order": 46,
+        "path": "Support/ARM64ECFork/patches/wine/0047-protonmac-wow64-c7-initial-thread-activation.patch",
+        "sha256": "546a7bec487fbf397b78f2163cb1f2168de7ffb42ccb9070935fa0a97733f3fe"
+      },
+      {
+        "id": "protonmac-wow64-c7-vm-breadth-v1",
+        "order": 47,
+        "path": "Support/ARM64ECFork/patches/wine/0048-protonmac-wow64-c7-vm-breadth.patch",
+        "sha256": "bec885136e6c8e6ec6474d32968174f6809da9236bff2b7c3b4d7a2d37c74530"
+      },
+      {
+        "id": "protonmac-arm64ec-c7-remote-thread-teardown-v1",
+        "order": 48,
+        "path": "Support/ARM64ECFork/patches/wine/0049-protonmac-arm64ec-c7-remote-thread-teardown.patch",
+        "sha256": "5df254a9e8c98a5358bb649c6d2af46a6de38b982c1a8969d77bab4a109b40a3"
+      },
+      {
+        "id": "protonmac-wow64-exception-frame-boundary-v1",
+        "order": 49,
+        "path": "Support/ARM64ECFork/patches/wine/0050-protonmac-wow64-exception-frame-boundary.patch",
+        "sha256": "62d50060c608b009fbe4547df92650858217ec182076c53446fc992ae2dbf39d"
+      },
+      {
+        "id": "protonmac-wow64-query-volume-output-bridge-v1",
+        "order": 50,
+        "path": "Support/ARM64ECFork/patches/wine/0051-protonmac-wow64-query-volume-bridge.patch",
+        "sha256": "8d32f22157290a09303de7d6ab02d3d3761bb50835ab12a50d7d8d389b723617"
+      },
+      {
+        "id": "protonmac-wow64-query-system-information-ex-bridge-v1",
+        "order": 51,
+        "path": "Support/ARM64ECFork/patches/wine/0052-protonmac-wow64-query-system-information-ex-bridge.patch",
+        "sha256": "d7589c55995b47012a843302fca3ce4acf70af8f70a9211ea16df83f49f1f5c4"
+      },
+      {
+        "id": "protonmac-wow64-pe32-image-high-staging-v1",
+        "order": 52,
+        "path": "Support/ARM64ECFork/patches/wine/0053-protonmac-wow64-pe32-image-high-staging.patch",
+        "sha256": "be5b984b07ccc183208c20ba57a31aa14e3bb16292656885eaf2f9cb3764ef6c"
+      },
+      {
+        "id": "protonmac-wow64-guest-teb-image-marker-v1",
+        "order": 53,
+        "path": "Support/ARM64ECFork/patches/wine/0054-protonmac-wow64-guest-teb-image-marker.patch",
+        "sha256": "5f1133a6df35cfb6ba3a7003319132ce3eb1294558500a905d2fc4b3011e6857"
+      },
+      {
+        "id": "protonmac-wow64-exception-header-manifest-v1",
+        "order": 54,
+        "path": "Support/ARM64ECFork/patches/wine/0055-protonmac-wow64-exception-header-manifest.patch",
+        "sha256": "e8cda9c370152073bd3e72319a4cfe23d9abce174ce8db484c809d79d2663864"
+      },
+      {
+        "id": "protonmac-wow64-nls-section-map-publication-v1",
+        "order": 55,
+        "path": "Support/ARM64ECFork/patches/wine/0056-protonmac-wow64-nls-section-map-publication.patch",
+        "sha256": "7e270b0fe518beb7e88047e6063e4e785ea4ac2a580f4868d815c1de2eda059f"
+      },
+      {
+        "id": "protonmac-vprot-transaction-preflight-v1",
+        "order": 56,
+        "path": "Support/ARM64ECFork/patches/wine/0057-protonmac-vprot-transaction-preflight.patch",
+        "sha256": "9bb59da730fdbc06faa1632a7b3135b12dc9fdc767acd1ea0bedbb9e34616bd8"
+      },
+      {
+        "id": "protonmac-wow64-borrowed-continue-service-v1",
+        "order": 57,
+        "path": "Support/ARM64ECFork/patches/wine/0058-protonmac-wow64-borrowed-continue-service.patch",
+        "sha256": "823fa84ed0a8ebccdd122033f114b3e6aaea5341a916022f0ce22c42cb45dda5"
+      },
+      {
+        "id": "protonmac-wow64-startup-continue-v1",
+        "order": 58,
+        "path": "Support/ARM64ECFork/patches/wine/0059-protonmac-wow64-startup-continue.patch",
+        "sha256": "c463dc9dcb68f3714a242b5e2bdaa26c9dce35bfa920a67fba180c9fc059a7be"
+      },
+      {
+        "id": "protonmac-wow64-shadow-image-virtual-trace-v1",
+        "order": 59,
+        "path": "Support/ARM64ECFork/patches/wine/0060-protonmac-wow64-shadow-image-virtual-trace.patch",
+        "sha256": "c9d13f78386e6ff6d6fdb6b3c7e84a19a8bd0e6f41b8069df38278dd812fee36"
+      },
+      {
+        "id": "protonmac-wow64-set-process-information-input-bridge-v1",
+        "order": 60,
+        "path": "Support/ARM64ECFork/patches/wine/0061-protonmac-wow64-set-process-information-input-bridge.patch",
+        "sha256": "cbebdba53a50b8228b429ed846d3875bd09077e680beb7c824b3c3b3a4e5541e"
+      },
+      {
+        "id": "protonmac-wow64-enum-key-output-bridge-v1",
+        "order": 61,
+        "path": "Support/ARM64ECFork/patches/wine/0062-protonmac-wow64-enum-key-output-bridge.patch",
+        "sha256": "b3f1fc6257592dfe388d1ad1e93cd0fea0875656c8e445a06dbd18131096b521"
+      },
+      {
+        "id": "protonmac-wow64win-get-class-info-ex-bridge-v1",
+        "order": 62,
+        "path": "Support/ARM64ECFork/patches/wine/0063-protonmac-wow64win-get-class-info-ex-bridge.patch",
+        "sha256": "879d9ff6d885042f23ae6843731c0d30c0d17e34622e3b860815825ecf33f3ef"
+      },
+      {
+        "id": "protonmac-wow64-pe32-subpage-section-map-v1",
+        "order": 63,
+        "path": "Support/ARM64ECFork/patches/wine/0064-protonmac-wow64-pe32-subpage-section-map.patch",
+        "sha256": "acdaff150ebe50e69e4e6ca435fb48c397a9d231e66ca790e08dfdb03851bafa"
+      },
+      {
+        "id": "protonmac-wow64-read-file-output-bridge-v1",
+        "order": 64,
+        "path": "Support/ARM64ECFork/patches/wine/0065-protonmac-wow64-readfile-output-bridge.patch",
+        "sha256": "5694855c6d0137d7756b882dfd0093111c45a1eeffb7516039b05a08f1be4645"
+      },
+      {
+        "id": "protonmac-wow64-set-file-information-input-bridge-v1",
+        "order": 65,
+        "path": "Support/ARM64ECFork/patches/wine/0066-protonmac-wow64-set-file-information-input-bridge.patch",
+        "sha256": "4cbcbfa4d51b6e1d356942f3abf588e13ff5f7343ccc31d22420c9fba5b01863"
+      },
+      {
+        "id": "protonmac-arm64-fex-emulator-defaults-v1",
+        "order": 66,
+        "path": "Support/ARM64ECFork/patches/wine/0067-protonmac-arm64-fex-emulator-defaults.patch",
+        "sha256": "bc0ae05f7bad73cffdabd12931a4a4f76cad8d66b40defc1864896ffd37312e9"
+      },
+      {
+        "id": "protonmac-wow64win-client-pfn-array-input-bridge-v1",
+        "order": 67,
+        "path": "Support/ARM64ECFork/patches/wine/0068-protonmac-wow64win-client-pfn-array-input-bridge.patch",
+        "sha256": "39a0392c8a7cb7f53a93abb427b0d3c0a41f76669fc25aab7bba825c45730857"
+      },
+      {
+        "id": "protonmac-wow64-native-section-map-classification-v1",
+        "order": 68,
+        "path": "Support/ARM64ECFork/patches/wine/0069-protonmac-wow64-native-section-map-classification.patch",
+        "sha256": "15f0de1a3d7fd4e790d37dc75d62f7d0eee5ee3f336a8d927b0ff09b2da9e40f"
+      },
+      {
+        "id": "protonmac-wow64-async-native-ntdll-resolution-v1",
+        "order": 69,
+        "path": "Support/ARM64ECFork/patches/wine/0070-protonmac-wow64-async-native-ntdll-resolution.patch",
+        "sha256": "a9c19893968412caef50562ec4905bb512a9021e099f8c02ae3ee403ec85d754"
+      },
+      {
+        "id": "protonmac-wow64win-cursor-class-input-bridge-v1",
+        "order": 70,
+        "path": "Support/ARM64ECFork/patches/wine/0071-protonmac-wow64win-cursor-class-input-bridge.patch",
+        "sha256": "805e54d8b762a33b52a31539b0809e75688c6242cd720e31b8be4e10e0074477"
+      },
+      {
+        "id": "protonmac-wow64-image-catalog-map-bridge-v1",
+        "order": 71,
+        "path": "Support/ARM64ECFork/patches/wine/0072-protonmac-wow64-image-catalog-map-bridge.patch",
+        "sha256": "515cbd1d9652cef5dd39b48fada87eef600124f28ad30ff70443bc03e5fc2273"
+      },
+      {
+        "id": "protonmac-wow64-derived-exception-continue-v1",
+        "order": 72,
+        "path": "Support/ARM64ECFork/patches/wine/0073-protonmac-wow64-derived-exception-continue.patch",
+        "sha256": "29424733c95d221ca32e0de937fad30722314fc46f0def0ae9773facdf4d62b7"
+      },
+      {
+        "id": "protonmac-wow64-create-event-output-bridge-v1",
+        "order": 73,
+        "path": "Support/ARM64ECFork/patches/wine/0074-protonmac-wow64-create-event-output-bridge.patch",
+        "sha256": "7977f8c1569f562edf97b5639619890d1df986b25d3664f3464d30838f53753c"
+      },
+      {
+        "id": "protonmac-wow64-wait-single-timeout-input-bridge-v1",
+        "order": 74,
+        "path": "Support/ARM64ECFork/patches/wine/0075-protonmac-wow64-wait-single-timeout-input-bridge.patch",
+        "sha256": "1ead0a5d5b53a8dd00d23a06ef6a104818a95a0b73dabcc952f1f691dc3e3ff4"
+      },
+      {
+        "id": "protonmac-wow64-create-named-pipe-pointer-bridge-v1",
+        "order": 75,
+        "path": "Support/ARM64ECFork/patches/wine/0076-protonmac-wow64-create-named-pipe-pointer-bridge.patch",
+        "sha256": "7da756c9ef2c77e2bdb8c278ec48195cafaad490d395572f9c509af529585bbf"
+      },
+      {
+        "id": "protonmac-wow64-thread-staging-teb-readiness-v1",
+        "order": 76,
+        "path": "Support/ARM64ECFork/patches/wine/0077-protonmac-wow64-thread-staging-teb-readiness.patch",
+        "sha256": "9e24bc2c798baacb211572c292c8b6ac3b9b242bd69193701c75e8d43903bb77"
+      },
+      {
+        "id": "protonmac-wow64-resume-thread-output-bridge-v1",
+        "order": 77,
+        "path": "Support/ARM64ECFork/patches/wine/0078-protonmac-wow64-resume-thread-output-bridge.patch",
+        "sha256": "b5c212c34a83574643e7dc66f9e57018879aa135caecefcd821ec3cd6557715a"
+      },
+      {
+        "id": "protonmac-wow64-query-thread-last-output-bridge-v1",
+        "order": 78,
+        "path": "Support/ARM64ECFork/patches/wine/0079-protonmac-wow64-query-thread-last-output-bridge.patch",
+        "sha256": "23af1a8363f6c4dd3da4fda86643913dec44b7fd9097b42f3ed2c2daf60d7e43"
+      },
+      {
+        "id": "protonmac-wow64-thread-teardown-busy-retry-v1",
+        "order": 79,
+        "path": "Support/ARM64ECFork/patches/wine/0080-protonmac-wow64-thread-teardown-busy-retry.patch",
+        "sha256": "7b97efb4571029ab012f2cd049996124c18416acde543c7d5e570852c89e30a4"
+      },
+      {
+        "id": "protonmac-wow64-wait-single-pin-scope-v1",
+        "order": 80,
+        "path": "Support/ARM64ECFork/patches/wine/0081-protonmac-wow64-wait-single-pin-scope.patch",
+        "sha256": "2c63d3b3d9b0b69a4dd87e2bcf4edd78a8a9288f51b5f00dea9962b039e324df"
+      },
+      {
+        "id": "protonmac-wow64-async-owner-publication-v1",
+        "order": 81,
+        "path": "Support/ARM64ECFork/patches/wine/0082-protonmac-wow64-async-owner-publication.patch",
+        "sha256": "c1cef4a3dfb6ee2f487f73d8880eef44b7471ec66bba197213608d2ab57dbd1d"
+      },
+      {
+        "id": "protonmac-wow64-async-staging-committed-view-v1",
+        "order": 82,
+        "path": "Support/ARM64ECFork/patches/wine/0083-protonmac-wow64-async-staging-committed-view.patch",
+        "sha256": "1c69debf6a50c39b4709b53a8a73575674d85745bc4de0d18e278da7adf5d619"
+      },
+      {
+        "id": "protonmac-wow64-timeout-input-bridge-v1",
+        "order": 83,
+        "path": "Support/ARM64ECFork/patches/wine/0084-protonmac-wow64-timeout-input-bridge.patch",
+        "sha256": "1c11b5edf9c88967ec5d4a19af162af249f3ff57d9e163018e9004acc4db2718"
+      },
+      {
+        "id": "protonmac-wow64-counter-multiwait-pointer-bridge-v1",
+        "order": 84,
+        "path": "Support/ARM64ECFork/patches/wine/0085-protonmac-wow64-counter-multiwait-pointer-bridge.patch",
+        "sha256": "544a7149b837afdd606c45bcbef1cd0a111bae9538a59c2636ce12d47f3e23a8"
+      },
+      {
+        "id": "protonmac-wow64-wait-multiple-pin-scope-v1",
+        "order": 85,
+        "path": "Support/ARM64ECFork/patches/wine/0086-protonmac-wow64-wait-multiple-pin-scope.patch",
+        "sha256": "c54cb4efecfc799214a808c3dc3e53eacd219d53ae9753c47a45f4f78a9eaf22"
+      },
+      {
+        "id": "protonmac-wow64-opengl-lifecycle-provider-v1",
+        "order": 86,
+        "path": "Support/ARM64ECFork/patches/wine/0087-protonmac-wow64-opengl-lifecycle-provider.patch",
+        "sha256": "9f2704013d86b91565ea9fcd78dad3fe31a1d9eef8bea4ca0a4f52705c5eb818"
+      },
+      {
+        "id": "protonmac-wow64-unixlib-image-identity-v1",
+        "order": 87,
+        "path": "Support/ARM64ECFork/patches/wine/0088-protonmac-wow64-unixlib-image-identity.patch",
+        "sha256": "419d48a0731b3ef4635b3c7aaf6a1f3d5f7191575ce98e714af7c5abe658c08d"
+      },
+      {
+        "id": "protonmac-wow64-display-device-pointer-bridge-v1",
+        "order": 88,
+        "path": "Support/ARM64ECFork/patches/wine/0089-protonmac-wow64-display-device-pointer-bridge.patch",
+        "sha256": "99aea40f3d750a42fd895b1d84e6144f32d199ce0cf9f38d3cb18839b280c070"
+      },
+      {
+        "id": "protonmac-wow64-macdrv-lifecycle-provider-v1",
+        "order": 89,
+        "path": "Support/ARM64ECFork/patches/wine/0090-protonmac-wow64-macdrv-lifecycle-provider.patch",
+        "sha256": "bed575283880ef2cb0ca3de3f28778902c66194ca1c418ba2646dbddec1c9cfd"
+      },
+      {
+        "id": "protonmac-wow64-gdi-shared-backing-v1",
+        "order": 90,
+        "path": "Support/ARM64ECFork/patches/wine/0091-protonmac-wow64-gdi-shared-backing.patch",
+        "sha256": "f88c2049c3f23de32553961f636c9a440c63db1aa349eab428ab7f138bf5dd7d"
+      },
+      {
+        "id": "protonmac-wow64-native-codepage-mapping-v1",
+        "order": 91,
+        "path": "Support/ARM64ECFork/patches/wine/0092-protonmac-wow64-native-codepage-mapping.patch",
+        "sha256": "bd6abe9064617e7edc6fed029a1581917910e71d859dc9deee8dde2cc0619064"
+      },
+      {
+        "id": "protonmac-wow64-gdi-getobject-output-v1",
+        "order": 92,
+        "path": "Support/ARM64ECFork/patches/wine/0093-protonmac-wow64-gdi-getobject-output.patch",
+        "sha256": "7a27f2130e936777923af4d3bb295db3155f424f1073d2a53701fad65514572a"
+      },
+      {
+        "id": "protonmac-wow64-create-window-input-v1",
+        "order": 93,
+        "path": "Support/ARM64ECFork/patches/wine/0094-protonmac-wow64-create-window-input.patch",
+        "sha256": "d84b9ddb51c3e46588948bb145dca60e813bc0c8868d2cda2be93788117a7cc4"
+      },
+      {
+        "id": "protonmac-wow64-terminated-thread-query-v1",
+        "order": 94,
+        "path": "Support/ARM64ECFork/patches/wine/0095-protonmac-wow64-terminated-thread-query.patch",
+        "sha256": "21e0e9a3d6af93840d8d9c36f1706b9bc6c85f83756ca85806b5aa252c2f8b69"
+      },
+      {
+        "id": "protonmac-wow64-user-callback-failure-outputs-v1",
+        "order": 95,
+        "path": "Support/ARM64ECFork/patches/wine/0096-protonmac-wow64-user-callback-failure-outputs.patch",
+        "sha256": "2a7d9994809fdb3ec211ddbaedcdc542c64d080dc5e13dcca8070dd48beb17ee"
+      },
+      {
+        "id": "protonmac-wow64-user-callback-execution-v1",
+        "order": 96,
+        "path": "Support/ARM64ECFork/patches/wine/0097-protonmac-wow64-user-callback-execution.patch",
+        "sha256": "b9cce16b1d2430cb09a3dfaf2a389684f029e72072a2717c0f39da5679aef3ec"
+      },
+      {
+        "id": "protonmac-wow64-user-service-callbacks-v1",
+        "order": 97,
+        "path": "Support/ARM64ECFork/patches/wine/0098-protonmac-wow64-user-service-callbacks.patch",
+        "sha256": "3810fd52392a23f793e9cc5905f9b64f605253ccca10e750b5e7aa8c45cc0528"
+      },
+      {
+        "id": "protonmac-wow64-dc-attribute-backing-v1",
+        "order": 98,
+        "path": "Support/ARM64ECFork/patches/wine/0099-protonmac-wow64-dc-attribute-backing.patch",
+        "sha256": "bacf4fbcb55fe4efe7c7a5ad0b9c43c9ba0391ea1c4bcebe8092ee0ca01e5c0e"
+      },
+      {
+        "id": "protonmac-wow64-create-dib-section-bridge-v1",
+        "order": 99,
+        "path": "Support/ARM64ECFork/patches/wine/0100-protonmac-wow64-create-dib-section-bridge.patch",
+        "sha256": "174ec1c7fc54d963b49afef7d85e07135531c708979915bbf523670436ef75d9"
+      },
+      {
+        "id": "protonmac-wow64-dc-dword-output-bridge-v1",
+        "order": 100,
+        "path": "Support/ARM64ECFork/patches/wine/0101-protonmac-wow64-dc-dword-output-bridge.patch",
+        "sha256": "b0db9092ad70a1b1f20723a2d369955565b863b7c5996b688b569e3744c866dd"
+      },
+      {
+        "id": "protonmac-wow64-opengl-pixel-format-bridge-v1",
+        "order": 101,
+        "path": "Support/ARM64ECFork/patches/wine/0102-protonmac-wow64-opengl-pixel-format-bridge.patch",
+        "sha256": "4c840803693a3f81c7deaf406e445ec51396c4fc67e6fd732f3e183166d6af53"
+      },
+      {
+        "id": "protonmac-wow64-opengl-set-pixel-format-bridge-v1",
+        "order": 102,
+        "path": "Support/ARM64ECFork/patches/wine/0103-protonmac-wow64-opengl-set-pixel-format-bridge.patch",
+        "sha256": "0615d4b03fd16417efb3b9657a562c7bf84b2636311d2f54887654cc97b910af"
+      },
+      {
+        "id": "protonmac-wow64-opengl-context-lifetime-bridge-v1",
+        "order": 103,
+        "path": "Support/ARM64ECFork/patches/wine/0104-protonmac-wow64-opengl-context-lifetime-bridge.patch",
+        "sha256": "097d66843ac1c1cddf58cf4883e9f347bd3589c8b3c45c4b4839c1e03bbc7387"
+      },
+      {
+        "id": "protonmac-wow64-opengl-make-current-bridge-v1",
+        "order": 104,
+        "path": "Support/ARM64ECFork/patches/wine/0105-protonmac-wow64-opengl-make-current-bridge.patch",
+        "sha256": "111f91bbe70ad0f1da9cf1e0f086cc9431c559d6d353fe0be7d246a7608f2dc5"
+      },
+      {
+        "id": "protonmac-wow64-opengl-gl-string-bridge-v1",
+        "order": 105,
+        "path": "Support/ARM64ECFork/patches/wine/0106-protonmac-wow64-opengl-gl-string-bridge.patch",
+        "sha256": "d3d1664309721f6b016b76fddc8d8e8f87998a6ab33e205a520f2402628c4be6"
+      },
+      {
+        "id": "protonmac-wow64-opengl-gl-draw-bridge-v1",
+        "order": 106,
+        "path": "Support/ARM64ECFork/patches/wine/0107-protonmac-wow64-opengl-gl-draw-bridge.patch",
+        "sha256": "e97a57e157b914b20a40c8661c4f94c75cba50a9b8212108cde079fd34c990c2"
+      },
+      {
+        "id": "protonmac-opengl-legacy-profile-query-v1",
+        "order": 107,
+        "path": "Support/ARM64ECFork/patches/wine/0108-protonmac-opengl-legacy-profile-query.patch",
+        "sha256": "7bdf7bab419814d6989682b3ba677d5861586f923041ce2921397a31ea53152b"
+      },
+      {
+        "id": "protonmac-wow64-opengl-readback-bridge-v1",
+        "order": 108,
+        "path": "Support/ARM64ECFork/patches/wine/0109-protonmac-wow64-opengl-readback-bridge.patch",
+        "sha256": "c5da8311c0a5eb5a9caee33ee16da01b0499c5bc0a8596f16487c0e6c11e7537"
+      },
+      {
+        "id": "protonmac-wow64-opengl-readback-admission-v1",
+        "order": 109,
+        "path": "Support/ARM64ECFork/patches/wine/0110-protonmac-wow64-opengl-readback-admission.patch",
+        "sha256": "d277909cce658b42859f530fd3e96c38d4680fa167f0add6950d4be21e36d30d"
+      },
+      {
+        "id": "protonmac-wow64-defproc-message-staging-v1",
+        "order": 110,
+        "path": "Support/ARM64ECFork/patches/wine/0111-protonmac-wow64-defproc-message-staging.patch",
+        "sha256": "dd24b21c9843efc44680e23367f0361e22b053ae283dfc5f2d34e1637b0fa426"
+      },
+      {
+        "id": "protonmac-wow64-deferred-display-driver-v1",
+        "order": 111,
+        "path": "Support/ARM64ECFork/patches/wine/0112-protonmac-wow64-deferred-display-driver.patch",
+        "sha256": "9dac44161efaaccd400d4a32d0bcdb55fe77e59fbe3ad508912cbc8f5a8a9547"
+      },
+      {
+        "id": "protonmac-wow64-adapter-identity-v1",
+        "order": 112,
+        "path": "Support/ARM64ECFork/patches/wine/0113-protonmac-wow64-adapter-identity.patch",
+        "sha256": "cdb01749dacf1adbf6cdc65388210c435932e1c719c8d1df315754fb71221713"
+      },
+      {
+        "id": "protonmac-wow64-kmt-device-staging-v1",
+        "order": 113,
+        "path": "Support/ARM64ECFork/patches/wine/0114-protonmac-wow64-kmt-device-staging.patch",
+        "sha256": "561d185ad04564dc817c163d2b2288bfea73b9647801d0e395c14624aaef892a"
+      },
+      {
+        "id": "protonmac-wow64-display-query-staging-v1",
+        "order": 114,
+        "path": "Support/ARM64ECFork/patches/wine/0115-protonmac-wow64-display-query-staging.patch",
+        "sha256": "62116e61fb7ad995e93d2ae53bb75389d89faca1c593cccb36896f752e1ddb68"
+      },
+      {
+        "id": "protonmac-wow64-opengl-object-transport-v1",
+        "order": 115,
+        "path": "Support/ARM64ECFork/patches/wine/0116-protonmac-wow64-opengl-object-transport.patch",
+        "sha256": "4c704f2e6f764a9c4fe6a823dd6fdd880e30b82634c363654ef6a01836c2e39c"
+      },
+      {
+        "id": "protonmac-wow64-opengl-pixel-format-passthrough-v1",
+        "order": 116,
+        "path": "Support/ARM64ECFork/patches/wine/0117-protonmac-wow64-opengl-pixel-format-passthrough.patch",
+        "sha256": "8d23c167fd421fe013433feb806b85c85696488e23df993ce4078bde5b2cf971"
+      },
+      {
+        "id": "protonmac-wow64-nonalertable-wait-pin-scope-v1",
+        "order": 117,
+        "path": "Support/ARM64ECFork/patches/wine/0118-protonmac-wow64-nonalertable-wait-pin-scope.patch",
+        "sha256": "f8a683670c70159739937781036cc7a0517b4196ada52d37ab7a3b609798c6d1"
+      },
+      {
+        "id": "protonmac-wow64-opengl-texture-readback-v1",
+        "order": 118,
+        "path": "Support/ARM64ECFork/patches/wine/0119-protonmac-wow64-opengl-texture-readback.patch",
+        "sha256": "6f4c5b09d233799baa70cbe9bf28ac70b7da13924dce5b6e8336715b0399815f"
+      },
+      {
+        "id": "protonmac-wow64-opengl-scissor-state-v1",
+        "order": 119,
+        "path": "Support/ARM64ECFork/patches/wine/0120-protonmac-wow64-opengl-scissor-state.patch",
+        "sha256": "63892d49114569dd4da83185095e29fc01ed70811cbad696611975dd61c1aea6"
+      },
+      {
+        "id": "protonmac-wow64-native-detach-scope-v1",
+        "order": 120,
+        "path": "Support/ARM64ECFork/patches/wine/0121-protonmac-wow64-native-detach-scope.patch",
+        "sha256": "c7b5621f90effd2b51d31554137ca19d3bfbe853cc0c66fbf03c9043f25b2273"
+      },
+      {
+        "id": "protonmac-wow64-register-message-semaphore-bridge-v1",
+        "order": 121,
+        "path": "Support/ARM64ECFork/patches/wine/0122-protonmac-wow64-register-message-semaphore-bridge.patch",
+        "sha256": "b95cb4a7080aa81828abebe6809210e63822519cd43894003d19416e6eb3c44e"
+      },
+      {
+        "id": "protonmac-wow64-launcher-next-thunks-v1",
+        "order": 122,
+        "path": "Support/ARM64ECFork/patches/wine/0123-protonmac-wow64-launcher-next-thunks.patch",
+        "sha256": "8e67dba888e449e905d9be50ac938e8d170719a47fafa46175ec97777311d1fa"
+      },
+      {
+        "id": "protonmac-wow64-open-sync-handle-outputs-v1",
+        "order": 123,
+        "path": "Support/ARM64ECFork/patches/wine/0124-protonmac-wow64-open-sync-handle-outputs.patch",
+        "sha256": "d05a2aab6e33e2be394963cf10417746dd2c105e8ca5c49a707b9ca4f8b02f81"
+      },
+      {
+        "id": "protonmac-wow64-create-duplicate-handle-outputs-v1",
+        "order": 124,
+        "path": "Support/ARM64ECFork/patches/wine/0125-protonmac-wow64-create-duplicate-handle-outputs.patch",
+        "sha256": "3d4d77e6be48099d1ed73a92e45237764d349d3f13314c253f4b65760e0a50ec"
+      },
+      {
+        "id": "protonmac-wow64-software-exception-staging-v1",
+        "order": 125,
+        "path": "Support/ARM64ECFork/patches/wine/0126-protonmac-wow64-software-exception-staging.patch",
+        "sha256": "716a8642513f261afc325a427659149cb152d3bbc0cf44b508384e220f8c3366"
+      },
+      {
+        "id": "protonmac-wow64-software-exception-selector-width-v1",
+        "order": 126,
+        "path": "Support/ARM64ECFork/patches/wine/0127-protonmac-wow64-software-exception-selector-width.patch",
+        "sha256": "ad12aba9f852034b449cfdabd3c9ca0df24ed25ce00c4c24d8429fc2e447c490"
+      },
+      {
+        "id": "protonmac-wow64-get-atom-name-output-staging-v1",
+        "order": 127,
+        "path": "Support/ARM64ECFork/patches/wine/0128-protonmac-wow64-get-atom-name-output-staging.patch",
+        "sha256": "7d3438c03f694a2316fc469b31d3ad5304da800c8cbccc6c9711f52d37e55361"
+      },
+      {
+        "id": "protonmac-wow64-message-transport-v1",
+        "order": 128,
+        "path": "Support/ARM64ECFork/patches/wine/0129-protonmac-wow64-message-transport.patch",
+        "sha256": "c80976ea7f05776e99cd88fb4765e485560bac3f1b408c4dc43ffcc9a5fdc991"
+      },
+      {
+        "id": "protonmac-user-lock-failure-diagnostics-v1",
+        "order": 129,
+        "path": "Support/ARM64ECFork/patches/wine/0130-protonmac-user-lock-failure-diagnostics.patch",
+        "sha256": "1de279d53c2f9ef3bc88d7186b2afe2854694e0484fe72f6e5580037d1af9b8b"
+      },
+      {
+        "id": "protonmac-wow64-window-geometry-transport-v1",
+        "order": 130,
+        "path": "Support/ARM64ECFork/patches/wine/0131-protonmac-wow64-window-geometry-transport.patch",
+        "sha256": "94fb4ffc7177746ddb1063e9d408f5542e5b5e201b546e65384a1a015a34b915"
+      },
+      {
+        "id": "protonmac-user-lock-entry-return-diagnostics-v1",
+        "order": 131,
+        "path": "Support/ARM64ECFork/patches/wine/0132-protonmac-user-lock-entry-return-diagnostics.patch",
+        "sha256": "fe1c98ded07570906e7f8ffa8fdf5fe0c5fcc1500f45037e72b612b976f38bcd"
+      },
+      {
+        "id": "protonmac-wow64-monitor-geometry-transport-v1",
+        "order": 132,
+        "path": "Support/ARM64ECFork/patches/wine/0133-protonmac-wow64-monitor-geometry-transport.patch",
+        "sha256": "b12725819ea51f1a15ab80d3031d34334639bd4db0bee7e48f1c8c4e1a3ebb69"
+      },
+      {
+        "id": "protonmac-user-lock-stack-diagnostics-v1",
+        "order": 133,
+        "path": "Support/ARM64ECFork/patches/wine/0134-protonmac-user-lock-stack-diagnostics.patch",
+        "sha256": "a182734071cfbe3bd18e739eaa89586845d8f8b4d08aa83ec787a5eefe7a439d"
+      },
+      {
+        "id": "protonmac-wow64-text-measurement-transport-v1",
+        "order": 134,
+        "path": "Support/ARM64ECFork/patches/wine/0135-protonmac-wow64-text-measurement-transport.patch",
+        "sha256": "a19f75fbf2bd3d9af25e258fd6c6005c3528237b136c63bd33c3fa0ad6913d50"
+      },
+      {
+        "id": "protonmac-small-icon-lock-lifetime-v1",
+        "order": 135,
+        "path": "Support/ARM64ECFork/patches/wine/0136-protonmac-small-icon-lock-lifetime.patch",
+        "sha256": "c7caa4ef69bccc10c349f6bf9f8b73dc592ba093a9817445b24a76f20f9301cd"
+      },
+      {
+        "id": "protonmac-wow64-message-call-result-transport-v1",
+        "order": 136,
+        "path": "Support/ARM64ECFork/patches/wine/0137-protonmac-wow64-message-call-result-transport.patch",
+        "sha256": "58df91f83cec7cd074e84534f7b83a8a08d0e9df0dada3c9b00376850fd6645e"
+      },
+      {
+        "id": "protonmac-wow64-menu-item-transport-v1",
+        "order": 137,
+        "path": "Support/ARM64ECFork/patches/wine/0138-protonmac-wow64-menu-item-transport.patch",
+        "sha256": "8a9d520c4f0653e3173a0ffac1d05d7c758ddb293a31ad9bf9406ef6e10183c7"
+      },
+      {
+        "id": "protonmac-wow64-defproc-text-transport-v1",
+        "order": 138,
+        "path": "Support/ARM64ECFork/patches/wine/0139-protonmac-wow64-defproc-text-transport.patch",
+        "sha256": "e9241fd93b31fe4ea8da26ea135721091cab110f14fd8bd75261620460f45e92"
+      },
+      {
+        "id": "protonmac-wow64-hwnd-list-transport-v1",
+        "order": 139,
+        "path": "Support/ARM64ECFork/patches/wine/0140-protonmac-wow64-hwnd-list-transport.patch",
+        "sha256": "e363be66fe6e1c0cbb48d678530afe9921a03b8a36849546558aae67bb20f811"
+      },
+      {
+        "id": "protonmac-wow64-internal-window-text-transport-v1",
+        "order": 140,
+        "path": "Support/ARM64ECFork/patches/wine/0141-protonmac-wow64-internal-window-text-transport.patch",
+        "sha256": "71bd67d4a9f363e6e06fb0d9d18e6ee3bb8e5b0c2d3a7d7d1fabf268ab93cd6d"
+      },
+      {
+        "id": "protonmac-wow64-private-control-data-transport-v1",
+        "order": 141,
+        "path": "Support/ARM64ECFork/patches/wine/0142-protonmac-wow64-private-control-data-transport.patch",
+        "sha256": "06aea93e5532ccb1cfb461dd11eed19c20f746a158fb5863fa83c86ca3c5dac4"
+      },
+      {
+        "id": "protonmac-wow64-message-filter-transport-v1",
+        "order": 142,
+        "path": "Support/ARM64ECFork/patches/wine/0143-protonmac-wow64-message-filter-transport.patch",
+        "sha256": "8a99b3ec69d3363ed848c27644e060dddd0bca5f65af59c3808948eeeb42218e"
+      },
+      {
+        "id": "protonmac-wow64-token-output-transport-v1",
+        "order": 143,
+        "path": "Support/ARM64ECFork/patches/wine/0144-protonmac-wow64-token-output-transport.patch",
+        "sha256": "a2cf63a64e2e2c110d1c449818d05971724b2b6baaaeec0c80befd36c414c08d"
+      },
+      {
+        "id": "protonmac-wow64-file-rename-transport-v1",
+        "order": 144,
+        "path": "Support/ARM64ECFork/patches/wine/0145-protonmac-wow64-file-rename-transport.patch",
+        "sha256": "9d8d8f78c2533ce847e8b7cbd3b0cf394bd9f2b05b2880394871e4da81e94ebb"
+      },
+      {
+        "id": "protonmac-wow64-shadow-instruction-flush-v1",
+        "order": 145,
+        "path": "Support/ARM64ECFork/patches/wine/0146-protonmac-wow64-shadow-instruction-flush.patch",
+        "sha256": "cfe6138df347fa3e84adfe8972d6a8d239b88a614c458515634b58fd96c31fea"
+      },
+      {
+        "id": "protonmac-wow64-local-write-memory-transport-v1",
+        "order": 146,
+        "path": "Support/ARM64ECFork/patches/wine/0147-protonmac-wow64-local-write-memory-transport.patch",
+        "sha256": "6759e785b75aa7ca0d1315d797a517984e17f6cec8cc384d38d9fde91f84e7a4"
+      },
+      {
+        "id": "protonmac-wow64-ui-language-output-v1",
+        "order": 147,
+        "path": "Support/ARM64ECFork/patches/wine/0148-protonmac-wow64-ui-language-output.patch",
+        "sha256": "03a2baa06acfc4d04913f83a946b2f5075c97067d025009d7f25ed32960674d8"
+      },
+      {
+        "id": "protonmac-wow64-cursor-position-output-v1",
+        "order": 148,
+        "path": "Support/ARM64ECFork/patches/wine/0149-protonmac-wow64-cursor-position-output.patch",
+        "sha256": "cad5728fcb7aa870cddf3c2f08ac7e9f4c1e23f01e1d5c7773f09eb4118672d6"
+      },
+      {
+        "id": "protonmac-wow64-atom-name-transport-v1",
+        "order": 149,
+        "path": "Support/ARM64ECFork/patches/wine/0150-protonmac-wow64-atom-name-transport.patch",
+        "sha256": "4fc13fd567cb1bf8806252d6f58bc548350b2e6d11a5094b2ecafa37220db440"
+      },
+      {
+        "id": "protonmac-wow64-set-bitmap-bits-input-v1",
+        "order": 150,
+        "path": "Support/ARM64ECFork/patches/wine/0151-protonmac-wow64-set-bitmap-bits-input.patch",
+        "sha256": "910f0977c278680f6ce1732eb0bba5f6b7a329648fa261029f194be8a8f2be91"
+      },
+      {
+        "id": "protonmac-wow64-create-bitmap-bits-input-v1",
+        "order": 151,
+        "path": "Support/ARM64ECFork/patches/wine/0152-protonmac-wow64-create-bitmap-bits-input.patch",
+        "sha256": "f0dcaedea78ebfd7eebceaede816f7ff03238278932931c2cb9946a8a7e2f9f6"
+      },
+      {
+        "id": "protonmac-wow64-system-parameters-output-v1",
+        "order": 152,
+        "path": "Support/ARM64ECFork/patches/wine/0153-protonmac-wow64-system-parameters-output.patch",
+        "sha256": "4aab1b880591f6cb3a5bea5f0b3929f65f4ecac09ff400f2444841628e4ee02f"
+      },
+      {
+        "id": "protonmac-wow64-stretch-dibits-input-v1",
+        "order": 153,
+        "path": "Support/ARM64ECFork/patches/wine/0154-protonmac-wow64-stretch-dibits-input.patch",
+        "sha256": "19654e8ebc3b16a990784a03a4d5a3e702adddf10c2d59a73d73ae4078eef023"
+      },
+      {
+        "id": "protonmac-wow64-system-metrics-output-v1",
+        "order": 154,
+        "path": "Support/ARM64ECFork/patches/wine/0155-protonmac-wow64-system-metrics-output.patch",
+        "sha256": "03e11e7222d996ece80b528581632e0bb943b50f2f470e3d678fe4a63aff2d76"
+      },
+      {
+        "id": "protonmac-wow64-thread-zero-tls-input-v1",
+        "order": 155,
+        "path": "Support/ARM64ECFork/patches/wine/0156-protonmac-wow64-thread-zero-tls-input.patch",
+        "sha256": "97ef20ed8ef9c5e70fda89b88e74bd9d6e4b2f1ab9dc40262b4984877fc0560a"
+      },
+      {
+        "id": "protonmac-wow64-shadow-tls-clear-v1",
+        "order": 156,
+        "path": "Support/ARM64ECFork/patches/wine/0157-protonmac-wow64-shadow-tls-clear.patch",
+        "sha256": "0b8df9a06f2640f9d73ce97043e0936c4dce25e44383e81ae7b6305483f36eea"
+      },
+      {
+        "id": "protonmac-wow64-process-access-token-input-v1",
+        "order": 157,
+        "path": "Support/ARM64ECFork/patches/wine/0158-protonmac-wow64-process-access-token-input.patch",
+        "sha256": "2c56f52587c7cf626ea375102a371d54d13013e3f18563a8b1d3c11d65419db2"
+      },
+      {
+        "id": "protonmac-wow64-duplicate-token-transport-v1",
+        "order": 158,
+        "path": "Support/ARM64ECFork/patches/wine/0159-protonmac-wow64-duplicate-token-transport.patch",
+        "sha256": "b28865da13fd15299c4ecae4ef4861f9d7a9f3e9c35151eb4377e56c333a8a61"
+      },
+      {
+        "id": "protonmac-wow64-dirty-range-diagnostic-v1",
+        "order": 159,
+        "path": "Support/ARM64ECFork/patches/wine/0160-protonmac-wow64-dirty-range-diagnostic.patch",
+        "sha256": "dcef649a5c40d1ebc9e2ba464af0c5f587fbea46a52e2f839e613741f506a9b6"
+      },
+      {
+        "id": "protonmac-wow64-image-dirty-pages-v1",
+        "order": 160,
+        "path": "Support/ARM64ECFork/patches/wine/0161-protonmac-wow64-image-dirty-pages.patch",
+        "sha256": "74e540b51d513b7a3eb5fb8bd04093b56d6861da24d79020f6d699cb300f6d9c"
+      },
+      {
+        "id": "protonmac-wow64-hfont-input-v1",
+        "order": 161,
+        "path": "Support/ARM64ECFork/patches/wine/0162-protonmac-wow64-hfont-input.patch",
+        "sha256": "850f0545c1a0a2a7d494ec5c96aeb2a1da21f98979f363a3acf96d67c235e70a"
+      },
+      {
+        "id": "protonmac-wow64-spy-message-name-output-v1",
+        "order": 162,
+        "path": "Support/ARM64ECFork/patches/wine/0163-protonmac-wow64-spy-message-name-output.patch",
+        "sha256": "1ff97134d4303a1cd7547f00c165dee52c7c0f069418e1cd7d1522fee3d0a7d1"
+      },
+      {
+        "id": "protonmac-wow64-read-memory-output-v1",
+        "order": 163,
+        "path": "Support/ARM64ECFork/patches/wine/0164-protonmac-wow64-read-memory-output.patch",
+        "sha256": "eacb172d032699dc3c626037c350105dffa3de480100634273d1a61a5dcca983"
+      },
+      {
+        "id": "protonmac-wow64-layered-window-input-v1",
+        "order": 164,
+        "path": "Support/ARM64ECFork/patches/wine/0165-protonmac-wow64-layered-window-input.patch",
+        "sha256": "86c56caeb22c6b4062b20148270fdc3cbc60414553e7e945c2d52e3a694742c8"
+      },
+      {
+        "id": "protonmac-wow64-windows-hook-callback-abi-v1",
+        "order": 165,
+        "path": "Support/ARM64ECFork/patches/wine/0166-protonmac-wow64-windows-hook-callback-abi.patch",
+        "sha256": "0abe7825e790cc64b7e9a5af84d0665b45d522fc40a351fa7df1dc438cbe3167"
+      },
+      {
+        "id": "protonmac-wow64-layered-submit-diagnostic-v1",
+        "order": 166,
+        "path": "Support/ARM64ECFork/patches/wine/0167-protonmac-wow64-layered-submit-diagnostic.patch",
+        "sha256": "744f4023d782b3c45a05ab7e21054ee9bd61cef77ffef2e324479a67330f8a3d"
+      },
+      {
+        "id": "protonmac-dib-allocation-diagnostic-v1",
+        "order": 167,
+        "path": "Support/ARM64ECFork/patches/wine/0168-protonmac-dib-allocation-diagnostic.patch",
+        "sha256": "7b712e5738cd40c9b20d691fb8059a4a6f1b9aee7cfa3b2efc8db404fc43d676"
+      },
+      {
+        "id": "protonmac-dib-shadow-memory-v1",
+        "order": 168,
+        "path": "Support/ARM64ECFork/patches/wine/0169-protonmac-dib-shadow-memory.patch",
+        "sha256": "321af591ca292588046d80f5fc0b5f9038e683da828d016b7cdddc9c98e709b7"
+      },
+      {
+        "id": "protonmac-shadow-section-unmap-v1",
+        "order": 169,
+        "path": "Support/ARM64ECFork/patches/wine/0170-protonmac-shadow-section-unmap.patch",
+        "sha256": "e51a132f51c09ea536152229b959f774f5d8fe3c2dacc5ff0e8c63b62647e603"
+      },
+      {
+        "id": "protonmac-wow64-layered-values-diagnostic-v1",
+        "order": 170,
+        "path": "Support/ARM64ECFork/patches/wine/0171-protonmac-wow64-layered-values-diagnostic.patch",
+        "sha256": "8f8d7fd05556cf5d18e6d28e3851ec2d0d76f676ab4f5770a3907a5e6eda6f75"
+      },
+      {
+        "id": "protonmac-getobject-values-diagnostic-v1",
+        "order": 171,
+        "path": "Support/ARM64ECFork/patches/wine/0172-protonmac-getobject-values-diagnostic.patch",
+        "sha256": "4e2275b119c75d719f737d37bee9946c10ae94f3582c4587450cc5fd570e59c7"
+      },
+      {
+        "id": "protonmac-wow64-window-property-input-v1",
+        "order": 172,
+        "path": "Support/ARM64ECFork/patches/wine/0173-protonmac-wow64-window-property-input.patch",
+        "sha256": "03f3c691b94485f4824aa2d7a13da76c4f38a0ab33f7fb70ec96c98c93f0a4cb"
+      },
+      {
+        "id": "protonmac-wow64-registry-value-input-v1",
+        "order": 173,
+        "path": "Support/ARM64ECFork/patches/wine/0174-protonmac-wow64-registry-value-input.patch",
+        "sha256": "7cc2dcc234806d818f7f83aa1b58997dd72d0dc649c84c04c20ee6a4a323a93a"
+      },
+      {
+        "id": "protonmac-wow64-borrowed-mutation-service-v1",
+        "order": 174,
+        "path": "Support/ARM64ECFork/patches/wine/0175-protonmac-wow64-borrowed-mutation-service.patch",
+        "sha256": "8fb5c4ad57837bda83e9c9e98d67355a5cbeee388b77021def64f982e493f24a"
+      },
+      {
+        "id": "protonmac-wow64-borrowed-parked-service-v1",
+        "order": 175,
+        "path": "Support/ARM64ECFork/patches/wine/0177-protonmac-wow64-borrowed-parked-service.patch",
+        "sha256": "fd3ef922085e1a083400c1eff7aa8fc87c06b33e6af4b99504ace1958acb23cd"
+      },
+      {
+        "id": "protonmac-shadow-image-map-pool-exclusion-v1",
+        "order": 176,
+        "path": "Support/ARM64ECFork/patches/wine/0178-protonmac-shadow-image-map-pool-exclusion.patch",
+        "sha256": "ccde5009127a7cc7c3e3d129a087a616a1f0c689e7a63909786a52a1377c75a1"
+      },
+      {
+        "id": "protonmac-wow64-native-locale-mapping-v1",
+        "order": 177,
+        "path": "Support/ARM64ECFork/patches/wine/0179-protonmac-wow64-native-locale-mapping.patch",
+        "sha256": "52fe8eddd8844405db8ed93a01619502e40dc384d96d7eb4889410320950fe40"
+      },
+      {
+        "id": "protonmac-user-lock-holder-diagnostics-v1",
+        "order": 178,
+        "path": "Support/ARM64ECFork/patches/wine/0180-protonmac-user-lock-holder-diagnostics.patch",
+        "sha256": "5c412fa032e49bfa40ef4e44f46a073a4900a65ed5cbc1d7a637e9858a397ea0"
+      },
+      {
+        "id": "protonmac-user-lock-outstanding-holder-v1",
+        "order": 179,
+        "path": "Support/ARM64ECFork/patches/wine/0181-protonmac-user-lock-outstanding-holder.patch",
+        "sha256": "4e3947440f5596c8cc8df2721523be4d71d706c1609346f7564282d6f617a939"
+      },
+      {
+        "id": "protonmac-user-lock-nonfatal-by-default-v1",
+        "order": 180,
+        "path": "Support/ARM64ECFork/patches/wine/0182-protonmac-user-lock-nonfatal-by-default.patch",
+        "sha256": "1061de04ec14efae5e35dc9d877991bb21060c73d5ae7f2f2df67023946c841b"
+      },
+      {
+        "id": "protonmac-wow64-output32-publish-guard-v1",
+        "order": 181,
+        "path": "Support/ARM64ECFork/patches/wine/0183-protonmac-wow64-output32-publish-guard.patch",
+        "sha256": "361f1b9b0ea93cabb3c1c44e32ab82aa7a187e937920294f2855167f8eb75c61"
+      },
+      {
+        "id": "protonmac-win32u-rawinput-caller-access-outside-lock-v1",
+        "order": 182,
+        "path": "Support/ARM64ECFork/patches/wine/0184-protonmac-win32u-rawinput-caller-access-outside-lock.patch",
+        "sha256": "31e9873cbe62dda4d27376362462bc7920069fcf8f813883d0ebda14cda53389"
+      },
+      {
+        "id": "protonmac-wow64-initial-thread-activation-reason-diagnostics-v1",
+        "order": 183,
+        "path": "Support/ARM64ECFork/patches/wine/0185-protonmac-wow64-initial-thread-activation-reason-diagnostics.patch",
+        "sha256": "71afd9019497fcca1a07f01880fe7ce61e4ec914140e384d7f4dd776be353657"
+      },
+      {
+        "id": "protonmac-wow64-termination-site-guard-v1",
+        "order": 184,
+        "path": "Support/ARM64ECFork/patches/wine/0186-protonmac-wow64-termination-site-guard.patch",
+        "sha256": "ceb537179185864086e3b7bf610e6a3eff467f08d452465b7b337d6ab08a5844"
+      },
+      {
+        "id": "protonmac-name-allocation-refusal-sites-v1",
+        "order": 185,
+        "path": "Support/ARM64ECFork/patches/wine/0190-protonmac-name-allocation-refusal-sites.patch",
+        "sha256": "1403f611d8be60962925b711e2364994db55884571ada4f75d7f103fad6a710e"
+      },
+      {
+        "id": "protonmac-name-the-syscall-entry-behind-a-ceiling-v1",
+        "order": 186,
+        "path": "Support/ARM64ECFork/patches/wine/0191-protonmac-name-the-syscall-entry-behind-a-ceiling.patch",
+        "sha256": "7221d2466660d6a053f82b48b27e0e55bb4ca6bb083160140eae3b723eb432fd"
+      },
+      {
+        "id": "protonmac-zero-bits-guest-address-width-v1",
+        "order": 187,
+        "path": "Support/ARM64ECFork/patches/wine/0192-protonmac-zero-bits-guest-address-width.patch",
+        "sha256": "c370eed79ee4c67cbbb59f2b678d91c7d5519aff8bbc59f74006d74fa14c2064"
+      },
+      {
+        "id": "protonmac-wow64win-out-pointer-staging-v1",
+        "order": 188,
+        "path": "Support/ARM64ECFork/patches/wine/0194-protonmac-wow64win-out-pointer-staging.patch",
+        "sha256": "a280656f6a139a69b410c846ab11f32b42ccae8f36484cca5acf34cf99ccd60b"
+      },
+      {
+        "id": "protonmac-pe32plus-image-placement-fallback-v1",
+        "order": 189,
+        "path": "Support/ARM64ECFork/patches/wine/0196-protonmac-pe32plus-image-placement-fallback.patch",
+        "sha256": "557d0a19652abf3e2bba75eacc71379e5e8f1cee8e7e40126e23c9288a1dc494"
+      },
+      {
+        "id": "protonmac-namer-entry-line-newline-v1",
+        "order": 190,
+        "path": "Support/ARM64ECFork/patches/wine/0197-protonmac-namer-entry-line-newline.patch",
+        "sha256": "c4938217eb5c92d342a263744dc32f91f783801d110120b684de15d6a488b1b5"
+      },
+      {
+        "id": "protonmac-name-conflicting-address-refusal-sites-v1",
+        "order": 191,
+        "path": "Support/ARM64ECFork/patches/wine/0198-protonmac-name-conflicting-address-refusal-sites.patch",
+        "sha256": "90021d563713fa2f47b4aa1a45bdd018c88aa03024379b5756b535e9306c8efa"
+      },
+      {
+        "id": "protonmac-wow64-dbg-write-guest-pointer-v1",
+        "order": 192,
+        "path": "Support/ARM64ECFork/patches/wine/0210-protonmac-wow64-dbg-write-guest-pointer.patch",
+        "sha256": "9d4ac5b8a2708c80098405477c5600da6acb064ee9052a9d90e77279477a5366"
+      },
+      {
+        "id": "protonmac-wow64-orphan-async-io-on-thread-exit-v1",
+        "order": 193,
+        "path": "Support/ARM64ECFork/patches/wine/0211-protonmac-wow64-orphan-async-io-on-thread-exit.patch",
+        "sha256": "a4e3257310a7d2c214db95caefc1f3646662dacb933e04b9bb34f9bc8a1756fd"
+      },
+      {
+        "id": "protonmac-wow64-generic-unixcall-opengl-v1",
+        "order": 194,
+        "path": "Support/ARM64ECFork/patches/wine/0212-protonmac-wow64-generic-unixcall-opengl.patch",
+        "sha256": "ce9f6c2741a80001bec512a9769c35ccb7f1bf08b1f90a5a502dce72f1761f90"
+      },
+      {
+        "id": "protonmac-wow64-shadow-unmap-clears-host-page-pad-v1",
+        "order": 195,
+        "path": "Support/ARM64ECFork/patches/wine/0213-protonmac-wow64-shadow-unmap-clears-host-page-pad.patch",
+        "sha256": "7c732a053919d9dee09a4b755b8e96e01489a47cdae532d7cdc2ff854d05e092"
+      },
+      {
+        "id": "protonmac-wow64-objattr-security-descriptor-walk-v1",
+        "order": 196,
+        "path": "Support/ARM64ECFork/patches/wine/0214-protonmac-wow64-objattr-security-descriptor-walk.patch",
+        "sha256": "56ec7902862af425a8d424b642454fbc1c8625be7ffc1e9365830c1c0b845bd4"
+      },
+      {
+        "id": "protonmac-wow64-user-callback-ids-v1",
+        "order": 197,
+        "path": "Support/ARM64ECFork/patches/wine/0215-protonmac-wow64-user-callback-ids-enum-monitor-load-image-dispatch.patch",
+        "sha256": "086de8460da6102aec33837c06cc4592e6b34d9b3fe824b82a81c8c95bfa4b49"
+      },
+      {
+        "id": "protonmac-wow64-translate-thread-object-file-rawinput-thunks-v1",
+        "order": 198,
+        "path": "Support/ARM64ECFork/patches/wine/0216-protonmac-wow64-translate-thread-object-file-rawinput-thunks.patch",
+        "sha256": "6751381ef86658c25be1f5816b73a6a1e63449ab949f474b2f2aac87ef799a58"
+      },
+      {
+        "id": "protonmac-wow64-strings-devmode-and-registry-subkeys-v1",
+        "order": 199,
+        "path": "Support/ARM64ECFork/patches/wine/0217-protonmac-wow64-strings-devmode-and-registry-subkeys.patch",
+        "sha256": "0ba5924113395784351c93027ebf30bef2fa64e7ba36da4fbc791472d071e05d"
+      },
+      {
+        "id": "protonmac-opengl32-wow64-guest-visible-buffer-memory-v1",
+        "order": 200,
+        "path": "Support/ARM64ECFork/patches/wine/0218-protonmac-opengl32-wow64-guest-visible-buffer-memory.patch",
+        "sha256": "d9c8b21b9b5b3ac7cdfd3c5cdd945903e78c48d4cea10a744f679be263f7ba96"
+      },
+      {
+        "id": "protonmac-complete-raw-guest-accesses-from-native-code-v1",
+        "order": 201,
+        "path": "Support/ARM64ECFork/patches/wine/0219-protonmac-complete-raw-guest-accesses-from-native-code.patch",
+        "sha256": "4311fb02cad276e5ab87e343fe3ad495f629fc9ba9f426903e94701176a78b41"
+      },
+      {
+        "id": "protonmac-wow64-alias-buffers-pass-write-access-check-v1",
+        "order": 202,
+        "path": "Support/ARM64ECFork/patches/wine/0220-protonmac-wow64-alias-buffers-pass-write-access-check.patch",
+        "sha256": "68796578649c6292fd79710bb35b8d60a6aabb08d0caa76dd6f04084684d9abd"
+      },
+      {
+        "id": "protonmac-wow64-bounded-thread-alert-waits-v1",
+        "order": 203,
+        "path": "Support/ARM64ECFork/patches/wine/0221-protonmac-wow64-bounded-thread-alert-waits.patch",
+        "sha256": "82500bec7fe510dd6f08698fd50bb618271ba3c4e454d40394eebb089b2d2d1d"
+      },
+      {
+        "id": "protonmac-reserve-arm64-fixed-image-window-v1",
+        "order": 204,
+        "path": "Support/ARM64ECFork/patches/wine/0222-protonmac-reserve-arm64-fixed-image-window.patch",
+        "sha256": "e8585c4a22be745024af88d139d65572c86e0a7c7ad2e58ffd7d4d5b204db3df"
+      },
+      {
+        "id": "protonmac-x64-zero-bits-windows-ceiling-v1",
+        "order": 205,
+        "path": "Support/ARM64ECFork/patches/wine/0223-protonmac-x64-zero-bits-windows-ceiling.patch",
+        "sha256": "5c1a3bf7d7ef9e7aaf557f0fab4bf303e7872d9bcb0ac093ad18ce3c98292d40"
+      },
+      {
+        "id": "protonmac-opengl32-wow64-buffer-memory-pool-v1",
+        "order": 206,
+        "path": "Support/ARM64ECFork/patches/wine/0224-protonmac-opengl32-wow64-buffer-memory-pool.patch",
+        "sha256": "6fd5da65f15f5193fcd56c7c2634edb11ede35f81352d2ad011945aa5f152f8e"
+      },
+      {
+        "id": "protonmac-mfreadwrite-system-memory-fallback-v1",
+        "order": 207,
+        "path": "Support/ARM64ECFork/patches/wine/0225-protonmac-mfreadwrite-system-memory-fallback.patch",
+        "sha256": "aef7065b14e67156f7dba2cacf54ffc9f532ccad4fc03d422b3f73ebef1dac8c"
+      },
+      {
+        "id": "protonmac-win32u-dib-bits-host-alias-v1",
+        "order": 208,
+        "path": "Support/ARM64ECFork/patches/wine/0226-protonmac-win32u-dib-bits-host-alias.patch",
+        "sha256": "9a30bc3e841c02e7aa87c18fa9952a577d651826195d7d2907bcd2a42870d44b"
+      },
+      {
+        "id": "protonmac-async-io-mutex-signal-safe-v1",
+        "order": 209,
+        "path": "Support/ARM64ECFork/patches/wine/0227-protonmac-async-io-mutex-signal-safe.patch",
+        "sha256": "e3ef996a05424303b0ebbe95fda187e23f906ea9ac8c55e749e263473f8e6a0b"
+      },
+      {
+        "id": "protonmac-wow64-lifecycle-provider-loan-once-v1",
+        "order": 210,
+        "path": "Support/ARM64ECFork/patches/wine/0228-protonmac-wow64-lifecycle-provider-loan-once.patch",
+        "sha256": "07d29373492dcd14eb179e9aed27f0caa387103b9a867b076d38b3ca9adb2320"
+      },
+      {
+        "id": "protonmac-anycpu-dotnet-runs-as-x64-on-arm64-v1",
+        "order": 211,
+        "path": "Support/ARM64ECFork/patches/wine/0232-protonmac-anycpu-dotnet-runs-as-x64-on-arm64.patch",
+        "sha256": "de147298d3a1e2b9c857464d78f6346103f8d86e436b3eb2d287d7a3927c8326"
+      },
+      {
+        "id": "protonmac-shadow-relocate-il-only-pe32-images-v1",
+        "order": 212,
+        "path": "Support/ARM64ECFork/patches/wine/0233-protonmac-shadow-relocate-il-only-pe32-images.patch",
+        "sha256": "92d61420d22a5937bb297c634f4ad0cef766ab48fbe3c0a688913e5c4edf7f5c"
+      },
+      {
+        "id": "protonmac-arm64ec-main-exe-owns-tls-slot-0-v1",
+        "order": 213,
+        "path": "Support/ARM64ECFork/patches/wine/0237-protonmac-arm64ec-main-exe-owns-tls-slot-0.patch",
+        "sha256": "55a3aa98220c496c258db46dc89d3b951bfdace9cb3dd69d1dac1b1f913464fe"
+      },
+      {
+        "id": "protonmac-ntdll-globalroot-dos-path-v1",
+        "order": 214,
+        "path": "Support/ARM64ECFork/patches/wine/0238-protonmac-ntdll-globalroot-dos-path.patch",
+        "sha256": "66a9c3f83313dc3f9ce282aae45e11c1688914c55841d19d7eae7c545aa3ff1a"
+      },
+      {
+        "id": "protonmac-ntdll-write-watch-subhost-view-v1",
+        "order": 215,
+        "path": "Support/ARM64ECFork/patches/wine/0239-protonmac-ntdll-write-watch-subhost-view.patch",
+        "sha256": "4299129d603ff2a8d0641bd4212365ccae413a9bc4d5bd4e1366b6ae035a2745"
+      },
+      {
+        "id": "protonmac-wow64-alertable-waits-take-released-pin-scope-v1",
+        "order": 216,
+        "path": "Support/ARM64ECFork/patches/wine/0240-protonmac-wow64-alertable-waits-take-released-pin-scope.patch",
+        "sha256": "c4f50111877132ae641d75fc41541c6706e2c249e267ccddd6ca83641b65dc01"
+      },
+      {
+        "id": "protonmac-shared-subpage-section-in-dlls-v1",
+        "order": 217,
+        "path": "Support/ARM64ECFork/patches/wine/0243-protonmac-shared-subpage-section-in-dlls.patch",
+        "sha256": "a4dab1710537e3ff1064e2209aa56218d587b1c87e75860e4e7066eafbd8d323"
+      },
+      {
+        "id": "protonmac-arm64ec-notify-executable-section-views-v1",
+        "order": 218,
+        "path": "Support/ARM64ECFork/patches/wine/0244-protonmac-arm64ec-notify-executable-section-views.patch",
+        "sha256": "6d05bd4aeb25b46f307e69b65097104fdba5b60979b6d86a0ab4b972e0caed76"
+      },
+      {
+        "id": "protonmac-wow64-generic-unixcall-by-name-libs-v1",
+        "order": 219,
+        "path": "Support/ARM64ECFork/patches/wine/0247-protonmac-wow64-generic-unixcall-by-name-libs.patch",
+        "sha256": "9dfed52bfc74b7014acb0739cc49e694b2c9ec41b901ad5215a6be7a68814dd4"
+      },
+      {
+        "id": "protonmac-winecoreaudio-wow64-shadow-v1",
+        "order": 220,
+        "path": "Support/ARM64ECFork/patches/wine/0248-protonmac-winecoreaudio-wow64-shadow.patch",
+        "sha256": "34d26988f735db3defa4f9eb9a4075da1b1e7fd30a2fcef5c1db19aa4d3bd070"
+      },
+      {
+        "id": "protonmac-ntdll-system-thread-exit-guard-v1",
+        "order": 221,
+        "path": "Support/ARM64ECFork/patches/wine/0249-protonmac-ntdll-system-thread-exit-guard.patch",
+        "sha256": "b9c489dd77a4354c9cbf6f0331dad8ce470ece106b7f8286c301cf753199d057"
+      },
+      {
+        "id": "protonmac-winegstreamer-decoder-declines-device-without-nv12-v1",
+        "order": 222,
+        "path": "Support/ARM64ECFork/patches/wine/0250-protonmac-winegstreamer-decoder-declines-device-without-nv12.patch",
+        "sha256": "dcd2a3d5e0c889beb4b8555c8688d89e5337434c8726b75370836a05a4db63cb"
+      },
+      {
+        "id": "protonmac-macos-commit-charge-private-footprint-v1",
+        "order": 223,
+        "path": "Support/ARM64ECFork/patches/wine/0255-protonmac-macos-commit-charge-private-footprint.patch",
+        "sha256": "4e0bd5048b7304135050850fbb821eaff1683a58ba522708e65e7c228199216f"
+      },
+      {
+        "id": "protonmac-kernelbase-enum-page-files-v1",
+        "order": 224,
+        "path": "Support/ARM64ECFork/patches/wine/0256-protonmac-kernelbase-enum-page-files.patch",
+        "sha256": "dd5c7fbbb86b964cc52b95ef1dbd6608081082181d3f68f0f1a532ebfdb240a6"
+      },
+      {
+        "id": "protonmac-bcryptprimitives-stays-resident-v1",
+        "order": 225,
+        "path": "Support/ARM64ECFork/patches/wine/0257-protonmac-bcryptprimitives-stays-resident.patch",
+        "sha256": "4f6bccbde916acad49b9a30762f1a2249c024e30d1759fa38b1e3a3f044df62a"
+      },
+      {
+        "id": "protonmac-ntdll-teb-blocks-stay-host-memory-v1",
+        "order": 226,
+        "path": "Support/ARM64ECFork/patches/wine/0290-protonmac-ntdll-teb-blocks-stay-host-memory.patch",
+        "sha256": "94cfffbf823ae3adb1687f690b5085e69faf471ce33dd9ce73ee010e70bebaa2"
+      },
+      {
+        "id": "protonmac-wow64-suspend-local-threads-through-cpu-backend-v1",
+        "order": 227,
+        "path": "Support/ARM64ECFork/patches/wine/0291-protonmac-wow64-suspend-local-threads-through-cpu-backend.patch",
+        "sha256": "28540034e55c864e5a64bfd97f9f1815377613fad59536daf302379226b22031"
+      },
+      {
+        "id": "protonmac-x64-low-window-v1",
+        "order": 228,
+        "path": "Support/ARM64ECFork/patches/wine/0280-protonmac-x64-low-window.patch",
+        "sha256": "ae8f1fa7c46afe4787cea495cc9c82986aff01f7ec158dd3b8127d56660ae6d0"
+      },
+      {
+        "id": "protonmac-winegstreamer-wow64-shadow-guest-pointers-v1",
+        "order": 229,
+        "path": "Support/ARM64ECFork/patches/wine/0292-protonmac-winegstreamer-wow64-shadow-guest-pointers.patch",
+        "sha256": "ef26a3f5ef476786140538e76134c077119741fa5dc146aad445a9c85f569624"
+      },
+      {
+        "id": "protonmac-steam-broker-rules-match-canonical-child-v1",
+        "order": 230,
+        "path": "Support/ARM64ECFork/patches/wine/0281-protonmac-steam-broker-rules-match-canonical-child.patch",
+        "sha256": "1da8ad361c74d65e438442e24a486a2ddbdc8e8839fe6f03f53a65f7c7a7cf9d"
+      },
+      {
+        "id": "protonmac-child-unix-env-carries-x64-low-window-v1",
+        "order": 231,
+        "path": "Support/ARM64ECFork/patches/wine/0282-protonmac-child-unix-env-carries-x64-low-window.patch",
+        "sha256": "39f1175e5acdc80500bc84cce24c324fde14253b2bee27d4b7eb1f5a51bcf853"
+      },
+      {
+        "id": "protonmac-winevulkan-wow64-shadow-guest-pointers-v1",
+        "order": 232,
+        "path": "Support/ARM64ECFork/patches/wine/0300-protonmac-winevulkan-wow64-shadow-guest-pointers.patch",
+        "sha256": "bc16b2db573bd5a5abc8fb28b57e334c587621a3d1d724c97873595f386a3c98"
+      },
+      {
+        "id": "protonmac-win32u-vulkan-wow64-shadow-host-memory-v1",
+        "order": 233,
+        "path": "Support/ARM64ECFork/patches/wine/0301-protonmac-win32u-vulkan-wow64-shadow-host-memory.patch",
+        "sha256": "62b99f93be87972e6403ed65cf64f2051fdb619685ec000d84a35b2f603b9917"
+      },
+      {
+        "id": "protonmac-winevulkan-wow64-load-display-driver-first-v1",
+        "order": 234,
+        "path": "Support/ARM64ECFork/patches/wine/0302-protonmac-winevulkan-wow64-load-display-driver-first.patch",
+        "sha256": "60908f5a6e1fa189351be73c2309cadeaae5851c9c4a93abd88e3d1a17f9255f"
+      },
+      {
+        "id": "protonmac-winebus-prefer-hidraw-without-sdl-or-udev-v1",
+        "order": 235,
+        "path": "Support/ARM64ECFork/patches/wine/0325-protonmac-winebus-prefer-hidraw-without-sdl-or-udev.patch",
+        "sha256": "7f98d5e5f221ffd19ff21c459385a219a99392b4e09204df9e3fc4edc37e962a"
+      },
+      {
+        "id": "protonmac-ntdll-drop-dying-thread-mutable-leases-v1",
+        "order": 236,
+        "path": "Support/ARM64ECFork/patches/wine/0326-protonmac-ntdll-drop-dying-thread-mutable-leases.patch",
+        "sha256": "074913e349693cd44cf55cc354a65dfb7233cee97dd0dd3e45184e84ca650f4b"
+      },
+      {
+        "id": "protonmac-rsaenh-hash-without-symcrypt-descriptor-is-a-no-op-v1",
+        "order": 237,
+        "path": "Support/ARM64ECFork/patches/wine/0400-protonmac-rsaenh-hash-without-symcrypt-descriptor-is-a-no-op.patch",
+        "sha256": "309526a80711e60d69c444d5864978cb24357d6dd96b5774badcf5eec505a6c7"
+      },
+      {
+        "id": "protonmac-rsaenh-hmac-with-unlisted-sha2-hash-v1",
+        "order": 238,
+        "path": "Support/ARM64ECFork/patches/wine/0401-protonmac-rsaenh-hmac-with-unlisted-sha2-hash.patch",
+        "sha256": "f21627c3227b99d82b7a62e35431a62062e04df06f26a857db8f758246539758"
+      },
+      {
+        "id": "protonmac-d3dkmt-process-scheduling-priority-class-v1",
+        "order": 239,
+        "path": "Support/ARM64ECFork/patches/wine/0410-protonmac-d3dkmt-process-scheduling-priority-class.patch",
+        "sha256": "012193552882c18a05a039b57781f59fcd648395b9079b52ec833c59d78d1148"
+      },
+      {
+        "id": "protonmac-dwm-glass-metal-alpha-v1",
+        "order": 240,
+        "path": "Support/ARM64ECFork/patches/wine/0411-protonmac-dwm-glass-metal-alpha.patch",
+        "sha256": "7e1d7eddb65b7504401d114a05700e1184135dccf603d82eb46d7af4b9e34279"
+      },
+      {
+        "id": "protonmac-wow64-create-process-initialized-create-info-v1",
+        "order": 241,
+        "path": "Support/ARM64ECFork/patches/wine/0420-protonmac-wow64-create-process-initialized-create-info.patch",
+        "sha256": "56f07191dde87069b68256ab9de60841bd7244a2c5e3addd95da5193f69abf11"
+      },
+      {
+        "id": "protonmac-arm64ec-rtliseccode-user-range-v1",
+        "order": 242,
+        "path": "Support/ARM64ECFork/patches/wine/0421-protonmac-arm64ec-rtliseccode-user-range.patch",
+        "sha256": "826c5a8d641c61db59f423fd5be779d7d0754fb9c2339fd2eeb1d527522e2c6f"
+      },
+      {
+        "id": "protonmac-arm64ec-check-call-hooked-ffs-thunks-v1",
+        "order": 243,
+        "path": "Support/ARM64ECFork/patches/wine/0422-protonmac-arm64ec-check-call-hooked-ffs-thunks.patch",
+        "sha256": "f2addd44c723a6c22f425668a19a42b53164e171c85eca94738c574c0de6691a"
+      },
+      {
+        "id": "protonmac-ws2_32-wow64-shadow-v1",
+        "order": 244,
+        "path": "Support/ARM64ECFork/patches/wine/0440-protonmac-ws2_32-wow64-shadow.patch",
+        "sha256": "690e2ee82aeefd905c56dd45e7a44a0984e6cc6293bbf7f2360f70e8e0fb2c58"
+      },
+      {
+        "id": "protonmac-dnsapi-wow64-shadow-v1",
+        "order": 245,
+        "path": "Support/ARM64ECFork/patches/wine/0441-protonmac-dnsapi-wow64-shadow.patch",
+        "sha256": "4d51c8a401450a0a85e43592521f9509afe4df8025fc203df1444b7acc155722"
+      },
+      {
+        "id": "protonmac-wow64-socket-buffer-pointers-v1",
+        "order": 246,
+        "path": "Support/ARM64ECFork/patches/wine/0442-protonmac-wow64-socket-buffer-pointers.patch",
+        "sha256": "c6a917e3b166f2aa50c1ff7b737f070b0a543df62aa25a02939147900d107874"
+      },
+      {
+        "id": "protonmac-wow64-stack-alias-reply-buffer-v1",
+        "order": 247,
+        "path": "Support/ARM64ECFork/patches/wine/0443-protonmac-wow64-stack-alias-reply-buffer.patch",
+        "sha256": "5a9bd2ad28e2d9c6d42f00237e8f8683b2ab65011762aecb222610c517c7e026"
+      },
+      {
+        "id": "protonmac-winecoreaudio-capture-overrun-offset-v1",
+        "order": 248,
+        "path": "Support/ARM64ECFork/patches/wine/0444-protonmac-winecoreaudio-capture-overrun-offset.patch",
+        "sha256": "5f6f86b30a0452fa518a60cc59c89ec91f2c3f3c3d8111ead0f614addf090acc"
+      },
+      {
+        "id": "protonmac-arm64ec-explicit-builtin-for-x64-native-dll-v1",
+        "order": 249,
+        "path": "Support/ARM64ECFork/patches/wine/0620-protonmac-arm64ec-explicit-builtin-for-x64-native-dll.patch",
+        "sha256": "0516270a4e73b07f6c1f6c988da4ea87ecc643e41b3946e78155635423619f13"
+      },
+      {
+        "id": "protonmac-msync-inproc-backend-v1",
+        "order": 250,
+        "path": "Support/ARM64ECFork/patches/wine/0621-protonmac-msync-inproc-backend.patch",
+        "sha256": "d2c3b568c35e63a9d4d783b19fe510dea55304c72164133ec6f60ddd240c65e6"
+      },
+      {
+        "id": "protonmac-msync-hardening-v1",
+        "order": 251,
+        "path": "Support/ARM64ECFork/patches/wine/0622-protonmac-msync-hardening.patch",
+        "sha256": "0ca4472e511c875caffad0fb855107ae058276ebba61be5260c252115dc574f6"
+      },
+      {
+        "id": "protonmac-msync-follow-server-mode-v1",
+        "order": 252,
+        "path": "Support/ARM64ECFork/patches/wine/0623-protonmac-msync-follow-server-mode.patch",
+        "sha256": "b241eb9a265844e19723eade4792ef9d8089473f469a077e96db9303e68bad9a"
+      },
+      {
+        "id": "protonmac-native4k-enable-only-thread-bridge-v1",
+        "order": 253,
+        "path": "Support/ARM64ECFork/patches/wine/0624-enable-only-thread-bridge.patch",
+        "sha256": "ec2726964cc5eee06f161cefaff12cb2bb8201ba59eca3d6699cb121ee905bd1"
+      },
+      {
+        "id": "protonmac-native4k-capability-loader-v1",
+        "order": 254,
+        "path": "Support/ARM64ECFork/patches/wine/0625-capability-loader.patch",
+        "sha256": "345238d36b7f3544eae5fd7844eff999a9bcb98c745b6489600a975c8c0562bc"
+      },
+      {
+        "id": "protonmac-native4k-native-layout-loader-v1",
+        "order": 255,
+        "path": "Support/ARM64ECFork/patches/wine/0626-native-layout-loader.patch",
+        "sha256": "55e27132d8cc18e9b37e478b1769a8427ff9f341874ec02b2e1d279c623464f6"
+      },
+      {
+        "id": "protonmac-native4k-jit-v1",
+        "order": 256,
+        "path": "Support/ARM64ECFork/patches/wine/0627-native4k-jit.patch",
+        "sha256": "5da35f783fad18d649f26ca975eb20d0e80f01af7f0bfc18a3c30c3b809dc6e2"
+      },
+      {
+        "id": "protonmac-native4k-guest-data-v1",
+        "order": 257,
+        "path": "Support/ARM64ECFork/patches/wine/0628-native4k-guest-data.patch",
+        "sha256": "77e97a3c451c5b93c92d60466179b9d6aaa693965140d433570d4a2dec955bf8"
+      },
+      {
+        "id": "protonmac-native4k-smc-v1",
+        "order": 258,
+        "path": "Support/ARM64ECFork/patches/wine/0629-native4k-smc.patch",
+        "sha256": "15ce6ec4ecfc2eda8c28fdc6ee2e74c3fa67823705baeabb45b938272930a729"
+      },
+      {
+        "id": "protonmac-darwin-free-area-skip-occupied-v1",
+        "order": 259,
+        "path": "Support/ARM64ECFork/patches/wine/0630-protonmac-darwin-free-area-skip-occupied.patch",
+        "sha256": "b0b951afde1b8b5270fdb2ec8c76bb92053d279c9b4d83cf42190b01d3a51eaf"
+      },
+      {
+        "id": "protonmac-native4k-x64-top-down-and-kuser-v1",
+        "order": 260,
+        "path": "Support/ARM64ECFork/patches/wine/0631-protonmac-native4k-x64-top-down-and-kuser.patch",
+        "sha256": "895bf08ad4b975a59e69ef0518b78e5883ee69ad0b71d8f594fefeeec5296b5e"
+      },
+      {
+        "id": "protonmac-native4k-x64-guest-exec-data-v1",
+        "order": 261,
+        "path": "Support/ARM64ECFork/patches/wine/0632-protonmac-native4k-x64-guest-exec-data.patch",
+        "sha256": "e968888c311c5bd5bdc1f476ba1543c05cf8e2e930227507427c15039e5f3ad9"
+      },
+      {
+        "id": "protonmac-native4k-guest-low-range-floor-v1",
+        "order": 262,
+        "path": "Support/ARM64ECFork/patches/wine/0633-protonmac-native4k-guest-low-range-floor.patch",
+        "sha256": "00951aaa49d12522d29199cfdef67ecbea77617b45b705b0f1f36c1b20555e6d"
+      },
+      {
+        "id": "protonmac-native4k-loader-without-aslr-v1",
+        "order": 263,
+        "path": "Support/ARM64ECFork/patches/wine/0634-protonmac-native4k-loader-without-aslr.patch",
+        "sha256": "04fbaa1b3de5ad94010333bbfb18ce58b11573b8eb91a058c37e5ab5b22b5291"
+      },
+      {
+        "id": "protonmac-native4k-x64-image-guest-exec-data-v1",
+        "order": 264,
+        "path": "Support/ARM64ECFork/patches/wine/0635-protonmac-native4k-x64-image-guest-exec-data.patch",
+        "sha256": "cb06eaf8f4bbf3a2516ce4a79aa2dba90f619028ee3dff31587bfb0902a049b7"
+      },
+      {
+        "id": "protonmac-remote-surface-drain-after-show-v1",
+        "order": 265,
+        "path": "Support/ARM64ECFork/patches/wine/0636-protonmac-remote-surface-drain-after-show.patch",
+        "sha256": "732a7f51d44e103cbb41a31715db29ee72fdf9f415b8356bbc5cc415d68c71fc"
+      },
+      {
+        "id": "protonmac-msync-server-page-address-v1",
+        "order": 266,
+        "path": "Support/ARM64ECFork/patches/wine/0637-protonmac-msync-server-page-address.patch",
+        "sha256": "58e2149854ae023f50282fb42b3d4e8da840945d203a0f14bdfd299a4318479d"
+      },
+      {
+        "id": "protonmac-steamwebhelper-gpu-raster-and-diag-flags-v1",
+        "order": 267,
+        "path": "Support/ARM64ECFork/patches/wine/0638-protonmac-steamwebhelper-gpu-raster-and-diag-flags.patch",
+        "sha256": "ea6962413225f40b71089cf805f6c9560f577df837cca580082d4ec0b2fc9d4f"
+      },
+      {
+        "id": "protonmac-dnsapi-macos-resolver-state-v1",
+        "order": 268,
+        "path": "Support/ARM64ECFork/patches/wine/0639-protonmac-dnsapi-macos-resolver-state.patch",
+        "sha256": "c2f845cb8ee4a63684e6da3d369e7301ca636bb9af8a6ae080037e2d04c1fe4a"
+      },
+      {
+        "id": "protonmac-gdiplus-private-family-lookup-v2",
+        "order": 269,
+        "path": "Support/ARM64ECFork/patches/wine/0640-protonmac-gdiplus-private-family-lookup.patch",
+        "sha256": "d42b28ab80ebc790086b4437cb8e9a18edab323f3140a17431ada3805c7d57a4"
+      },
+      {
+        "id": "protonmac-native4k-ignore-force-exec-v1",
+        "order": 270,
+        "path": "Support/ARM64ECFork/patches/wine/0641-protonmac-native4k-ignore-force-exec.patch",
+        "sha256": "1c9a37f6414481ac6321a3677f4372a64dd619bf984e81a0ac96a6f53790f8d5"
+      },
+      {
+        "id": "protonmac-wow64-odd-runtime-info-v1",
+        "order": 271,
+        "path": "Support/ARM64ECFork/patches/wine/0642-protonmac-wow64-odd-runtime-info.patch",
+        "sha256": "2b851e72342608a32d190ef1c43de92190ca7377a03ea20f75c3a34152e3281e"
+      },
+      {
+        "id": "protonmac-native4k-reserve-main-image-range-v1",
+        "order": 272,
+        "path": "Support/ARM64ECFork/patches/wine/0643-protonmac-native4k-reserve-main-image-range.patch",
+        "sha256": "1d3d0d08732ed6f82ddc1b686868329f2b30cf7972ce5189a906826496829723"
+      },
+      {
+        "id": "protonmac-relocation-section-span-v1",
+        "order": 273,
+        "path": "Support/ARM64ECFork/patches/wine/0644-protonmac-relocation-section-span.patch",
+        "sha256": "fddd671cfd096f233a3d5a42c88a474ecce28b287b394c88ce2afc992f812f39"
+      },
+      {
+        "id": "protonmac-async-signal-mask-stack-local-v1",
+        "order": 274,
+        "path": "Support/ARM64ECFork/patches/wine/0645-protonmac-async-signal-mask-stack-local.patch",
+        "sha256": "c7c6a46f6a33b9f62923ec942790dbd6d1b9421d7f95e173754cef086457d79c"
+      },
+      {
+        "id": "protonmac-native4k-exec-image-anonymous-fallback-v1",
+        "order": 275,
+        "path": "Support/ARM64ECFork/patches/wine/0646-protonmac-native4k-exec-image-anonymous-fallback.patch",
+        "sha256": "787836dd0fb63d9e3acf99d9f5c865f99fc1f0795587149498cd6b872b3e9a9c"
+      },
+      {
+        "id": "protonmac-winemac-core-context-without-fc-flag-v1",
+        "order": 276,
+        "path": "Support/ARM64ECFork/patches/wine/0647-protonmac-winemac-core-context-without-forward-compatible-flag.patch",
+        "sha256": "77e477fa3d2ed662f2ec439d3828d8c8d9a5c67e8fc9d9bc9aafd1555978b6b1"
+      },
+      {
+        "id": "protonmac-win32u-remote-surface-flush-on-release-v1",
+        "order": 277,
+        "path": "Support/ARM64ECFork/patches/wine/0648-protonmac-win32u-remote-surface-flush-on-release.patch",
+        "sha256": "cc82385422db871ebcdc532b51503a7d2decbc1216f734238a9d3718af71aeba"
+      },
+      {
+        "id": "protonmac-plugplay-bounded-get-event-v1",
+        "order": 278,
+        "path": "Support/ARM64ECFork/patches/wine/0650-protonmac-plugplay-bounded-get-event.patch",
+        "sha256": "017baf7935d59f667d2c8ebb2a1f8d85b2d3b9d20cbac356600c77bfa3b74289"
+      },
+      {
+        "id": "protonmac-combase-one-rpc-endpoint-per-process-v1",
+        "order": 279,
+        "path": "Support/ARM64ECFork/patches/wine/0652-protonmac-combase-one-rpc-endpoint-per-process.patch",
+        "sha256": "1255763bb321d31c7b36b2f436243883ba90213cf7f029c7903fb384981a5674"
+      },
+      {
+        "id": "protonmac-wow64-bound-alert-waits-native-layout-v1",
+        "order": 280,
+        "path": "Support/ARM64ECFork/patches/wine/0653-protonmac-wow64-bound-alert-waits-native-layout.patch",
+        "sha256": "0f4db6fe199276b4be252bbe4a14b43002e227758178fd269a195b5333177de1"
+      },
+      {
+        "id": "protonmac-wined3d-sm4-without-shader-integer-mix-v1",
+        "order": 281,
+        "path": "Support/ARM64ECFork/patches/wine/0654-protonmac-wined3d-sm4-without-shader-integer-mix.patch",
+        "sha256": "50447092b3aeb2d0ba9d2234b899cb286ca61aba3ca159818ab525089670a6d6"
+      },
+      {
+        "id": "protonmac-wined3d-fl10-without-polygon-offset-clamp-v1",
+        "order": 282,
+        "path": "Support/ARM64ECFork/patches/wine/0655-protonmac-wined3d-fl10-without-polygon-offset-clamp.patch",
+        "sha256": "8e19641b26b4066745141afe71f83e7b97d560da6270481a4f7ec4e625ee585c"
+      },
+      {
+        "id": "protonmac-winemac-core-context-for-3-0-core-requests-v1",
+        "order": 283,
+        "path": "Support/ARM64ECFork/patches/wine/0656-protonmac-winemac-core-context-for-3-0-core-requests.patch",
+        "sha256": "403a9fc072057ba711e4cebc9b9412a072f0d740040c9fb7c9b5caf595515cff"
+      },
+      {
+        "id": "protonmac-d3dx9-effect-compiler-compileshader-v1",
+        "order": 284,
+        "path": "Support/ARM64ECFork/patches/wine/0657-protonmac-d3dx9-effect-compiler-compileshader.patch",
+        "sha256": "3101871092809747f1e784d0ea48a9d6790cbd3c8799fef579bf87a50d2f10c7"
+      },
+      {
+        "id": "protonmac-vkd3d-hlsl-out-parameter-copy-out-matching-v1",
+        "order": 285,
+        "path": "Support/ARM64ECFork/patches/wine/0658-protonmac-vkd3d-hlsl-out-parameter-copy-out-matching.patch",
+        "sha256": "487486c69b7fe75f588d9dad75163abba9f38258a25bae361ef0225075d29ce1"
+      },
+      {
+        "id": "protonmac-d3dx9-effect-compiler-reflection-v1",
+        "order": 286,
+        "path": "Support/ARM64ECFork/patches/wine/0659-protonmac-d3dx9-effect-compiler-reflection.patch",
+        "sha256": "6d11aa336a1ff4652b13d44ef3c3ee95fb28e01fd0a0e03f98f420b086f279ed"
+      },
+      {
+        "id": "protonmac-vkd3d-fx2-sampler-parameters-without-states-v1",
+        "order": 287,
+        "path": "Support/ARM64ECFork/patches/wine/0660-protonmac-vkd3d-fx2-sampler-parameters-without-states.patch",
+        "sha256": "f493a0314d4bec16246c003c826e0e662cad4800db0f8bc383d26119b4ed0da3"
+      },
+      {
+        "id": "protonmac-d3dx9-effect-compiler-techniqueless-effects-v1",
+        "order": 288,
+        "path": "Support/ARM64ECFork/patches/wine/0661-protonmac-d3dx9-effect-compiler-techniqueless-effects.patch",
+        "sha256": "453e286a51ad64253996d398abfe4569d17d18c1dda84a10daf02bc5c5f73cf7"
+      },
+      {
+        "id": "protonmac-ntdll-carry-runtime-env-into-explicit-environments-v1",
+        "order": 289,
+        "path": "Support/ARM64ECFork/patches/wine/0662-protonmac-ntdll-carry-runtime-env-into-explicit-environments.patch",
+        "sha256": "2ae6339437856b59de2c7758d47924fd481f4f8a3850ccbd063a661040e9795a"
+      },
+      {
+        "id": "protonmac-winemac-reveal-metal-windows-on-next-frame-v1",
+        "order": 290,
+        "path": "Support/ARM64ECFork/patches/wine/0663-protonmac-winemac-reveal-metal-windows-on-next-frame.patch",
+        "sha256": "4e86aae9b3426e3622f985aa50bac11b02a91191a75ce4151e45ef0a58f06ceb"
+      },
+      {
+        "id": "protonmac-winemac-hide-metal-windows-before-first-showing-v1",
+        "order": 291,
+        "path": "Support/ARM64ECFork/patches/wine/0664-protonmac-winemac-hide-metal-windows-before-first-showing.patch",
+        "sha256": "9794a9fec46677faf6b23476db36e37bfb2b58fd9a9cc63624c6e613d6f89287"
+      },
+      {
+        "id": "protonmac-winemac-snapshot-startup-success-v1",
+        "order": 292,
+        "path": "Support/ARM64ECFork/patches/wine/0665-protonmac-winemac-snapshot-startup-success.patch",
+        "sha256": "3b24417646d3f56f0f138e9515b95e50b6f8a363979978c70bf08791e4a9cf22"
+      },
+      {
+        "id": "protonmac-ntdll-leave-darwinbg-task-role-v1",
+        "order": 293,
+        "path": "Support/ARM64ECFork/patches/wine/0666-protonmac-ntdll-leave-darwinbg-task-role.patch",
+        "sha256": "0b81f2ea6263c61e61664ee77d36605c05c85b83488e0be7201031876653cdc6"
+      },
+      {
+        "id": "protonmac-win32u-emulate-display-modes-on-macos-v1",
+        "order": 294,
+        "path": "Support/ARM64ECFork/patches/wine/0667-protonmac-win32u-emulate-display-modes-on-macos.patch",
+        "sha256": "8e82ca21e717afd882507728fa5976e6d3ea3749a9d78a904fe8950a8775e431"
+      },
+      {
+        "id": "protonmac-native4k-arm64ec-x64-pages-take-write-as-host-nx-v1",
+        "order": 295,
+        "path": "Support/ARM64ECFork/patches/wine/0649-protonmac-native4k-arm64ec-x64-pages-take-write-as-host-nx.patch",
+        "sha256": "c947fa62a8dd4918b72af6bef26991aab89629aa8c375ddf51f99a5d4b6a757b"
+      },
+      {
+        "id": "protonmac-winemac-metalfx-upscale-vulkan-surfaces-v1",
+        "order": 296,
+        "path": "Support/ARM64ECFork/patches/wine/0668-protonmac-winemac-metalfx-upscale-vulkan-surfaces.patch",
+        "sha256": "8aeaea780d30085d8f7a5a8244138cd8a25628a274627d85cc14b5d82c28b920"
+      },
+      {
+        "id": "protonmac-native4k-overlay-hooks-stay-out-of-d3d12-v1",
+        "order": 297,
+        "path": "Support/ARM64ECFork/patches/wine/0669-protonmac-native4k-overlay-hooks-stay-out-of-d3d12.patch",
+        "sha256": "363bb44a467aede7342fcc417c0c62cf14c72120763c77d3cfe12d2066b1cb4b"
+      },
+      {
+        "id": "protonmac-win32u-session-render-mode-v1",
+        "order": 298,
+        "path": "Support/ARM64ECFork/patches/wine/0670-protonmac-win32u-session-render-mode.patch",
+        "sha256": "7a83381feb1df30ed55141b96c4103655fa07ebe3ce08dd9cef20fee8710baa0"
+      },
+      {
+        "id": "protonmac-native4k-stable-loader-runtime-root-v1",
+        "order": 299,
+        "path": "Support/ARM64ECFork/patches/wine/0671-protonmac-native4k-stable-loader-runtime-root.patch",
+        "sha256": "fa0c4a72336b0f59db42c3722722afec53ac268a740b56a62cf82770886c6712"
+      },
+      {
+        "id": "protonmac-ntdll-darwin-bottom-up-free-area-in-one-call-v1",
+        "order": 300,
+        "path": "Support/ARM64ECFork/patches/wine/0672-protonmac-ntdll-darwin-bottom-up-free-area-in-one-call.patch",
+        "sha256": "bbcca728e4684555bc52badce9a121ea2549c4bd4da69f644467acaaa15d0f0c"
+      },
+      {
+        "id": "protonmac-win32u-per-process-render-mode-v1",
+        "order": 301,
+        "path": "Support/ARM64ECFork/patches/wine/0673-protonmac-win32u-per-process-render-mode.patch",
+        "sha256": "9fe5ff96674f3e657fcf4c91cd90e94401e2f2216b3d2f4f541a9d57976e5859"
+      },
+      {
+        "id": "protonmac-i386-per-app-dxmt-v1",
+        "order": 302,
+        "path": "Support/ARM64ECFork/patches/wine/0674-protonmac-i386-per-app-dxmt.patch",
+        "sha256": "6790288aa6ade668591b9e7a2767a6b740ece6f5d2833c972efcbb494d385fc6"
+      },
+      {
+        "id": "protonmac-winemac-preserve-vulkan-upscale-frames-on-resize-v1",
+        "order": 303,
+        "path": "Support/ARM64ECFork/patches/wine/0675-protonmac-winemac-preserve-vulkan-upscale-frames-on-resize.patch",
+        "sha256": "7f0049c034325d2c1bedadcffc60ceaa78b467e8827ac69da202506a3e494157"
+      },
+      {
+        "id": "protonmac-msync-wait-any-partial-cleanup-v1",
+        "order": 304,
+        "path": "Support/ARM64ECFork/patches/wine/0676-protonmac-msync-wait-any-partial-cleanup.patch",
+        "sha256": "646c35ab4a0766015f6e1c6bbb368489e8b4d63f896ec167eb56ba1cebf54e90"
+      },
+      {
+        "id": "protonmac-msync-wait-client-cancel-v1",
+        "order": 305,
+        "path": "Support/ARM64ECFork/patches/wine/0677-protonmac-msync-wait-client-cancel.patch",
+        "sha256": "d13b29d65e54ac040c6291b7cc9942f47fcb54272d1ab7aa6a2296985a1ee20e"
+      },
+      {
+        "id": "protonmac-winemac-mask-top-level-metal-client-v1",
+        "order": 306,
+        "path": "Support/ARM64ECFork/patches/wine/0678-protonmac-winemac-mask-top-level-metal-client.patch",
+        "sha256": "38d6f8a767767577d632bb2dcb0a4f2a2cf348695c30e1621e645baf60839e4e"
+      },
+      {
+        "id": "protonmac-d3d9-map-entire-buffer-v1",
+        "order": 307,
+        "path": "Support/ARM64ECFork/patches/wine/0679-protonmac-d3d9-map-entire-buffer.patch",
+        "sha256": "9f437bc6161c481fc9166dcc316447e59edd6a2874291545bc7490b346b99cb8"
+      },
+      {
+        "id": "protonmac-wined3d-sample-mask-state-v1",
+        "order": 308,
+        "path": "Support/ARM64ECFork/patches/wine/0680-protonmac-wined3d-sample-mask-state.patch",
+        "sha256": "9f2e695a043a13b7130a67d864a95bee4ab27361edbaa4ce5607b48e52171e0d"
+      },
+      {
+        "id": "protonmac-ntdll-darwin-child-descriptors-v1",
+        "order": 309,
+        "path": "Support/ARM64ECFork/patches/wine/0681-protonmac-ntdll-darwin-child-descriptors.patch",
+        "sha256": "36a7a76517f8e5d1d1f8dbcd9d727d21daabdbeabfee9118ac2911c639b41987"
+      },
+      {
+        "id": "protonmac-opt-in-allocation-diagnostics-v1",
+        "order": 310,
+        "path": "Support/ARM64ECFork/patches/wine/0682-protonmac-opt-in-allocation-diagnostics.patch",
+        "sha256": "6dff93bf373664cb3b4e3cf77589aadab639d36cf151ad399b91863a1d1738fa"
+      },
+      {
+        "id": "protonmac-ntdll-cache-negative-wow64-generic-unixlib-v1",
+        "order": 311,
+        "path": "Support/ARM64ECFork/patches/wine/0700-protonmac-ntdll-cache-negative-wow64-generic-unixlib.patch",
+        "sha256": "4c32cad677f119b3a363ca03402b1a7a882a8ffc4dbb0fecbf960836dab2e15c"
+      },
+      {
+        "id": "protonmac-opengl32-wow64-low-offset-fastpath-v1",
+        "order": 312,
+        "path": "Support/ARM64ECFork/patches/wine/0701-protonmac-opengl32-wow64-low-offset-fastpath.patch",
+        "sha256": "9abdda64488aec6295d924256be956d158968eff7f42c5ee8ffb79cb5ea695a5"
+      },
+      {
+        "id": "protonmac-msync-bound-pool-fallback-logging-v1",
+        "order": 313,
+        "path": "Support/ARM64ECFork/patches/wine/0703-protonmac-msync-bound-pool-fallback-logging.patch",
+        "sha256": "fa7eb903c72df0089d412afac3b4096cd7d234f9a556d03f5dfad83bb2491669"
+      },
+      {
+        "id": "protonmac-winevulkan-moltenvk-wait-for-present-timeout-v1",
+        "order": 314,
+        "path": "Support/ARM64ECFork/patches/wine/0704-protonmac-winevulkan-moltenvk-wait-for-present-timeout.patch",
+        "sha256": "fd3477e39983bad09872ac55a849ac290dd1522a00f3a4d3fd804b0d353a2ca8"
+      },
+      {
+        "id": "protonmac-win32u-vulkan-swapchain-pnext-and-ext-filter-v1",
+        "order": 315,
+        "path": "Support/ARM64ECFork/patches/wine/0705-protonmac-win32u-vulkan-swapchain-pnext-and-ext-filter.patch",
+        "sha256": "565987191ab97be6b3ab1803a62641607c1fc60f150cb0d19c0da078ee694c70"
+      },
+      {
+        "id": "protonmac-native4k-overlay-hooks-stay-out-of-vulkan-v1",
+        "order": 316,
+        "path": "Support/ARM64ECFork/patches/wine/0706-protonmac-native4k-overlay-hooks-stay-out-of-vulkan.patch",
+        "sha256": "ae95e5136a1b42acbef1ff450463d4f8da8e331886c39b798a797822a2d35489"
+      },
+      {
+        "id": "protonmac-winevulkan-split-null-descriptor-sets-v1",
+        "order": 317,
+        "path": "Support/ARM64ECFork/patches/wine/0707-protonmac-winevulkan-split-null-descriptor-sets.patch",
+        "sha256": "d85ec545c31be96ed298842eb46eb69cc9f9ff97a715477b6be956c9d9026d45"
+      },
+      {
+        "id": "protonmac-twinapi-appcore-plm-notifications-success-v1",
+        "order": 318,
+        "path": "Support/ARM64ECFork/patches/wine/0708-protonmac-twinapi-appcore-plm-notifications-success.patch",
+        "sha256": "31f4198d1d3f1ecb3f3b6d3e207e36d67ecafe1e82b4753ec4581c8f7ecd595b"
+      },
+      {
+        "id": "protonmac-server-reject-special-apc-on-arm64ec-v1",
+        "order": 319,
+        "path": "Support/ARM64ECFork/patches/wine/0709-protonmac-server-reject-special-apc-on-arm64ec.patch",
+        "sha256": "d1da2fa2fc77a02df958a2dc396720335c3fcca64c42b8a65932d38276bd52ac"
+      },
+      {
+        "id": "protonmac-signal-arm64-guard-non-wine-thread-v1",
+        "order": 320,
+        "path": "Support/ARM64ECFork/patches/wine/0710-protonmac-signal-arm64-guard-non-wine-thread.patch",
+        "sha256": "92492acb9aad2e31101bdf373526722551048fbf30297821d1afc29f68d4b9a0"
+      },
+      {
+        "id": "protonmac-wined3d-restore-minimized-fullscreen-on-activate-v1",
+        "order": 321,
+        "path": "Support/ARM64ECFork/patches/wine/0711-protonmac-wined3d-restore-minimized-fullscreen-on-activate.patch",
+        "sha256": "2972f25f359c423ae9da5f8b231f27c3bb218adf15a042b3e870e5c19d6f45c0"
+      },
+      {
+        "id": "protonmac-winemac-menu-order-and-coretext-prewarm-v1",
+        "order": 322,
+        "path": "Support/ARM64ECFork/patches/wine/0712-protonmac-winemac-menu-order-and-coretext-prewarm.patch",
+        "sha256": "e695289039c48129bf5c1a38cc1d2f8a988b4ebc812be544d623551227b3ec14"
+      },
+      {
+        "id": "protonmac-arm64ec-unwind-forward-progress-v1",
+        "order": 323,
+        "path": "Support/ARM64ECFork/patches/wine/0713-protonmac-arm64ec-unwind-forward-progress.patch",
+        "sha256": "b9d5a2401193117ffbef39f050fed8b2341663ab1f0f8a65eab206d3bbb265b2"
+      },
+      {
+        "id": "protonmac-virtual-setup-exception-check-writable-v1",
+        "order": 324,
+        "path": "Support/ARM64ECFork/patches/wine/0714-protonmac-virtual-setup-exception-check-writable.patch",
+        "sha256": "67609c029511bc01f010f10ece0c87f591c6f1f10533fba1e15b5a09ffa34ea9"
+      },
+      {
+        "id": "protonmac-makedep-arm64ec-only-res-and-vcruntime140-ver-v1",
+        "order": 325,
+        "path": "Support/ARM64ECFork/patches/wine/0715-protonmac-makedep-arm64ec-only-res-and-vcruntime140-ver.patch",
+        "sha256": "687eca762a965b3a20b7ea3cac02e63c0b54412893d386c92b6195057d07db67"
+      },
+      {
+        "id": "protonmac-native4k-reserve-sub-4g-host-holes-v1",
+        "order": 326,
+        "path": "Support/ARM64ECFork/patches/wine/0716-protonmac-native4k-reserve-sub-4g-host-holes.patch",
+        "sha256": "1afd9223c42b3547a8c385e3c6e05fe9d30b9d4a2795e7315139b44ed95616a2"
+      },
+      {
+        "id": "protonmac-vkd3d-shader-hlsl-state-block-keywords-v1",
+        "order": 327,
+        "path": "Support/ARM64ECFork/patches/wine/0717-protonmac-vkd3d-shader-hlsl-state-block-keywords.patch",
+        "sha256": "d0be6ee04f0d0134cfad298d131cbc7d14dc3bd8cd1a235258deca90d8bc42e9"
+      },
+      {
+        "id": "protonmac-dcomp-hwnd-swapchain-composition-v1",
+        "order": 328,
+        "path": "Support/ARM64ECFork/patches/wine/0718-protonmac-dcomp-hwnd-swapchain-composition.patch",
+        "sha256": "8010fa1a9595926224769946b20c6eb2cc70233125b991450276fba278530b1d"
+      },
+      {
+        "id": "protonmac-winemac-vulkan-opengl-framegen-bridge-v1",
+        "order": 329,
+        "path": "Support/ARM64ECFork/patches/wine/0719-protonmac-winemac-vulkan-opengl-framegen-bridge.patch",
+        "sha256": "e1889a469798428ee7684f8d8283ba85d6234ff5722909c933e71e238b4a3b23"
+      },
+      {
+        "id": "protonmac-coremessaging-dispatcher-queue-v1",
+        "order": 330,
+        "path": "Support/ARM64ECFork/patches/wine/0720-protonmac-coremessaging-dispatcher-queue.patch",
+        "sha256": "2740d8a29acf869fbe22446634eaa3f46bc7fdf0794fa92a56023719adacfdec"
+      },
+      {
+        "id": "protonmac-wine-inf-vcruntime-14-50-v1",
+        "order": 331,
+        "path": "Support/ARM64ECFork/patches/wine/0721-protonmac-wine-inf-vcruntime-14-50.patch",
+        "sha256": "ddc2cff36d70d43db1c7c6ce5a054b4efdd338311b0a666ee2a6918de63cab22"
+      }
+    ]
+  }
+}

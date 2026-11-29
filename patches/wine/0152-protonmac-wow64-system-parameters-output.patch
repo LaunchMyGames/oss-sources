@@ -1,0 +1,121 @@
+--- a/dlls/wow64win/user.c
++++ b/dlls/wow64win/user.c
+@@ -5730,30 +5730,82 @@
+     INT cmd = get_ulong( &args );
+ 
+     return NtUserShowWindowAsync( hwnd, cmd );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSwitchDesktop( UINT *args )
+ {
+     HDESK handle = get_handle( &args );
+ 
+     return NtUserSwitchDesktop( handle );
+ }
+ 
++static SIZE_T protonmac_system_parameters_output_size( UINT action )
++{
++    switch (action)
++    {
++    case SPI_GETICONTITLELOGFONT: return sizeof(LOGFONTW);
++    case SPI_GETBEEP: case SPI_GETBORDER: case SPI_GETKEYBOARDSPEED:
++    case SPI_GETKEYBOARDDELAY: case SPI_GETKEYBOARDPREF: case SPI_GETSCREENSAVETIMEOUT:
++    case SPI_GETSCREENSAVEACTIVE: case SPI_GETSCREENSAVERRUNNING: case SPI_GETGRIDGRANULARITY:
++    case SPI_GETICONTITLEWRAP: case SPI_GETMENUDROPALIGNMENT: case SPI_GETDRAGFULLWINDOWS:
++    case SPI_GETMOUSETRAILS: case SPI_GETMOUSESPEED: case SPI_GETWHEELSCROLLLINES:
++    case SPI_GETWHEELSCROLLCHARS: case SPI_GETMENUSHOWDELAY: case SPI_GETMOUSEHOVERWIDTH:
++    case SPI_GETMOUSEHOVERHEIGHT: case SPI_GETMOUSEHOVERTIME: case SPI_GETFONTSMOOTHING:
++    case SPI_GETFONTSMOOTHINGTYPE: case SPI_GETFONTSMOOTHINGCONTRAST:
++    case SPI_GETFONTSMOOTHINGORIENTATION: case SPI_GETMENUANIMATION: case SPI_GETCOMBOBOXANIMATION:
++    case SPI_GETLISTBOXSMOOTHSCROLLING: case SPI_GETGRADIENTCAPTIONS: case SPI_GETKEYBOARDCUES:
++    case SPI_GETACTIVEWINDOWTRACKING: case SPI_GETACTIVEWNDTRKZORDER: case SPI_GETLOWPOWERACTIVE:
++    case SPI_GETPOWEROFFACTIVE: case SPI_GETSCREENREADER: case SPI_GETSHOWSOUNDS:
++    case SPI_GETSNAPTODEFBUTTON: case SPI_GETMOUSESONAR: case SPI_GETMOUSECLICKLOCK:
++    case SPI_GETMOUSEVANISH: case SPI_GETFLATMENU: case SPI_GETDROPSHADOW:
++    case SPI_GETBLOCKSENDINPUTRESETS: case SPI_GETUIEFFECTS: case SPI_GETDISABLEOVERLAPPEDCONTENT:
++    case SPI_GETCLIENTAREAANIMATION: case SPI_GETCLEARTYPE: case SPI_GETSPEECHRECOGNITION:
++    case SPI_GETHOTTRACKING: case SPI_GETMENUFADE: case SPI_GETSELECTIONFADE:
++    case SPI_GETTOOLTIPANIMATION: case SPI_GETTOOLTIPFADE: case SPI_GETFOREGROUNDLOCKTIMEOUT:
++    case SPI_GETACTIVEWNDTRKTIMEOUT: case SPI_GETFOREGROUNDFLASHCOUNT: case SPI_GETCARETWIDTH:
++    case SPI_GETMOUSECLICKLOCKTIME: case SPI_GETFOCUSBORDERWIDTH: case SPI_GETFOCUSBORDERHEIGHT:
++    case SPI_GETFASTTASKSWITCH: return sizeof(UINT);
++    case SPI_ICONHORIZONTALSPACING: case SPI_ICONVERTICALSPACING: return sizeof(UINT);
++    default: return 0;
++    }
++}
++
++static BOOL protonmac_system_parameters_output( UINT action, UINT val, void *ptr, UINT winini )
++{
++    SIZE_T size = protonmac_system_parameters_output_size( action );
++    union { UINT scalar; LOGFONTW font; } output = {0};
++    BOOL ret;
++    if (!ptr || !size) return FALSE;
++    if (ProtonMacWow64CopyGuestMemoryV1( PtrToUlong(ptr), size,
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE | PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY, &output ))
++    { set_last_error32( ERROR_NOACCESS ); return FALSE; }
++    if (!(ret = NtUserSystemParametersInfo( action, val, &output, winini ))) return ret;
++    if (ProtonMacWow64CopyGuestMemoryV1( PtrToUlong(ptr), size,
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE | PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY, &output ) ||
++        ProtonMacWow64CopyGuestMemoryV1( PtrToUlong(ptr), size,
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE, &output ))
++    { set_last_error32( ERROR_NOACCESS ); return FALSE; }
++    return ret;
++}
++
+ NTSTATUS WINAPI wow64_NtUserSystemParametersInfo( UINT *args )
+ {
+     UINT action = get_ulong( &args );
+     UINT val = get_ulong( &args );
+     void *ptr = get_ptr( &args );
+     UINT winini = get_ulong( &args );
++
++    if (ptr && protonmac_system_parameters_output_size( action ))
++        return protonmac_system_parameters_output( action, val, ptr, winini );
+ 
+     switch (action)
+     {
+     case SPI_GETSERIALKEYS:
+         if (ptr)
+         {
+             struct
+             {
+                 UINT  cbSize;
+                 DWORD dwFlags;
+                 ULONG lpszActivePort;
+                 ULONG lpszPort;
+@@ -5848,24 +5900,35 @@
+ 
+     return NtUserSystemParametersInfo( action, val, ptr, winini );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSystemParametersInfoForDpi( UINT *args )
+ {
+     UINT action = get_ulong( &args );
+     UINT val = get_ulong( &args );
+     void *ptr = get_ptr( &args );
+     UINT winini = get_ulong( &args );
+     UINT dpi = get_ulong( &args );
+ 
++    if (action == SPI_GETICONTITLELOGFONT && ptr)
++    {
++        LOGFONTW font = {0};
++        BOOL ret;
++        if (ProtonMacWow64CopyGuestMemoryV1( PtrToUlong(ptr), sizeof(font), PROTONMAC_WOW64_GUEST_ACCESS_WRITE | PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY, &font ))
++        { set_last_error32( ERROR_NOACCESS ); return FALSE; }
++        if (!(ret = NtUserSystemParametersInfoForDpi( action, val, &font, winini, dpi ))) return ret;
++        if (ProtonMacWow64CopyGuestMemoryV1( PtrToUlong(ptr), sizeof(font), PROTONMAC_WOW64_GUEST_ACCESS_WRITE | PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY, &font ) || ProtonMacWow64CopyGuestMemoryV1( PtrToUlong(ptr), sizeof(font), PROTONMAC_WOW64_GUEST_ACCESS_WRITE, &font ))
++        { set_last_error32( ERROR_NOACCESS ); return FALSE; }
++        return ret;
++    }
+     return NtUserSystemParametersInfoForDpi( action, val, ptr, winini, dpi );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserThunkedMenuInfo( UINT *args )
+ {
+     HMENU menu = get_handle( &args );
+     MENUINFO32 *info32 = get_ptr( &args );
+     MENUINFO info;
+ 
+     if (info32)
+     {
+         info.cbSize = sizeof(info);

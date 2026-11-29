@@ -1,0 +1,1109 @@
+Subject: [PATCH] protonmac: optional MetalFX frame interpolation hook ABI
+
+Expose thin LGPL hook thunks in winemetal and DXMT swapchain/queue code
+that delegate to an optional external libprotonmac_framegen.dylib via
+dlopen and fall back cleanly to normal presentation when absent.
+---
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 1e03521..2308703 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -16,6 +16,7 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include "d3d12_framegen.hpp"
+ #include "com/com_guid.hpp"
+ #include "com/com_pointer.hpp"
+ #include "d3d12_device.hpp"
+@@ -41,6 +42,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+ 
+   WMT::Reference<WMT::CommandQueue> queue_;
+   WMT::Reference<WMT::Fence> fence_;
++  FrameGenInputs framegen_inputs_; /* ProtonMac: guarded by mutex_commit_ */
+ 
+   std::atomic_uint64_t inflight_cmdbuf_seq_ = 1;
+   std::atomic_uint64_t inflight_cmdbuf_count_ = 0;
+@@ -452,6 +454,13 @@ public:
+           end_scaler.waitForFence(data->scaler->fence());
+           end_scaler.updateFence(fence_);
+           end_scaler.endEncoding();
++          if (FrameGenerator::enabled()) {
++            /* ProtonMac: keep this frame's depth and motion vectors for frame interpolation at Present */
++            framegen_inputs_.depth = data->depth;
++            framegen_inputs_.motion = data->motion_vector;
++            framegen_inputs_.props = data->props;
++            framegen_inputs_.serial++;
++          }
+           break;
+         }
+         }
+@@ -523,9 +532,35 @@ public:
+     return dxmt::CreateSwapChain(pFactory, device_, this, hWnd, pDesc, pFullscreenDesc, ppSwapChain);
+   }
+ 
++  void
++  EncodePresentPass(
++      WMT::CommandBuffer cmdbuf, Presenter *presenter, const DXMTPresentMetadata &metadata, WMT::MetalDrawable drawable,
++      WMT::Texture texture, SpatialScaler *scaler, WMT::Texture upscaled
++  ) {
++    WMT::Texture source = texture;
++    WMT::Fence source_fence = fence_;
++    if (scaler) {
++      auto begin_scaler = cmdbuf.blitCommandEncoder();
++      begin_scaler.waitForFence(fence_);
++      begin_scaler.updateFence(scaler->fence());
++      begin_scaler.endEncoding();
++      cmdbuf.encodeSpatialScale(scaler->scaler(), texture, upscaled, scaler->fence());
++      source = upscaled;
++      source_fence = scaler->fence();
++    }
++    presenter->encodeCommands(
++        cmdbuf, drawable, source, metadata,
++        [&](auto encoder) { encoder.waitForFence(source_fence, WMTRenderStageFragment); },
++        [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }
++    );
++  }
++
+   HRESULT
+   Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after,
+-          SpatialScaler *scaler, WMT::Texture upscaled) {
++          SpatialScaler *scaler, WMT::Texture upscaled, FrameGenerator *framegen) {
++    if (framegen && framegen->valid())
++      return PresentWithFrameGeneration(presenter, backbuffer, hLantecyWaitable, after, scaler, upscaled, framegen);
++
+     auto scope = StartCommitting();
+     auto &cmdbuf = scope.inflight.cmdbuf;
+ 
+@@ -559,6 +594,82 @@ public:
+ 
+     return S_OK;
+   }
++
++  HRESULT
++  PresentWithFrameGeneration(
++      Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after, SpatialScaler *scaler,
++      WMT::Texture upscaled, FrameGenerator *framegen
++  ) {
++    double entry = FrameGenerator::now();
++    framegen->dropPending();
++    framegen->noteWaitQueue();
++
++    auto scope = StartCommitting();
++    auto &cmdbuf = scope.inflight.cmdbuf;
++
++    auto g = reinterpret_cast<MTLD3D12Resource *>(backbuffer);
++    auto &view = g->texture->view(g->texture->fullView);
++    auto state = presenter->synchronizeLayerProperties();
++
++    obj_handle_t queue_fence = fence_.handle;
++    WMTFrameGenPresentDesc desc{};
++    desc.flags = WMT_FRAMEGEN_FLAG_D3D12 |
++                 (framegen_inputs_.props.depth_reversed ? WMT_FRAMEGEN_FLAG_DEPTH_REVERSED : 0u) |
++                 (framegen_inputs_.props.reset ? WMT_FRAMEGEN_FLAG_RESET : 0u);
++    desc.wait_fence_count = 1u;
++    desc.update_fence_count = 1u;
++    desc.input_content_width = framegen_inputs_.props.input_content_width;
++    desc.input_content_height = framegen_inputs_.props.input_content_height;
++    desc.motion_modes = framegen_inputs_.motion_modes;
++    desc.cmdbuf = cmdbuf.handle;
++    desc.layer = presenter->layer().handle;
++    desc.backbuffer = view.texture.handle;
++    desc.depth = framegen_inputs_.depth ? framegen_inputs_.depth.texture().handle : NULL_OBJECT_HANDLE;
++    desc.motion = framegen_inputs_.motion ? framegen_inputs_.motion.texture().handle : NULL_OBJECT_HANDLE;
++    desc.temporal_scaler = framegen_inputs_.scaler ? framegen_inputs_.scaler.handle : NULL_OBJECT_HANDLE;
++    desc.spatial_scaler = scaler ? scaler->scaler().handle : NULL_OBJECT_HANDLE;
++    desc.spatial_upscaled = scaler ? upscaled.handle : NULL_OBJECT_HANDLE;
++    desc.spatial_fence = scaler ? scaler->fence().handle : NULL_OBJECT_HANDLE;
++    desc.present_blit_pso = presenter->presentBlitPSO().handle;
++    desc.present_scale_pso = presenter->presentScalePSO().handle;
++    desc.gamma_lut_texture = presenter->gammaLutTexture().handle;
++    desc.wait_fences.set(&queue_fence);
++    desc.update_fences.set(&queue_fence);
++    desc.inputs_serial = framegen_inputs_.serial;
++    desc.motion_vector_scale_x = framegen_inputs_.props.motion_vector_scale_x;
++    desc.motion_vector_scale_y = framegen_inputs_.props.motion_vector_scale_y;
++    desc.jitter_offset_x = framegen_inputs_.props.jitter_offset_x;
++    desc.jitter_offset_y = framegen_inputs_.props.jitter_offset_y;
++    desc.delta_time_seconds = framegen_inputs_.delta_time_seconds;
++    desc.near_plane = framegen_inputs_.near_plane;
++    desc.far_plane = framegen_inputs_.far_plane;
++    desc.field_of_view_degrees = framegen_inputs_.field_of_view_degrees;
++    desc.aspect_ratio = framegen_inputs_.aspect_ratio;
++    desc.edr_scale = state.metadata.edr_scale;
++    desc.max_content_luminance = state.metadata.max_content_luminance;
++    desc.max_display_luminance = state.metadata.max_display_luminance;
++    desc.drawable_width = presenter->drawableWidth();
++    desc.drawable_height = presenter->drawableHeight();
++    desc.after_min_duration = after;
++    desc.entry_time_seconds = entry;
++    desc.locked_time_seconds = 0.0;
++
++    WMTFrameGenPresentResult res{};
++    if (!framegen->present(desc, res)) {
++      /* External framegen sidecar absent or declined: fall back cleanly to normal presentation. */
++      auto drawable = presenter->nextDrawable();
++      if (drawable.handle != NULL_OBJECT_HANDLE) {
++        EncodePresentPass(cmdbuf, presenter, state.metadata, drawable, view.texture, scaler, upscaled);
++        if (after > 0)
++          cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
++        else
++          cmdbuf.presentDrawable(drawable);
++      }
++    }
++
++    scope.inflight.semaphore = hLantecyWaitable;
++    return S_OK;
++  }
+ };
+ 
+ HRESULT
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index bb36dd3..89850bd 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -57,11 +57,15 @@ public:
+   ) = 0;
+ };
+ 
++class FrameGenerator; /* d3d12_framegen.hpp */
++
+ class MTLD3D12CommandQueue : public ID3D12CommandQueue {
+ public:
+-  /* ProtonMac: scaler + upscaled non-null = MetalFX spatial upscale of the back buffer before it is presented */
++  /* ProtonMac: scaler + upscaled non-null = MetalFX spatial upscale of the back buffer before it is presented;
++     framegen non-null = MetalFX frame interpolation (opt-in, see d3d12_framegen.hpp) */
+   virtual HRESULT Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after,
+-                          SpatialScaler *scaler = nullptr, WMT::Texture upscaled = {}) = 0;
++                          SpatialScaler *scaler = nullptr, WMT::Texture upscaled = {},
++                          FrameGenerator *framegen = nullptr) = 0;
+ };
+ 
+ class MTLD3D12Resource : public ID3D12Resource {
+diff --git a/src/d3d12/d3d12_framegen.hpp b/src/d3d12/d3d12_framegen.hpp
+new file mode 100644
+index 0000000..3a1e7c1
+--- /dev/null
++++ b/src/d3d12/d3d12_framegen.hpp
+@@ -0,0 +1,2 @@
++#pragma once
++#include "dxmt_framegen.hpp"
+diff --git a/src/d3d12/d3d12_swapchain.cpp b/src/d3d12/d3d12_swapchain.cpp
+index 8637d81..828eb05 100644
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "d3d12_device.hpp"
++#include "d3d12_framegen.hpp"
+ #include "dxgi_interfaces.h"
+ #include "dxgi_object.hpp"
+ #include "dxmt_hud_state.hpp"
+@@ -150,6 +151,7 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
+   uint32_t refit_counter_ = 0;
+   Rc<SpatialScaler> metalfx_scaler_;
+   WMT::Reference<WMT::Texture> upscaled_;
++  std::unique_ptr<FrameGenerator> framegen_; /* ProtonMac: only with DXMT_METALFX_FRAME_INTERPOLATION=1 */
+   HUDState hud;
+   double init_refresh_rate_ = DBL_MAX;
+   int preferred_max_frame_rate = 0;
+@@ -196,6 +198,15 @@ public:
+       fit_mode_ = mode != "0" && mode != "off" && pDevice->GetMTLDevice().supportsFXSpatialScaler(); /* default on */
+     }
+ 
++    if (FrameGenerator::enabled()) {
++      if (pDevice->GetMTLDevice().supportsFXFrameInterpolator()) {
++        framegen_ = std::make_unique<FrameGenerator>(pDevice->GetMTLDevice());
++        WARN("MetalFX frame interpolation: enabled for this swap chain (needs a temporal upscaler: XeSS or DLSS)");
++      } else {
++        WARN("MetalFX frame interpolation: requested but not supported by this macOS version or device");
++      }
++    }
++
+     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count));
+ 
+     frame_latency = kSwapchainLatency;
+@@ -245,6 +256,7 @@ public:
+   }
+ 
+   ~MTLD3D12SwapChain() {
++    framegen_ = nullptr; /* ProtonMac: stops the pacer thread before anything it presents with goes away */
+     WMT::ReleaseMetalView(native_view_);
+     native_view_ = {};
+     CloseHandle(present_semaphore_);
+@@ -564,6 +576,8 @@ public:
+   /* ProtonMac: (re)create the MetalFX scaler and its output texture for output_width_ x output_height_. */
+   void
+   SetupUpscaler() {
++    if (framegen_)
++      framegen_->cancelAndWait();
+     metalfx_scaler_ = nullptr;
+     upscaled_ = {};
+     if (output_width_ && !backbuffers_.empty()) {
+@@ -680,6 +694,8 @@ public:
+ 
+   void
+   ApplyLayerProps() {
++    if (framegen_)
++      framegen_->cancelAndWait();
+     auto target_color_space = ConvertColorSpace(
+         desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : colorspace_,
+         LayerSupportEDR()
+@@ -819,7 +835,7 @@ public:
+ 
+     auto &backbuffer = backbuffers_[presentation_count_ % backbuffers_.size()];
+     hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, vsync_duration,
+-                         metalfx_scaler_.ptr(), upscaled_);
++                         metalfx_scaler_.ptr(), upscaled_, framegen_.get());
+ 
+     presentation_count_ += 1;
+ 
+diff --git a/src/dxmt/dxmt_framegen.hpp b/src/dxmt/dxmt_framegen.hpp
+new file mode 100644
+index 0000000..f9c4d59
+--- /dev/null
++++ b/src/dxmt/dxmt_framegen.hpp
+@@ -0,0 +1,123 @@
++#pragma once
++/*
++ * ProtonMac: thin LGPL hook handle for optional frame interpolation.
++ *
++ * Delegates frame generation to an optional external runtime library loaded by
++ * winemetal.so (libprotonmac_framegen.dylib). When the external library is not
++ * present, enabled() and supportsFXFrameInterpolator() return false and
++ * present() returns false so DXMT runs its unmodified presentation path.
++ */
++#include "Metal.hpp"
++#include "dxmt_texture.hpp"
++#include "util_env.hpp"
++#include <cstdint>
++#include <utility>
++
++namespace dxmt {
++
++/* Depth and motion vectors captured from the most recent temporal upscale or FG input record. */
++struct FrameGenInputs {
++  TextureViewRef depth;
++  TextureViewRef motion;
++  WMT::Reference<WMT::FXTemporalScaler> scaler;
++  WMTFXTemporalScalerProps props{};
++  uint32_t motion_modes = 0;
++  float delta_time_seconds = 0.0f;
++  float near_plane = 0.0f;
++  float far_plane = 0.0f;
++  float field_of_view_degrees = 0.0f;
++  float aspect_ratio = 0.0f;
++  uint64_t serial = 0;
++};
++
++class FrameGenerator {
++public:
++  static bool
++  enabled() {
++    static bool value = []() {
++      std::string exe = env::getExeName();
++      return WMTFrameGen_isEnabledForProcess(exe.c_str());
++    }();
++    return value;
++  }
++
++  static double
++  now() {
++    return WMTFrameGen_now();
++  }
++
++  explicit FrameGenerator(WMT::Device device) : handle_(WMTFrameGen_create(device.handle)) {}
++
++  FrameGenerator(const FrameGenerator &) = delete;
++  FrameGenerator &operator=(const FrameGenerator &) = delete;
++
++  ~FrameGenerator() {
++    if (handle_ != NULL_OBJECT_HANDLE) {
++      WMTFrameGen_destroy(handle_);
++      handle_ = NULL_OBJECT_HANDLE;
++    }
++  }
++
++  bool
++  valid() const {
++    return handle_ != NULL_OBJECT_HANDLE;
++  }
++
++  void
++  setRuntimeEnabled(bool value) {
++    if (handle_ != NULL_OBJECT_HANDLE)
++      WMTFrameGen_setRuntimeEnabled(handle_, value ? 1u : 0u);
++  }
++
++  bool
++  runtimeEnabled() const {
++    return handle_ != NULL_OBJECT_HANDLE && WMTFrameGen_getRuntimeEnabled(handle_) != 0u;
++  }
++
++  uint64_t
++  generatedCount() const {
++    return handle_ != NULL_OBJECT_HANDLE ? WMTFrameGen_getGeneratedCount(handle_) : 0ull;
++  }
++
++  void
++  setUITexture(TextureViewRef ui, bool composited) {
++    ui_texture_ = std::move(ui);
++    if (handle_ != NULL_OBJECT_HANDLE) {
++      obj_handle_t tex = ui_texture_ ? ui_texture_.texture().handle : NULL_OBJECT_HANDLE;
++      WMTFrameGen_setUITexture(handle_, tex, composited ? 1u : 0u);
++    }
++  }
++
++  void
++  dropPending() {
++    if (handle_ != NULL_OBJECT_HANDLE)
++      WMTFrameGen_dropPending(handle_);
++  }
++
++  void
++  cancelAndWait() {
++    if (handle_ != NULL_OBJECT_HANDLE)
++      WMTFrameGen_cancelAndWait(handle_);
++  }
++
++  void
++  noteWaitQueue() {
++    if (handle_ != NULL_OBJECT_HANDLE)
++      WMTFrameGen_noteWaitQueue(handle_);
++  }
++
++  bool
++  present(const WMTFrameGenPresentDesc &desc, WMTFrameGenPresentResult &out) {
++    out = {};
++    if (handle_ == NULL_OBJECT_HANDLE)
++      return false;
++    WMTFrameGen_present(handle_, &desc, &out);
++    return out.handled != 0u;
++  }
++
++private:
++  obj_handle_t handle_ = NULL_OBJECT_HANDLE;
++  TextureViewRef ui_texture_;
++};
++
++} // namespace dxmt
+diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
+index e5aec04..043fcff 100644
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -156,7 +156,15 @@ Presenter::encodeCommands(
+     std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
+     std::function<void(WMT::RenderCommandEncoder)> &&update_fences
+ ) {
+-  auto drawable = layer_.nextDrawable();
++  return encodeCommands(cmdbuf, layer_.nextDrawable(), backbuffer, metadata, std::move(wait_fences), std::move(update_fences));
++}
++
++WMT::MetalDrawable
++Presenter::encodeCommands(
++    WMT::CommandBuffer cmdbuf, WMT::MetalDrawable drawable, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
++    std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
++    std::function<void(WMT::RenderCommandEncoder)> &&update_fences
++) {
+ 
+   WMTRenderPassInfo info;
+   WMT::InitializeRenderPassInfo(info);
+diff --git a/src/dxmt/dxmt_presenter.hpp b/src/dxmt/dxmt_presenter.hpp
+index 77eb35c..874f550 100644
+--- a/src/dxmt/dxmt_presenter.hpp
++++ b/src/dxmt/dxmt_presenter.hpp
+@@ -71,6 +71,25 @@ public:
+       std::function<void(WMT::RenderCommandEncoder)> &&update_fences
+   );
+ 
++  /* ProtonMac: read-only accessors and pre-acquired drawable present helper */
++  WMT::MetalDrawable
++  nextDrawable() {
++    return layer_.nextDrawable();
++  }
++
++  WMT::MetalLayer layer() const { return layer_; }
++  double drawableWidth() const { return layer_props_.drawable_width; }
++  double drawableHeight() const { return layer_props_.drawable_height; }
++  WMT::RenderPipelineState presentBlitPSO() const { return present_blit_; }
++  WMT::RenderPipelineState presentScalePSO() const { return present_scale_; }
++  WMT::Texture gammaLutTexture() const { return gamma_lut_texture_; }
++
++  WMT::MetalDrawable encodeCommands(
++      WMT::CommandBuffer cmdbuf, WMT::MetalDrawable drawable, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
++      std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
++      std::function<void(WMT::RenderCommandEncoder)> &&update_fences
++  );
++
+ private:
+   void buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable);
+ 
+diff --git a/src/winemetal/Metal.hpp b/src/winemetal/Metal.hpp
+index ea52fc3..262bfe8 100644
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -1033,6 +1033,11 @@ public:
+     return MTLDevice_supportsFXTemporalScaler(handle);
+   }
+ 
++  bool
++  supportsFXFrameInterpolator() {
++    return MTLDevice_supportsFXFrameInterpolator(handle);
++  }
++
+   void
+   setShouldMaximizeConcurrentCompilation(bool value) {
+     MTLDevice_setShouldMaximizeConcurrentCompilation(handle, value);
+diff --git a/src/winemetal/unix/protonmac_framegen_abi.h b/src/winemetal/unix/protonmac_framegen_abi.h
+new file mode 100644
+index 0000000..03c3189
+--- /dev/null
++++ b/src/winemetal/unix/protonmac_framegen_abi.h
+@@ -0,0 +1,151 @@
++/*
++ * ProtonMac Shared ABI v1 — Optional MetalFX Frame Generation hook interface.
++ *
++ * Thin C ABI loaded via dlopen("libprotonmac_framegen.dylib") by winemetal.so.
++ * When libprotonmac_framegen.dylib is absent, DXMT falls back cleanly to normal
++ * swapchain presentation.
++ */
++#ifndef PROTONMAC_FRAMEGEN_ABI_H
++#define PROTONMAC_FRAMEGEN_ABI_H
++
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define PM_FRAMEGEN_ABI_VERSION 1u
++
++enum pm_framegen_present_flags {
++  PM_FG_FLAG_DEPTH_REVERSED = 1u << 0,
++  PM_FG_FLAG_RESET = 1u << 1,
++  PM_FG_FLAG_D3D12 = 1u << 2,
++};
++
++typedef struct pm_framegen_ctx pm_framegen_ctx_t;
++
++typedef struct pm_framegen_host_callbacks_v1 {
++  uint32_t abi_version;
++  uint32_t struct_size;
++  void (*on_present_drawable)(void *mtl_drawable);
++  void (*log_message)(int level, const char *message);
++} pm_framegen_host_callbacks_v1;
++
++typedef struct pm_framegen_present_desc_v1 {
++  uint32_t abi_version;
++  uint32_t struct_size;
++  uint32_t flags;
++  uint32_t wait_fence_count;
++  uint32_t update_fence_count;
++  uint32_t input_content_width;
++  uint32_t input_content_height;
++  uint32_t motion_modes;
++
++  void *cmdbuf;
++  void *layer;
++  void *backbuffer;
++  void *depth;
++  void *motion;
++  void *temporal_scaler;
++  void *spatial_scaler;
++  void *spatial_upscaled;
++  void *spatial_fence;
++  void *present_blit_pso;
++  void *present_scale_pso;
++  void *gamma_lut_texture;
++  void *const *wait_fences;
++  void *const *update_fences;
++
++  uint64_t inputs_serial;
++  float motion_vector_scale_x;
++  float motion_vector_scale_y;
++  float jitter_offset_x;
++  float jitter_offset_y;
++  float delta_time_seconds;
++  float near_plane;
++  float far_plane;
++  float field_of_view_degrees;
++  float aspect_ratio;
++  float edr_scale;
++  float max_content_luminance;
++  float max_display_luminance;
++  double drawable_width;
++  double drawable_height;
++  double after_min_duration;
++  double entry_time_seconds;
++  double locked_time_seconds;
++} pm_framegen_present_desc_v1;
++
++typedef struct pm_framegen_present_result_v1 {
++  uint32_t handled;
++  uint32_t interpolated;
++  double drawable_wait_seconds;
++  uint64_t generated_count;
++} pm_framegen_present_result_v1;
++
++typedef struct pm_framegen_api_v1 {
++  uint32_t abi_version;
++  uint32_t struct_size;
++  int (*is_enabled_for_process)(const char *exe_name);
++  int (*supports_device)(void *mtl_device);
++  double (*monotonic_now_seconds)(void);
++  pm_framegen_ctx_t *(*create)(void *mtl_device, const pm_framegen_host_callbacks_v1 *callbacks);
++  void (*destroy)(pm_framegen_ctx_t *ctx);
++  void (*set_runtime_enabled)(pm_framegen_ctx_t *ctx, uint32_t enabled);
++  uint32_t (*get_runtime_enabled)(const pm_framegen_ctx_t *ctx);
++  void (*set_ui_texture)(pm_framegen_ctx_t *ctx, void *mtl_ui_texture, uint32_t composited);
++  void (*drop_pending)(pm_framegen_ctx_t *ctx);
++  void (*cancel_and_wait)(pm_framegen_ctx_t *ctx);
++  void (*note_wait_queue)(pm_framegen_ctx_t *ctx);
++  void (*present)(
++      pm_framegen_ctx_t *ctx, const pm_framegen_present_desc_v1 *desc, pm_framegen_present_result_v1 *out_result
++  );
++  uint64_t (*get_generated_count)(const pm_framegen_ctx_t *ctx);
++} pm_framegen_api_v1;
++
++typedef const pm_framegen_api_v1 *(*PFN_protonmac_framegen_get_api_v1)(void);
++
++static pthread_once_t g_pm_framegen_once = PTHREAD_ONCE_INIT;
++static const pm_framegen_api_v1 *g_pm_framegen_api = NULL;
++
++static void
++pm_framegen_load_once(void) {
++  const char *env = getenv("PROTONMAC_FRAMEGEN_DYLIB");
++  char path[1024];
++  if (env && env[0]) {
++    if (strlen(env) >= sizeof(path))
++      return;
++    strcpy(path, env);
++  } else {
++    Dl_info info;
++    if (!dladdr((const void *)&pm_framegen_load_once, &info) || !info.dli_fname)
++      return;
++    const char *slash = strrchr(info.dli_fname, '/');
++    size_t dir_len = slash ? (size_t)(slash - info.dli_fname) : 0;
++    if (!dir_len || dir_len + sizeof("/libprotonmac_framegen.dylib") >= sizeof(path))
++      return;
++    memcpy(path, info.dli_fname, dir_len);
++    strcpy(path + dir_len, "/libprotonmac_framegen.dylib");
++  }
++  void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++  if (!lib)
++    return;
++  PFN_protonmac_framegen_get_api_v1 get_api =
++      (PFN_protonmac_framegen_get_api_v1)dlsym(lib, "protonmac_framegen_get_api_v1");
++  if (!get_api)
++    return;
++  const pm_framegen_api_v1 *api = get_api();
++  if (!api || api->abi_version != PM_FRAMEGEN_ABI_VERSION || api->struct_size < sizeof(pm_framegen_api_v1))
++    return;
++  g_pm_framegen_api = api;
++}
++
++static inline const pm_framegen_api_v1 *
++pm_framegen_api(void) {
++  pthread_once(&g_pm_framegen_once, pm_framegen_load_once);
++  return g_pm_framegen_api;
++}
++
++#endif
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index e156645..6b6b406 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -22,6 +22,7 @@
+ #define WINEMETAL_API
+ #include "../winemetal_thunks.h"
+ #include "../airconv_thunks.h"
++#include "protonmac_framegen_abi.h"
+ 
+ typedef int NTSTATUS;
+ #define STATUS_SUCCESS 0
+@@ -1645,6 +1646,200 @@ _MTLCommandBuffer_encodeSpatialScale(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++static void
++pm_fg_host_on_present_drawable(void *mtl_drawable) {
++  protonmac_instrument_presented_drawable((id<MTLDrawable>)mtl_drawable);
++}
++
++static void
++pm_fg_host_log_message(int level, const char *message) {
++  const char *prefix = level >= 2 ? "err" : (level == 1 ? "warn" : "info");
++  fprintf(stderr, "%s:  %s\n", prefix, message ? message : "");
++}
++
++static NTSTATUS
++_WMTFrameGen_query(void *obj) {
++  struct unixcall_framegen_query *params = obj;
++  const pm_framegen_api_v1 *api = pm_framegen_api();
++  params->ret_u64 = 0;
++  params->ret_f64 = 0.0;
++  if (!api)
++    return STATUS_SUCCESS;
++  switch (params->op) {
++  case 0:
++    params->name[sizeof(params->name) - 1] = 0;
++    if (api->is_enabled_for_process)
++      params->ret_u64 = api->is_enabled_for_process(params->name) ? 1ull : 0ull;
++    break;
++  case 1:
++    if (api->supports_device)
++      params->ret_u64 = api->supports_device((void *)(uintptr_t)params->handle) ? 1ull : 0ull;
++    break;
++  case 2:
++    if (api->monotonic_now_seconds)
++      params->ret_f64 = api->monotonic_now_seconds();
++    break;
++  case 3:
++    if (api->get_runtime_enabled && params->handle)
++      params->ret_u64 = api->get_runtime_enabled((const pm_framegen_ctx_t *)(uintptr_t)params->handle);
++    break;
++  case 4:
++    if (api->get_generated_count && params->handle)
++      params->ret_u64 = api->get_generated_count((const pm_framegen_ctx_t *)(uintptr_t)params->handle);
++    break;
++  default:
++    break;
++  }
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_WMTFrameGen_create(void *obj) {
++  struct unixcall_generic_obj_obj_ret *params = obj;
++  const pm_framegen_api_v1 *api = pm_framegen_api();
++  params->ret = NULL_OBJECT_HANDLE;
++  if (!api || !api->create || !params->handle)
++    return STATUS_SUCCESS;
++  pm_framegen_host_callbacks_v1 cb;
++  cb.abi_version = PM_FRAMEGEN_ABI_VERSION;
++  cb.struct_size = sizeof(cb);
++  cb.on_present_drawable = pm_fg_host_on_present_drawable;
++  cb.log_message = pm_fg_host_log_message;
++  params->ret = (obj_handle_t)(uintptr_t)api->create((void *)(uintptr_t)params->handle, &cb);
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_WMTFrameGen_control(void *obj) {
++  struct unixcall_framegen_control *params = obj;
++  const pm_framegen_api_v1 *api = pm_framegen_api();
++  pm_framegen_ctx_t *ctx = (pm_framegen_ctx_t *)(uintptr_t)params->handle;
++  if (!api || !ctx)
++    return STATUS_SUCCESS;
++  switch (params->op) {
++  case 0:
++    if (api->destroy)
++      api->destroy(ctx);
++    break;
++  case 1:
++    if (api->set_runtime_enabled)
++      api->set_runtime_enabled(ctx, params->arg_u32);
++    break;
++  case 2:
++    if (api->drop_pending)
++      api->drop_pending(ctx);
++    break;
++  case 3:
++    if (api->cancel_and_wait)
++      api->cancel_and_wait(ctx);
++    break;
++  case 4:
++    if (api->note_wait_queue)
++      api->note_wait_queue(ctx);
++    break;
++  case 5:
++    if (api->set_ui_texture)
++      api->set_ui_texture(ctx, (void *)(uintptr_t)params->arg_obj, params->arg_u32);
++    break;
++  default:
++    break;
++  }
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_WMTFrameGen_present(void *obj) {
++  struct unixcall_framegen_present *params = obj;
++  memset(&params->result, 0, sizeof(params->result));
++  const pm_framegen_api_v1 *api = pm_framegen_api();
++  pm_framegen_ctx_t *ctx = (pm_framegen_ctx_t *)(uintptr_t)params->handle;
++  const struct WMTFrameGenPresentDesc *in = (const struct WMTFrameGenPresentDesc *)params->desc.ptr;
++  if (!api || !api->present || !ctx || !in)
++    return STATUS_SUCCESS;
++  void *wait_stack[64];
++  void *update_stack[64];
++  uint32_t wc = in->wait_fence_count;
++  uint32_t uc = in->update_fence_count;
++  void **wait_ptrs = wc <= 64 ? wait_stack : (void **)malloc(wc * sizeof(void *));
++  void **update_ptrs = uc <= 64 ? update_stack : (void **)malloc(uc * sizeof(void *));
++  const obj_handle_t *in_wf = (const obj_handle_t *)in->wait_fences.ptr;
++  const obj_handle_t *in_uf = (const obj_handle_t *)in->update_fences.ptr;
++  if (wait_ptrs && in_wf) {
++    for (uint32_t i = 0; i < wc; i++)
++      wait_ptrs[i] = (void *)(uintptr_t)in_wf[i];
++  } else {
++    wc = 0;
++  }
++  if (update_ptrs && in_uf) {
++    for (uint32_t i = 0; i < uc; i++)
++      update_ptrs[i] = (void *)(uintptr_t)in_uf[i];
++  } else {
++    uc = 0;
++  }
++  pm_framegen_present_desc_v1 pd;
++  memset(&pd, 0, sizeof(pd));
++  pd.abi_version = PM_FRAMEGEN_ABI_VERSION;
++  pd.struct_size = sizeof(pd);
++  pd.flags = in->flags;
++  pd.wait_fence_count = wc;
++  pd.update_fence_count = uc;
++  pd.input_content_width = in->input_content_width;
++  pd.input_content_height = in->input_content_height;
++  pd.motion_modes = in->motion_modes;
++  pd.cmdbuf = (void *)(uintptr_t)in->cmdbuf;
++  pd.layer = (void *)(uintptr_t)in->layer;
++  pd.backbuffer = (void *)(uintptr_t)in->backbuffer;
++  pd.depth = (void *)(uintptr_t)in->depth;
++  pd.motion = (void *)(uintptr_t)in->motion;
++  pd.temporal_scaler = (void *)(uintptr_t)in->temporal_scaler;
++  pd.spatial_scaler = (void *)(uintptr_t)in->spatial_scaler;
++  pd.spatial_upscaled = (void *)(uintptr_t)in->spatial_upscaled;
++  pd.spatial_fence = (void *)(uintptr_t)in->spatial_fence;
++  pd.present_blit_pso = (void *)(uintptr_t)in->present_blit_pso;
++  pd.present_scale_pso = (void *)(uintptr_t)in->present_scale_pso;
++  pd.gamma_lut_texture = (void *)(uintptr_t)in->gamma_lut_texture;
++  pd.wait_fences = wait_ptrs;
++  pd.update_fences = update_ptrs;
++  pd.inputs_serial = in->inputs_serial;
++  pd.motion_vector_scale_x = in->motion_vector_scale_x;
++  pd.motion_vector_scale_y = in->motion_vector_scale_y;
++  pd.jitter_offset_x = in->jitter_offset_x;
++  pd.jitter_offset_y = in->jitter_offset_y;
++  pd.delta_time_seconds = in->delta_time_seconds;
++  pd.near_plane = in->near_plane;
++  pd.far_plane = in->far_plane;
++  pd.field_of_view_degrees = in->field_of_view_degrees;
++  pd.aspect_ratio = in->aspect_ratio;
++  pd.edr_scale = in->edr_scale;
++  pd.max_content_luminance = in->max_content_luminance;
++  pd.max_display_luminance = in->max_display_luminance;
++  pd.drawable_width = in->drawable_width;
++  pd.drawable_height = in->drawable_height;
++  pd.after_min_duration = in->after_min_duration;
++  pd.entry_time_seconds = in->entry_time_seconds;
++  pd.locked_time_seconds = in->locked_time_seconds;
++
++  pm_framegen_present_result_v1 pr;
++  memset(&pr, 0, sizeof(pr));
++  api->present(ctx, &pd, &pr);
++  params->result.handled = pr.handled;
++  params->result.interpolated = pr.interpolated;
++  params->result.drawable_wait_seconds = pr.drawable_wait_seconds;
++  params->result.generated_count = pr.generated_count;
++
++  if (wait_ptrs && wait_ptrs != wait_stack)
++    free(wait_ptrs);
++  if (update_ptrs && update_ptrs != update_stack)
++    free(update_ptrs);
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_WMTFrameGen_noop(void *obj) {
++  (void)obj;
++  return STATUS_SUCCESS;
++}
++
+ static NTSTATUS
+ _NSString_string(void *obj) {
+   struct unixcall_nsstring_string *params = obj;
+@@ -3825,6 +4020,11 @@ const void *__wine_unix_call_funcs[] = {
+     &_MTLBuffer_sparseBufferTier,
+     &_MTLDevice_newMTL4CommandQueue,
+     &_MTL4CommandQueue_updateSparseMappings,
++    &_WMTFrameGen_query,
++    &_WMTFrameGen_create,
++    &_WMTFrameGen_control,
++    &_WMTFrameGen_present,
++    &_WMTFrameGen_noop,
+ };
+ 
+ #ifndef DXMT_NATIVE
+@@ -3985,6 +4185,11 @@ const void *__wine_unix_call_wow64_funcs[] = {
+     &thunk_placement_sparse_unsupported32,
+     &thunk_placement_sparse_unsupported32,
+     &thunk_placement_sparse_unsupported32,
++    &_WMTFrameGen_query,
++    &_WMTFrameGen_create,
++    &_WMTFrameGen_control,
++    &_WMTFrameGen_present,
++    &_WMTFrameGen_noop,
+ };
+ #endif
+ 
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index ef385dd..2614874 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2208,6 +2208,78 @@ STATIC_ASSERT(sizeof(WMTSparseMappingUpdate) == 64);
+ 
+ WINEMETAL_API void MTL4CommandQueue_updateSparseMappings(const struct WMTSparseMappingUpdate *update);
+ 
++enum WMTFrameGenPresentFlags {
++  WMT_FRAMEGEN_FLAG_DEPTH_REVERSED = 1u << 0,
++  WMT_FRAMEGEN_FLAG_RESET = 1u << 1,
++  WMT_FRAMEGEN_FLAG_D3D12 = 1u << 2,
++};
++
++struct WMTFrameGenPresentDesc {
++  uint32_t flags;
++  uint32_t wait_fence_count;
++  uint32_t update_fence_count;
++  uint32_t input_content_width;
++  uint32_t input_content_height;
++  uint32_t motion_modes;
++
++  obj_handle_t cmdbuf;
++  obj_handle_t layer;
++  obj_handle_t backbuffer;
++  obj_handle_t depth;
++  obj_handle_t motion;
++  obj_handle_t temporal_scaler;
++  obj_handle_t spatial_scaler;
++  obj_handle_t spatial_upscaled;
++  obj_handle_t spatial_fence;
++  obj_handle_t present_blit_pso;
++  obj_handle_t present_scale_pso;
++  obj_handle_t gamma_lut_texture;
++  struct WMTConstMemoryPointer wait_fences;
++  struct WMTConstMemoryPointer update_fences;
++
++  uint64_t inputs_serial;
++  float motion_vector_scale_x;
++  float motion_vector_scale_y;
++  float jitter_offset_x;
++  float jitter_offset_y;
++  float delta_time_seconds;
++  float near_plane;
++  float far_plane;
++  float field_of_view_degrees;
++  float aspect_ratio;
++  float edr_scale;
++  float max_content_luminance;
++  float max_display_luminance;
++  double drawable_width;
++  double drawable_height;
++  double after_min_duration;
++  double entry_time_seconds;
++  double locked_time_seconds;
++};
++
++struct WMTFrameGenPresentResult {
++  uint32_t handled;
++  uint32_t interpolated;
++  double drawable_wait_seconds;
++  uint64_t generated_count;
++};
++
++WINEMETAL_API bool WMTFrameGen_isEnabledForProcess(const char *exe_name);
++WINEMETAL_API bool MTLDevice_supportsFXFrameInterpolator(obj_handle_t device);
++WINEMETAL_API double WMTFrameGen_now(void);
++WINEMETAL_API obj_handle_t WMTFrameGen_create(obj_handle_t device);
++WINEMETAL_API void WMTFrameGen_destroy(obj_handle_t handle);
++WINEMETAL_API void WMTFrameGen_setRuntimeEnabled(obj_handle_t handle, uint32_t enabled);
++WINEMETAL_API uint32_t WMTFrameGen_getRuntimeEnabled(obj_handle_t handle);
++WINEMETAL_API uint64_t WMTFrameGen_getGeneratedCount(obj_handle_t handle);
++WINEMETAL_API void WMTFrameGen_setUITexture(obj_handle_t handle, obj_handle_t texture, uint32_t composited);
++WINEMETAL_API void WMTFrameGen_dropPending(obj_handle_t handle);
++WINEMETAL_API void WMTFrameGen_cancelAndWait(obj_handle_t handle);
++WINEMETAL_API void WMTFrameGen_noteWaitQueue(obj_handle_t handle);
++WINEMETAL_API void WMTFrameGen_present(
++    obj_handle_t handle, const struct WMTFrameGenPresentDesc *desc, struct WMTFrameGenPresentResult *out_result
++);
++
+ enum WMTIndirectCommandType {
+   WMTIndirectCommandTypeDraw = (1 << 0),
+   WMTIndirectCommandTypeDrawIndexed = (1 << 1),
+diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
+index ac3702c..7a90d1b 100644
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1423,6 +1423,137 @@ MTL4CommandQueue_updateSparseMappings(const struct WMTSparseMappingUpdate *updat
+   WINE_UNIX_CALL(155, &params);
+ }
+ 
++WINEMETAL_API bool
++WMTFrameGen_isEnabledForProcess(const char *exe_name) {
++  struct unixcall_framegen_query params;
++  memset(&params, 0, sizeof(params));
++  params.op = 0;
++  if (exe_name) {
++    strncpy(params.name, exe_name, sizeof(params.name) - 1);
++    params.name[sizeof(params.name) - 1] = 0;
++  }
++  UNIX_CALL(156, &params);
++  return params.ret_u64 != 0;
++}
++
++WINEMETAL_API bool
++MTLDevice_supportsFXFrameInterpolator(obj_handle_t device) {
++  struct unixcall_framegen_query params;
++  memset(&params, 0, sizeof(params));
++  params.op = 1;
++  params.handle = device;
++  UNIX_CALL(156, &params);
++  return params.ret_u64 != 0;
++}
++
++WINEMETAL_API double
++WMTFrameGen_now(void) {
++  struct unixcall_framegen_query params;
++  memset(&params, 0, sizeof(params));
++  params.op = 2;
++  UNIX_CALL(156, &params);
++  return params.ret_f64;
++}
++
++WINEMETAL_API uint32_t
++WMTFrameGen_getRuntimeEnabled(obj_handle_t handle) {
++  struct unixcall_framegen_query params;
++  memset(&params, 0, sizeof(params));
++  params.op = 3;
++  params.handle = handle;
++  UNIX_CALL(156, &params);
++  return (uint32_t)params.ret_u64;
++}
++
++WINEMETAL_API uint64_t
++WMTFrameGen_getGeneratedCount(obj_handle_t handle) {
++  struct unixcall_framegen_query params;
++  memset(&params, 0, sizeof(params));
++  params.op = 4;
++  params.handle = handle;
++  UNIX_CALL(156, &params);
++  return params.ret_u64;
++}
++
++WINEMETAL_API obj_handle_t
++WMTFrameGen_create(obj_handle_t device) {
++  struct unixcall_generic_obj_obj_ret params;
++  params.handle = device;
++  params.ret = NULL_OBJECT_HANDLE;
++  UNIX_CALL(157, &params);
++  return params.ret;
++}
++
++WINEMETAL_API void
++WMTFrameGen_destroy(obj_handle_t handle) {
++  struct unixcall_framegen_control params;
++  memset(&params, 0, sizeof(params));
++  params.op = 0;
++  params.handle = handle;
++  UNIX_CALL(158, &params);
++}
++
++WINEMETAL_API void
++WMTFrameGen_setRuntimeEnabled(obj_handle_t handle, uint32_t enabled) {
++  struct unixcall_framegen_control params;
++  memset(&params, 0, sizeof(params));
++  params.op = 1;
++  params.arg_u32 = enabled;
++  params.handle = handle;
++  UNIX_CALL(158, &params);
++}
++
++WINEMETAL_API void
++WMTFrameGen_dropPending(obj_handle_t handle) {
++  struct unixcall_framegen_control params;
++  memset(&params, 0, sizeof(params));
++  params.op = 2;
++  params.handle = handle;
++  UNIX_CALL(158, &params);
++}
++
++WINEMETAL_API void
++WMTFrameGen_cancelAndWait(obj_handle_t handle) {
++  struct unixcall_framegen_control params;
++  memset(&params, 0, sizeof(params));
++  params.op = 3;
++  params.handle = handle;
++  UNIX_CALL(158, &params);
++}
++
++WINEMETAL_API void
++WMTFrameGen_noteWaitQueue(obj_handle_t handle) {
++  struct unixcall_framegen_control params;
++  memset(&params, 0, sizeof(params));
++  params.op = 4;
++  params.handle = handle;
++  UNIX_CALL(158, &params);
++}
++
++WINEMETAL_API void
++WMTFrameGen_setUITexture(obj_handle_t handle, obj_handle_t texture, uint32_t composited) {
++  struct unixcall_framegen_control params;
++  memset(&params, 0, sizeof(params));
++  params.op = 5;
++  params.arg_u32 = composited;
++  params.handle = handle;
++  params.arg_obj = texture;
++  UNIX_CALL(158, &params);
++}
++
++WINEMETAL_API void
++WMTFrameGen_present(
++    obj_handle_t handle, const struct WMTFrameGenPresentDesc *desc, struct WMTFrameGenPresentResult *out_result
++) {
++  struct unixcall_framegen_present params;
++  memset(&params, 0, sizeof(params));
++  params.handle = handle;
++  WMT_MEMPTR_SET(params.desc, desc);
++  UNIX_CALL(159, &params);
++  if (out_result)
++    *out_result = params.result;
++}
++
+ WINEMETAL_API int
+ DXILCompile(const struct DXIL2MSL_ARGS *args, struct DXIL2MSL_RESULT *result) {
+   struct unixcall_dxil_compile params;
+diff --git a/src/winemetal/winemetal_thunks.h b/src/winemetal/winemetal_thunks.h
+index 7ce4efe..90d9c6d 100644
+--- a/src/winemetal/winemetal_thunks.h
++++ b/src/winemetal/winemetal_thunks.h
+@@ -457,6 +457,28 @@ struct unixcall_mtl4commandqueue_updatesparsemappings {
+   struct WMTConstMemoryPointer update;
+ };
+ 
++struct unixcall_framegen_query {
++  uint32_t op; /* 0=enabled_for_process, 1=supports_device, 2=now, 3=get_runtime_enabled, 4=get_generated_count */
++  uint32_t reserved;
++  obj_handle_t handle;
++  char name[160];
++  uint64_t ret_u64;
++  double ret_f64;
++};
++
++struct unixcall_framegen_control {
++  uint32_t op; /* 0=destroy, 1=set_runtime_enabled, 2=drop_pending, 3=cancel_and_wait, 4=note_wait_queue, 5=set_ui_texture */
++  uint32_t arg_u32;
++  obj_handle_t handle;
++  obj_handle_t arg_obj;
++};
++
++struct unixcall_framegen_present {
++  obj_handle_t handle;
++  struct WMTConstMemoryPointer desc;
++  struct WMTFrameGenPresentResult result;
++};
++
+ #pragma pack(pop)
+ 
+ #endif

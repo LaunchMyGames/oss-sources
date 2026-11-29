@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac <protonmac@local>
+Date: Wed, 23 Sep 2026 01:00:00 +0100
+Subject: [PATCH] build: let stdin Metal sources include their siblings
+
+0004 feeds each shader on stdin, which leaves quoted includes nothing to
+resolve against. At the 7c8dee1 base, dxmt_command.metal includes
+"dxmt_command_constants.hpp" from its own directory, so the compile fails.
+Add the input's directory to the search path; it sits under the source root
+that -ffile-prefix-map already canonicalizes, so the output stays
+root-independent.
+
+This was hand-applied to the dxmt-0008b tree on 2026-09-19 and never
+recorded; that tree built the DXMT family in rt-w64ze-confname-20260920.
+---
+--- a/protonmac-metal-compile.sh
++++ b/protonmac-metal-compile.sh
+@@ -17,7 +17,9 @@
+ esac
+ [ -f "$input" ] || { echo "protonmac-metal-compile: input is not a file" >&2; exit 66; }
+ 
++input_dir=$(cd "$(dirname "$input")" && pwd)
++
+ exec /usr/bin/xcrun -sdk macosx metal -o "$output" -c \
+   "-ffile-prefix-map=$source_root=/protonmac/dxmt" \
+   -fdebug-compilation-dir=/protonmac/dxmt -greproducible \
+-  -frecord-sources=no "$@" -x metal - < "$input"
++  -frecord-sources=no "-I$input_dir" "$@" -x metal - < "$input"

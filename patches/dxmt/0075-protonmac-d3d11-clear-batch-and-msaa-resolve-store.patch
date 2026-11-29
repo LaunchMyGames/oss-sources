@@ -1,0 +1,280 @@
+From 49e7883532b5ff909043031190df488344e72fe0 Mon Sep 17 00:00:00 2001
+From: ProtonMac <agent@blockbuilders.co>
+Date: Tue, 24 Nov 2026 12:19:21 +0000
+Subject: [PATCH] d3d11/dxmt: batch standalone clears, coalesce blits, and
+ elide MSAA resolve stores before clear
+
+---
+ src/dxmt/dxmt_context.cpp | 171 +++++++++++++++++++++++++++++++-------
+ src/dxmt/dxmt_context.hpp |   3 +
+ 2 files changed, 145 insertions(+), 29 deletions(-)
+
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 4b3a5aa..0a641e2 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -23,6 +23,7 @@
+ #include "dxmt_format.hpp"
+ #include "dxmt_occlusion_query.hpp"
+ #include "dxmt_presenter.hpp"
++#include "util_env.hpp"
+ #include "wsi_platform.hpp"
+ #include <cstdint>
+ #include <cfloat>
+@@ -478,6 +479,8 @@ ArgumentEncodingContext::clearColor(Rc<Texture> &&texture, uint64_t viewId, unsi
+   encoder_info->array_length = arrayLength;
+   encoder_info->width = texture->width(viewId);
+   encoder_info->height = texture->height(viewId);
++  encoder_info->texture_ptr = texture.ptr();
++  encoder_info->sample_count = texture->sampleCount();
+   encoder_current = encoder_info;
+ 
+   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
+@@ -502,6 +505,8 @@ ArgumentEncodingContext::clearDepthStencil(
+   encoder_info->array_length = arrayLength;
+   encoder_info->width = texture->width(viewId);
+   encoder_info->height = texture->height(viewId);
++  encoder_info->texture_ptr = texture.ptr();
++  encoder_info->sample_count = texture->sampleCount();
+   encoder_current = encoder_info;
+ 
+   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
+@@ -1075,13 +1080,42 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+       break;
+     }
+     case EncoderType::Blit: {
++      static const bool coalesce_encoders = env::getEnvVar("DXMT_D3D11_COALESCE_ENCODERS") != "0";
+       auto data = static_cast<BlitEncoderData *>(current);
+       auto encoder = cmdbuf.blitCommandEncoder();
+-      data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
+-      encoder.encodeCommands(&data->cmd_head);
+-      data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
++      FenceSet wait_set = data->fence_wait;
++      FenceSet update_set = data->fence_update;
++      small_vector<BlitEncoderData *, 8> blits;
++      blits.push_back(data);
++      if (coalesce_encoders) {
++        while (current->next) {
++          EncoderData *peek = current->next;
++          while (peek && peek->type == EncoderType::Null) {
++            current = peek;
++            encoder_index--;
++            peek = current->next;
++          }
++          if (!peek || peek->type != EncoderType::Blit)
++            break;
++          auto *next_blit = static_cast<BlitEncoderData *>(peek);
++          /* Safe to merge into one sequential MTLBlitCommandEncoder when next_blit does not wait on a
++           * fence updated strictly outside this merged run, or wait_set can absorb its waits upfront. */
++          FenceSet extra_waits = next_blit->fence_wait;
++          extra_waits.subtract(update_set);
++          wait_set.merge(extra_waits);
++          update_set.merge(next_blit->fence_update);
++          blits.push_back(next_blit);
++          current = peek;
++          encoder_index--;
++        }
++      }
++      wait_set.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
++      for (auto *b : blits)
++        encoder.encodeCommands(&b->cmd_head);
++      update_set.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
+       encoder.endEncoding();
+-      data->~BlitEncoderData();
++      for (auto *b : blits)
++        b->~BlitEncoderData();
+       break;
+     }
+     case EncoderType::Present: {
+@@ -1106,39 +1140,107 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+       break;
+     }
+     case EncoderType::Clear: {
++      static const bool batch_clears = env::getEnvVar("DXMT_D3D11_BATCH_CLEARS") != "0";
+       auto data = static_cast<ClearEncoderData *>(current);
+       {
+         WMTRenderPassInfo info;
+         WMT::InitializeRenderPassInfo(info);
+-        if (data->clear_dsv) {
+-          if (data->clear_dsv & 1) {
+-            info.depth.clear_depth = data->depth_stencil.first;
+-            info.depth.texture = data->attachment.texture();
+-            info.depth.load_action = WMTLoadActionClear;
+-            info.depth.store_action = WMTStoreActionStore;
++        const unsigned bw = data->width;
++        const unsigned bh = data->height;
++        const unsigned ba = data->array_length;
++        const unsigned bs = data->sample_count;
++        unsigned color_slots = 0;
++        bool has_depth = false;
++        bool has_stencil = false;
++        Texture *seen_tex[10];
++        unsigned seen_count = 0;
++        FenceSet wait_set = data->fence_wait;
++        FenceSet update_set = data->fence_update;
++        small_vector<ClearEncoderData *, 9> clears;
++
++        auto attach_clear = [&](ClearEncoderData *c) {
++          if (c->clear_dsv) {
++            if (c->clear_dsv & 1) {
++              info.depth.clear_depth = c->depth_stencil.first;
++              info.depth.texture = c->attachment.texture();
++              info.depth.load_action = WMTLoadActionClear;
++              info.depth.store_action = WMTStoreActionStore;
++              has_depth = true;
++            }
++            if (c->clear_dsv & 2) {
++              info.stencil.clear_stencil = c->depth_stencil.second;
++              info.stencil.texture = c->attachment.texture();
++              info.stencil.load_action = WMTLoadActionClear;
++              info.stencil.store_action = WMTStoreActionStore;
++              has_stencil = true;
++            }
++          } else {
++            info.colors[color_slots].clear_color = c->color;
++            info.colors[color_slots].texture = c->attachment.texture();
++            info.colors[color_slots].load_action = WMTLoadActionClear;
++            info.colors[color_slots].store_action = WMTStoreActionStore;
++            color_slots++;
+           }
+-          if (data->clear_dsv & 2) {
+-            info.stencil.clear_stencil = data->depth_stencil.second;
+-            info.stencil.texture = data->attachment.texture();
+-            info.stencil.load_action = WMTLoadActionClear;
+-            info.stencil.store_action = WMTStoreActionStore;
++          if (c->texture_ptr && seen_count < 10)
++            seen_tex[seen_count++] = c->texture_ptr;
++          clears.push_back(c);
++        };
++
++        attach_clear(data);
++        if (batch_clears) {
++          while (current->next) {
++            EncoderData *peek = current->next;
++            EncoderData *last_null = current;
++            size_t skipped = 0;
++            while (peek && peek->type == EncoderType::Null) {
++              last_null = peek;
++              skipped++;
++              peek = peek->next;
++            }
++            if (!peek || peek->type != EncoderType::Clear)
++              break;
++            auto *c = static_cast<ClearEncoderData *>(peek);
++            if (c->width != bw || c->height != bh || c->array_length != ba || c->sample_count != bs)
++              break;
++            bool dup = !c->texture_ptr;
++            for (unsigned k = 0; !dup && k < seen_count; k++) {
++              if (seen_tex[k] == c->texture_ptr)
++                dup = true;
++            }
++            if (dup)
++              break;
++            if (c->clear_dsv) {
++              if (has_depth || has_stencil)
++                break;
++            } else if (color_slots >= 8) {
++              break;
++            }
++            if (c->fence_wait.intersectedWith(update_set))
++              break;
++            FenceSet extra_waits = c->fence_wait;
++            extra_waits.subtract(update_set);
++            wait_set.merge(extra_waits);
++            update_set.merge(c->fence_update);
++            attach_clear(c);
++            current = peek;
++            encoder_index -= (skipped + 1);
++            currentFrameStatistics().clear_pass_optimized++;
++            (void)last_null;
+           }
+-          info.render_target_width = data->width;
+-          info.render_target_height = data->height;
+-        } else {
+-          info.colors[0].clear_color = data->color;
+-          info.colors[0].texture = data->attachment.texture();
+-          info.colors[0].load_action = WMTLoadActionClear;
+-          info.colors[0].store_action = WMTStoreActionStore;
+         }
+-        info.render_target_array_length = data->array_length;
++        if (has_depth || has_stencil) {
++          info.render_target_width = bw;
++          info.render_target_height = bh;
++        }
++        info.render_target_array_length = ba;
+         auto encoder = cmdbuf.renderCommandEncoder(info);
+         encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
+-        data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
+-        data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
++        wait_set.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
++        update_set.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
+         encoder.endEncoding();
++        for (auto *c : clears)
++          c->~ClearEncoderData();
+       }
+-      data->~ClearEncoderData();
+       break;
+     }
+     case EncoderType::Resolve: {
+@@ -1148,7 +1250,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+         WMT::InitializeRenderPassInfo(info);
+         info.colors[0].texture = data->src.texture();
+         info.colors[0].load_action = WMTLoadActionLoad;
+-        info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
++        info.colors[0].store_action =
++            data->discard_src ? WMTStoreActionMultisampleResolve : WMTStoreActionStoreAndMultisampleResolve;
+         info.colors[0].resolve_texture = data->dst.texture();
+ 
+         auto encoder = cmdbuf.renderCommandEncoder(info);
+@@ -1362,11 +1465,21 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+         render->stencil.store_action = WMTStoreActionDontCare;
+       if (!clear->clear_dsv && render->render_target_array_length == clear->array_length) {
+         if (auto attachment = isClearColorSignatureMatched(clear, render)) {
+-          if (attachment->store_action == WMTStoreActionStore && attachment->depth_plane == 0)
+-            attachment->store_action = WMTStoreActionDontCare;
++          if (attachment->depth_plane == 0) {
++            if (attachment->store_action == WMTStoreActionStore)
++              attachment->store_action = WMTStoreActionDontCare;
++            else if (attachment->store_action == WMTStoreActionStoreAndMultisampleResolve)
++              attachment->store_action = WMTStoreActionMultisampleResolve;
++          }
+         }
+       }
+     }
++    if (latter->type == EncoderType::Clear && former->type == EncoderType::Resolve) {
++      auto resolve = reinterpret_cast<ResolveEncoderData *>(former);
++      auto clear = reinterpret_cast<ClearEncoderData *>(latter);
++      if (!clear->clear_dsv && resolve->src == clear->attachment)
++        resolve->discard_src = true;
++    }
+     if (former->type == EncoderType::Render && latter->type == EncoderType::Resolve) {
+       auto render = reinterpret_cast<RenderEncoderData *>(former);
+       auto resolve = reinterpret_cast<ResolveEncoderData *>(latter);
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index e0c872a..353d713 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -231,10 +231,12 @@ struct ClearEncoderData : EncoderData {
+     std::pair<float, uint8_t> depth_stencil;
+   };
+   TextureViewRef attachment;
++  Texture *texture_ptr = nullptr;
+   unsigned clear_dsv;
+   unsigned array_length;
+   unsigned width;
+   unsigned height;
++  unsigned sample_count = 1;
+ 
+   ClearEncoderData() {}
+ };
+@@ -242,6 +244,7 @@ struct ClearEncoderData : EncoderData {
+ struct ResolveEncoderData : EncoderData {
+   TextureViewRef src;
+   TextureViewRef dst;
++  bool discard_src = false;
+ };
+ 
+ class Presenter;
+-- 
+2.55.0
+

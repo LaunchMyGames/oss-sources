@@ -1,0 +1,445 @@
+diff --git a/dlls/wow64win/user.c b/dlls/wow64win/user.c
+--- a/dlls/wow64win/user.c
++++ b/dlls/wow64win/user.c
+@@ -1746,389 +1746,437 @@
+ 
+     return NtUserCallNoParam( code );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserCallOneParam( UINT *args )
+ {
+     ULONG_PTR arg = get_ulong( &args );
+     ULONG code = get_ulong( &args );
+ 
+     return NtUserCallOneParam( arg, code );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserCallTwoParam( UINT *args )
+ {
+     ULONG_PTR arg1 = get_ulong( &args );
+     ULONG_PTR arg2 = get_ulong( &args );
+     ULONG code = get_ulong( &args );
+ 
+     switch (code)
+     {
+     case NtUserCallTwoParam_GetMenuInfo:
+         {
+             MENUINFO32 *info32 = UlongToPtr( arg2 );
+             MENUINFO info;
+ 
+             if (!info32 || info32->cbSize != sizeof(*info32))
+             {
+                 set_last_error32( ERROR_INVALID_PARAMETER );
+                 return FALSE;
+             }
+ 
+             info.cbSize = sizeof(info);
+             info.fMask = info32->fMask;
+             if (!NtUserCallTwoParam( arg1, (UINT_PTR)&info, code )) return FALSE;
+             if (info.fMask & MIM_BACKGROUND) info32->hbrBack = HandleToUlong( info.hbrBack );
+             if (info.fMask & MIM_HELPID)     info32->dwContextHelpID = info.dwContextHelpID;
+             if (info.fMask & MIM_MAXHEIGHT)  info32->cyMax = info.cyMax;
+             if (info.fMask & MIM_MENUDATA)   info32->dwMenuData = info.dwMenuData;
+             if (info.fMask & MIM_STYLE)      info32->dwStyle = info.dwStyle;
+             return TRUE;
+         }
+ 
+     default:
+         return NtUserCallTwoParam( arg1, arg2, code );
+     }
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserChangeClipboardChain( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     HWND next = get_handle( &args );
+ 
+     return NtUserChangeClipboardChain( hwnd, next );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserChangeDisplaySettings( UINT *args )
+ {
+     UNICODE_STRING32 *devname32 = get_ptr( &args );
+     DEVMODEW *devmode = get_ptr( &args );
+     HWND hwnd = get_handle( &args );
+     DWORD flags = get_ulong( &args );
+     void *lparam = get_ptr( &args );
+ 
+     UNICODE_STRING devname;
+ 
+     return NtUserChangeDisplaySettings( unicode_str_32to64( &devname, devname32 ),
+                                         devmode, hwnd, flags, lparam );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserCheckMenuItem( UINT *args )
+ {
+     HMENU handle = get_handle( &args );
+     UINT id = get_ulong( &args );
+     UINT flags = get_ulong( &args );
+ 
+     return NtUserCheckMenuItem( handle, id, flags );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserChildWindowFromPointEx( UINT *args )
+ {
+     HWND parent = get_handle( &args );
+     LONG x = get_ulong( &args );
+     LONG y = get_ulong( &args );
+     UINT flags = get_ulong( &args );
+ 
+     return HandleToUlong( NtUserChildWindowFromPointEx( parent, x, y, flags ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserClipCursor( UINT *args )
+ {
+     const RECT *rect = get_ptr( &args );
+ 
+     return NtUserClipCursor( rect );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserCloseClipboard( UINT *args )
+ {
+     return NtUserCloseClipboard();
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserCloseDesktop( UINT *args )
+ {
+     HDESK handle = get_handle( &args );
+ 
+     return NtUserCloseDesktop( handle );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserCloseWindowStation( UINT *args )
+ {
+     HWINSTA handle = get_handle( &args );
+ 
+     return NtUserCloseWindowStation( handle );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserCopyAcceleratorTable( UINT *args )
+ {
+     HACCEL src = get_handle( &args );
+     ACCEL *dst = get_ptr( &args );
+     INT count = get_ulong( &args );
+ 
+     return NtUserCopyAcceleratorTable( src, dst, count );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserCountClipboardFormats( UINT *args )
+ {
+     return NtUserCountClipboardFormats();
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserCreateAcceleratorTable( UINT *args )
+ {
+     ACCEL *table = get_ptr( &args );
+     INT count = get_ulong( &args );
+ 
+     return HandleToUlong( NtUserCreateAcceleratorTable( table, count ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserCreateCaret( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     HBITMAP bitmap = get_handle( &args );
+     int width = get_ulong( &args );
+     int height = get_ulong( &args );
+ 
+     return NtUserCreateCaret( hwnd, bitmap, width, height );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserCreateDesktopEx( UINT *args )
+ {
+     OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+     UNICODE_STRING32 *device32 = get_ptr( &args );
+     DEVMODEW *devmode = get_ptr( &args );
+     DWORD flags = get_ulong( &args );
+     ACCESS_MASK access = get_ulong( &args );
+     ULONG heap_size = get_ulong( &args );
+ 
+     struct object_attr64 attr;
+     UNICODE_STRING device;
+     HANDLE ret;
+ 
+     ret = NtUserCreateDesktopEx( objattr_32to64( &attr, attr32 ),
+                                  unicode_str_32to64( &device, device32 ),
+                                  devmode, flags, access, heap_size );
+     return HandleToUlong( ret );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserCreateInputContext( UINT *args )
+ {
+     UINT_PTR client_ptr = get_ulong( &args );
+ 
+     return HandleToUlong( NtUserCreateInputContext( client_ptr ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserCreateMenu( UINT *args )
+ {
+     return HandleToUlong( NtUserCreateMenu() );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserCreatePopupMenu( UINT *args )
+ {
+     return HandleToUlong( NtUserCreatePopupMenu() );
++}
++
++/* CreateWindowEx strings are consumed by native win32u (and its tracing), so
++ * never pass a logical C7 address past this boundary. */
++static BOOL copy_create_window_string( ULONG address, BOOL required, UNICODE_STRING *string )
++{
++    UNICODE_STRING32 string32;
++    void *native, *buffer;
++
++    string->Length = string->MaximumLength = 0;
++    string->Buffer = NULL;
++    if (!address)
++    {
++        if (required) goto invalid;
++        return TRUE;
++    }
++    if (ProtonMacWow64TranslateGuestPointerV1( address, sizeof(string32),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ, &native )) goto invalid;
++    memcpy( &string32, native, sizeof(string32) );
++    if (string32.Length > string32.MaximumLength || (string32.Length & 1) ||
++        (string32.MaximumLength & 1)) goto invalid;
++
++    /* An atom is a value, not a guest pointer. */
++    if (!string32.Length && string32.Buffer < 0x10000)
++    {
++        if (!required && string32.Buffer) goto invalid;
++        string->Buffer = ULongToPtr( string32.Buffer );
++        return TRUE;
++    }
++    if (!(buffer = Wow64AllocateTemp( string32.Length + sizeof(WCHAR) ))) goto invalid;
++    if (string32.Length && ProtonMacWow64TranslateGuestPointerV1( string32.Buffer,
++            string32.Length, PROTONMAC_WOW64_GUEST_ACCESS_READ, &native )) goto invalid;
++    if (string32.Length) memcpy( buffer, native, string32.Length );
++    ((WCHAR *)buffer)[string32.Length / sizeof(WCHAR)] = 0;
++    string->Length = string32.Length;
++    /* The private terminator is outside the counted guest string. */
++    string->MaximumLength = string32.Length;
++    string->Buffer = buffer;
++    return TRUE;
++
++invalid:
++    set_last_error32( ERROR_INVALID_PARAMETER );
++    return FALSE;
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserCreateWindowEx( UINT *args )
+ {
+     DWORD ex_style = get_ulong( &args );
+     UNICODE_STRING32 *class_name32 = get_ptr( &args );
+     UNICODE_STRING32 *version32 = get_ptr( &args );
+     UNICODE_STRING32 *window_name32 = get_ptr( &args );
+     DWORD style = get_ulong( &args );
+     int x = get_ulong( &args );
+     int y = get_ulong( &args );
+     int width = get_ulong( &args );
+     int height = get_ulong( &args );
+     HWND parent = get_handle( &args );
+     HMENU menu = get_handle( &args );
+     HINSTANCE instance = get_ptr( &args );
+     void *params = get_ptr( &args );
+     DWORD flags = get_ulong( &args );
+     HINSTANCE client_instance = get_ptr( &args );
+     const WCHAR *class = get_ptr( &args );
+     BOOL ansi = get_ulong( &args );
+ 
+     UNICODE_STRING class_name, version, window_name;
+     HWND ret;
+ 
+-    ret = NtUserCreateWindowEx( ex_style,
+-                                unicode_str_32to64( &class_name, class_name32),
+-                                unicode_str_32to64( &version, version32 ),
+-                                unicode_str_32to64( &window_name, window_name32 ),
++    if (!copy_create_window_string( PtrToUlong( class_name32 ), TRUE, &class_name ) ||
++        !copy_create_window_string( PtrToUlong( version32 ), FALSE, &version ) ||
++        !copy_create_window_string( PtrToUlong( window_name32 ), FALSE, &window_name ))
++        return 0;
++
++    /* win32u uses this only for an atom test; non-atoms must be native text. */
++    if (class && !IS_INTRESOURCE( class )) class = class_name.Buffer;
++    ret = NtUserCreateWindowEx( ex_style, &class_name,
++                                version32 ? &version : NULL, window_name32 ? &window_name : NULL,
+                                 style, x, y, width, height, parent, menu,
+                                 instance, params, flags, client_instance, class, ansi );
+     return HandleToUlong( ret );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserCreateWindowStation( UINT *args )
+ {
+     OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+     ACCESS_MASK access = get_ulong( &args );
+     ULONG arg3 = get_ulong( &args );
+     ULONG arg4 = get_ulong( &args );
+     ULONG arg5 = get_ulong( &args );
+     ULONG arg6 = get_ulong( &args );
+     ULONG arg7 = get_ulong( &args );
+ 
+     struct object_attr64 attr;
+ 
+     return HandleToUlong( NtUserCreateWindowStation( objattr_32to64( &attr, attr32 ), access,
+                                                      arg3, arg4, arg5, arg6, arg7 ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserDeferWindowPosAndBand( UINT *args )
+ {
+     HDWP hdwp = get_handle( &args );
+     HWND hwnd = get_handle( &args );
+     HWND after = get_handle( &args );
+     INT x = get_ulong( &args );
+     INT y = get_ulong( &args );
+     INT cx = get_ulong( &args );
+     INT cy = get_ulong( &args );
+     UINT flags = get_ulong( &args );
+     UINT unk1 = get_ulong( &args );
+     UINT unk2 = get_ulong( &args );
+ 
+     HDWP ret = NtUserDeferWindowPosAndBand( hdwp, hwnd, after, x, y, cx, cy, flags, unk1, unk2 );
+     return HandleToUlong( ret );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserDeleteMenu( UINT *args )
+ {
+     HMENU menu = get_handle( &args );
+     UINT id = get_ulong( &args );
+     UINT flags = get_ulong( &args );
+ 
+     return NtUserDeleteMenu( menu, id, flags );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserDestroyAcceleratorTable( UINT *args )
+ {
+     HACCEL handle = get_handle( &args );
+ 
+     return NtUserDestroyAcceleratorTable( handle );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserDestroyCaret( UINT *args )
+ {
+     return NtUserDestroyCaret();
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserDestroyCursor( UINT *args )
+ {
+     HCURSOR cursor = get_handle( &args );
+     ULONG arg = get_ulong( &args );
+ 
+     return NtUserDestroyCursor( cursor, arg );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserDestroyInputContext( UINT *args )
+ {
+     HIMC handle = get_handle( &args );
+ 
+     return NtUserDestroyInputContext( handle );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserDestroyMenu( UINT *args )
+ {
+     HMENU handle = get_handle( &args );
+ 
+     return NtUserDestroyMenu( handle );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserDestroyWindow( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+ 
+     return NtUserDestroyWindow( hwnd );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserDisableThreadIme( UINT *args )
+ {
+     DWORD thread_id = get_ulong( &args );
+ 
+     return NtUserDisableThreadIme( thread_id );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserDispatchMessage( UINT *args )
+ {
+     const MSG32 *msg32 = get_ptr( &args );
+     MSG msg;
+ 
+     return NtUserDispatchMessage( msg_32to64( &msg, msg32 ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserDragDetect( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     int x = get_ulong( &args );
+     int y = get_ulong( &args );
+ 
+     return NtUserDragDetect( hwnd, x, y );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserDragObject( UINT *args )
+ {
+     HWND parent = get_handle( &args );
+     HWND hwnd = get_handle( &args );
+     UINT fmt = get_ulong( &args );
+     ULONG_PTR data = get_ulong( &args );
+     HCURSOR hcursor = get_handle( &args );
+ 
+     return NtUserDragObject( parent, hwnd, fmt, data, hcursor );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserDrawCaptionTemp( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     HDC hdc = get_handle( &args );
+     const RECT *rect = get_ptr( &args );
+     HFONT font = get_handle( &args );
+     HICON icon = get_handle( &args );
+     const WCHAR *str = get_ptr( &args );
+     UINT flags = get_ulong( &args );
+ 
+     return NtUserDrawCaptionTemp( hwnd, hdc, rect, font, icon, str, flags );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserDrawIconEx( UINT *args )
+ {
+     HDC hdc = get_handle( &args );
+     int x0 = get_ulong( &args );
+     int y0 = get_ulong( &args );
+     HICON icon = get_handle( &args );
+     int width = get_ulong( &args );
+     int height = get_ulong( &args );
+     UINT istep = get_ulong( &args );
+     HBRUSH hbr = get_handle( &args );
+     UINT flags = get_ulong( &args );
+ 
+     return NtUserDrawIconEx( hdc, x0, y0, icon, width, height, istep, hbr, flags );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserDrawMenuBar( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+ 
+     return NtUserDrawMenuBar( hwnd );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserDrawMenuBarTemp( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     HDC hdc = get_handle( &args );
+     RECT *rect = get_ptr( &args );
+     HMENU handle = get_handle( &args );
+     HFONT font = get_handle( &args );
+ 
+     return NtUserDrawMenuBarTemp( hwnd, hdc, rect, handle, font );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserEmptyClipboard( UINT *args )
+ {
+     return NtUserEmptyClipboard();
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserEnableMenuItem( UINT *args )
+ {
+     HMENU handle = get_handle( &args );
+     UINT id = get_ulong( &args );
+     UINT flags = get_ulong( &args );
+ 

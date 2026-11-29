@@ -1,0 +1,153 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] opengl32: allocate the WoW64 copy of a mapped buffer as guest-visible memory
+
+  A 32-bit glMapBuffer* needs a guest-addressable copy of the host mapping.
+  buffer_vm_alloc() used NtAllocateVirtualMemory from Unix code, which the
+  shadow address model refuses (the mirror must follow every guest
+  mutation), so every map failed and Direct3D 9 vertex-buffer locks failed
+  ("failed to lock vertex buffer in CMeshDX8::LockVertexBuffer").  The copy
+  now comes from the FEX-coordinated private allocation 32-bit DIB sections
+  already use (virtual_protonmac_wow64_dib_memory_v1), released by its owner
+  cookie; vm_ptr stays the guest address and host consumers get its alias.
+  Without shadow addressing the previous path is unchanged.
+
+
+---
+--- a/dlls/opengl32/unix_wgl.c
++++ b/dlls/opengl32/unix_wgl.c
+@@ -43,6 +43,7 @@
+ #include "wine/rbtree.h"
+ #include "wine/vulkan_driver.h"
+ #include "wine/protonmac_wow64_opengl_lifecycle_v1.h"
++#include "wine/protonmac_wow64_dib_memory_v1.h"
+ #include "protonmac_wow64_context_registry.h"
+ 
+ extern const unixlib_entry_t __wine_unix_call_wow64_funcs[];
+@@ -165,6 +166,7 @@
+     size_t copy_length;
+     void *vm_ptr;
+     SIZE_T vm_size;
++    UINT64 vm_cookie;  /* ProtonMac: owner of guest-visible vm_ptr, 0 if NtAllocateVirtualMemory */
+     BOOL pinned;
+ 
+     /* members of Vulkan-backed buffer storages */
+@@ -400,6 +402,36 @@
+ {
+     struct buffer *buffer = RB_ENTRY_VALUE( entry, struct buffer, entry );
+     return memcmp( key, &buffer->name, sizeof(buffer->name) );
++}
++
++/* ProtonMac (Wine 0218): under the shadow address model a 32-bit process's
++ * guest memory cannot be allocated from Unix code with NtAllocateVirtualMemory
++ * (the mirror must follow every guest mutation), so the WoW64 copy of a mapped
++ * buffer comes from the same FEX-coordinated private allocation 32-bit DIB
++ * sections use.  vm_ptr stays the guest address; wow64_gl_ptr() gives its
++ * host alias. */
++static void buffer_vm_free( struct buffer *buffer )
++{
++    if (!buffer->vm_ptr) return;
++    if (buffer->vm_cookie)
++    {
++        PMWOW64DibMemoryRequestV1 request =
++        {
++            .struct_size = sizeof(request),
++            .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1,
++            .operation = PM_WOW64_DIB_RELEASE_V1,
++            .owner_cookie = buffer->vm_cookie,
++        };
++        PMWOW64DibMemoryCallV1 call = { .struct_size = sizeof(call), .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1 };
++        BOOL selected = FALSE;
++        NTSTATUS status = virtual_protonmac_wow64_dib_memory_v1( &request, &selected, &call );
++
++        if (status) WARN( "releasing buffer memory %p failed: %#x\n", buffer->vm_ptr, (unsigned int)status );
++    }
++    else NtFreeVirtualMemory( GetCurrentProcess(), &buffer->vm_ptr, &buffer->vm_size, MEM_RELEASE );
++    buffer->vm_ptr = NULL;
++    buffer->vm_size = 0;
++    buffer->vm_cookie = 0;
+ }
+ 
+ void free_buffer( const struct opengl_funcs *funcs, struct buffer *buffer )
+@@ -410,7 +442,7 @@
+         buffer->vk_device->p_vkFreeMemory( buffer->vk_device->vk_device, buffer->vk_memory, NULL );
+     }
+     if (buffer->gl_memory) funcs->p_glDeleteMemoryObjectsEXT( 1, &buffer->gl_memory );
+-    if (buffer->vm_ptr) NtFreeVirtualMemory( GetCurrentProcess(), &buffer->vm_ptr, &buffer->vm_size, MEM_RELEASE );
++    buffer_vm_free( buffer );
+     free( buffer );
+ }
+ 
+@@ -1981,17 +2013,41 @@
+ 
+ static BOOL buffer_vm_alloc( TEB *teb, struct buffer *buffer, SIZE_T size )
+ {
+-    if (buffer->vm_size >= size) return TRUE;
+-    if (buffer->vm_ptr)
++    PMWOW64DibMemoryRequestV1 request =
+     {
+-        NtFreeVirtualMemory( GetCurrentProcess(), &buffer->vm_ptr, &buffer->vm_size, MEM_RELEASE );
+-        buffer->vm_ptr = NULL;
+-        buffer->vm_size = 0;
++        .struct_size = sizeof(request),
++        .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1,
++        .operation = PM_WOW64_DIB_ALLOC_PRIVATE_V1,
++        .allocation_type = MEM_RESERVE | MEM_COMMIT,
++        .protect = PAGE_READWRITE,
++        .kind = PM_WOW64_DIB_PRIVATE_V1,
++        .zero_bits = zero_bits,
++        .size = size,
++    };
++    PMWOW64DibMemoryCallV1 call = { .struct_size = sizeof(call), .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1 };
++    BOOL selected = FALSE;
++    NTSTATUS status;
++
++    if (buffer->vm_size >= size) return TRUE;
++    buffer_vm_free( buffer );
++    status = virtual_protonmac_wow64_dib_memory_v1( &request, &selected, &call );
++    if (selected)
++    {
++        if (status)
++        {
++            ERR( "guest-visible buffer allocation failed: %#x\n", (unsigned int)status );
++            set_gl_error( teb, GL_OUT_OF_MEMORY );
++            return FALSE;
++        }
++        buffer->vm_ptr = ULongToPtr( call.logical_base );
++        buffer->vm_size = call.size;
++        buffer->vm_cookie = call.owner_cookie;
++        return TRUE;
+     }
+     if (NtAllocateVirtualMemory( GetCurrentProcess(), &buffer->vm_ptr, zero_bits, &size,
+                                  MEM_COMMIT, PAGE_READWRITE ))
+     {
+-        ERR("NtAllocateVirtualMemory failed\n");
++        ERR("NtAllocateVirtualMemory failed (guest-visible accessor status %#x selected %d)\n", (unsigned int)status, selected);
+         set_gl_error( teb, GL_OUT_OF_MEMORY );
+         return FALSE;
+     }
+@@ -2075,7 +2131,7 @@
+          * the currently bound target, so we’d need to track it ourselves if we want
+          * to support it. */
+         funcs->p_glBindBuffer( GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, buffer_name );
+-        funcs->p_glBufferData( GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, size, buffer->vm_ptr, GL_DYNAMIC_COPY );
++        funcs->p_glBufferData( GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, size, wow64_gl_ptr( (UINT_PTR)buffer->vm_ptr ), GL_DYNAMIC_COPY );
+         rb_put( &ctx->buffers->map, &buffer->name, &buffer->entry );
+         TRACE( "created buffer %p with pinned memory %p\n", buffer, buffer->vm_ptr );
+         return buffer;
+@@ -2178,14 +2234,14 @@
+         struct vk_device *vk_device = ctx->buffers->vk_device;
+ 
+         if (!buffer_vm_alloc( teb, buffer, buffer->size )) return NULL;
+-        placed_info.pPlacedAddress = buffer->vm_ptr;
++        placed_info.pPlacedAddress = wow64_gl_ptr( (UINT_PTR)buffer->vm_ptr );
+         vr = vk_device->p_vkMapMemory2KHR( vk_device->vk_device, &map_info, &buffer->host_ptr );
+         if (vr)
+         {
+             ERR( "vkMapMemory2KHR failed: %d\n", vr );
+             return NULL;
+         }
+-        assert( buffer->host_ptr == buffer->vm_ptr );
++        assert( buffer->host_ptr == wow64_gl_ptr( (UINT_PTR)buffer->vm_ptr ) );
+         buffer->map_ptr = (char *)buffer->vm_ptr + offset;
+         TRACE( "returning vk mapping %p\n", buffer->map_ptr );
+         return buffer->map_ptr;

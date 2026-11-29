@@ -1,0 +1,50 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: accept a WoW64 stack buffer's aperture alias as a server reply buffer
+
+  Under the shadow address model the WoW64 ioctl thunk (Wine 0216) hands
+  ntdll the aperture alias of a 32-bit buffer.  Wine 0220 taught
+  check_write_access to accept an alias by resolving it to its shadow view,
+  but guest memory with no Wine view behind its range (a 32-bit thread
+  stack) has an alias and nothing to resolve.  The check then fell through
+  to the host page table, which has no protection for the alias, and
+  virtual_locked_server_call refused the call with
+  STATUS_INVALID_USER_BUFFER.  Every server-answered ioctl whose reply
+  lands in a 32-bit stack buffer failed: getsockname() returned WSAEINVAL
+  (10022) right after a successful bind (Portal 2: "getsockname failed in
+  BGetBoundAddr with error: 10022"), and iphlpapi's NsiGetParameter calls
+  failed as well.
+
+  When the alias has no view, check the WoW64 logical protection table, the
+  authority for those pages, through virtual_protonmac_low_access_alias:
+  every page must be mapped writable data, with no guard, write watch,
+  execute or SMC trap.  Anything else is refused as before.
+
+  Reproducer: Support/Repro/batch9/gamecrash/netprobe.c (netprobe32.exe,
+  T5-T8): with 0440-0443 the 32-bit results match the 64-bit ones.
+
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 6ea6429..43c77cc 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -14382,6 +14382,20 @@ static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_wat
+         return STATUS_SUCCESS;
+     }
+ 
++    /* ProtonMac (Wine 0443): guest memory with no Wine view behind its range
++     * (a 32-bit thread stack among others) has an aperture alias but nothing for
++     * the check above to resolve, so every server reply into a 32-bit stack
++     * buffer (getsockname, NsiGetParameter, ...) was refused with
++     * STATUS_INVALID_USER_BUFFER.  The WoW64 logical protection table is the
++     * authority for those pages: accept the alias when every page is mapped
++     * writable data (no guard, write watch, execute or SMC trap). */
++    if (protonmac_shadow_enabled && size && (uintptr_t)base >= protonmac_shadow_aperture_base &&
++        (uintptr_t)base - protonmac_shadow_aperture_base < PM_SHADOW_IDENTITY_FLOOR_V1 &&
++        !find_view( base, size ) &&
++        virtual_protonmac_low_access_alias( (uintptr_t)base - protonmac_shadow_aperture_base,
++                                            size, TRUE ) == base)
++        return STATUS_SUCCESS;
++
+     addr = ROUND_ADDR( base, host_page_mask );
+     size = ROUND_SIZE( base, size, host_page_mask );
+     for (i = 0; i < size; i += host_page_size)

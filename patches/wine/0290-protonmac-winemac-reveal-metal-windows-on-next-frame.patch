@@ -1,0 +1,239 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] winemac.drv: keep a Metal window hidden until its next frame when shown
+
+  Steam's menus showed as a black box for 100-270 ms before their
+  content appeared (M3 Max and M1).  Steam's CEF creates every popup at
+  startup and keeps it, hidden; the in-process GPU presents one frame to
+  the popup's DXMT swapchain then (a blank one).  When a menu is shown,
+  Cocoa displays the layer's last frame -- that blank frame -- until
+  Chromium presents a new one some 100 ms later.  Measured on the M3:
+  the black run is 5-10 frames at 60 fps on every menu open; the
+  window's GDI surface, the Metal layer background and the window
+  backing are not involved (each coloured differently in diagnostic
+  builds, the flash stayed black).
+
+  When a window that hosts visible Metal layers is ordered onto the
+  screen, keep it transparent (alpha 0) and reveal it when a new frame
+  of one of its layers has been presented, or after 300 ms.  Renderers
+  (DXMT, MoltenVK) acquire a drawable with -[CAMetalLayer nextDrawable]
+  for every frame, so WineMetalLayer watches that and adds a presented
+  handler to the next drawable.  The first time a window is revealed it
+  waits for two frames (Chromium's first frame after first showing a
+  popup is still blank).  The window's own alpha (layered windows) is
+  remembered while hidden and applied at the reveal.
+
+  Measured on the M3 Max, Steam menus (View, Friends, Games; 60 fps
+  capture, frames > 50% black):
+  - stock: 5-10 black frames on every open;
+  - patched: 0 on every repeat open; the first open of a menu in a
+    session still shows 4-6 (open).
+
+---
+--- a/dlls/winemac.drv/cocoa_window.h
++++ b/dlls/winemac.drv/cocoa_window.h
+@@ -27,6 +27,12 @@
+ 
+ @interface WineWindow : NSPanel <NSWindowDelegate>
+ {
++    BOOL hiddenUntilFirstFrame;
++    BOOL revealedByFrame;
++    int framesUntilReveal;
++    NSUInteger revealGeneration;
++    CGFloat wineAlphaValue;
++
+     BOOL disabled;
+     BOOL noForeground;
+     BOOL preventsAppActivation;
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -372,9 +372,11 @@
+ {
+     BOOL _requestedOpaque;
+     BOOL _glass;
++    WineWindow* _revealWindow; /* retained while its window waits for this layer's next frame */
+ }
+ 
+     - (void) wine_setGlass:(BOOL)glass;
++    - (void) wine_revealWindowOnNextFrame:(WineWindow*)window;
+ 
+ @end
+ 
+@@ -422,6 +424,7 @@
+ 
+     - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device;
+     - (BOOL) hasMetalDescendant;
++    - (void) collectMetalLayers:(NSMutableArray*)layers;
+     - (void) updateMetalGlass;
+     - (void) addCALayerHostViewWithContextId:(CAContextID)contextId;
+     - (void) removeCALayerHostView:(CAContextID)contextId;
+@@ -464,6 +467,10 @@
+     - (void) becameIneligibleChild;
+ 
+     - (void) windowDidDrawContent;
++
++    - (void) hideUntilFirstFrame;
++    - (void) revealFramePresented;
++    - (void) revealAfterFirstFrame;
+ 
+ @end
+ 
+@@ -698,6 +705,19 @@
+                 return YES;
+         }
+         return NO;
++    }
++
++    - (void) collectMetalLayers:(NSMutableArray*)layers
++    {
++        if ([self isHidden])
++            return;
++        if (_metalView && [_metalView.layer isKindOfClass:[WineMetalLayer class]])
++            [layers addObject:_metalView.layer];
++        for (WineContentView* view in [self subviews])
++        {
++            if ([view isKindOfClass:[WineContentView class]])
++                [view collectMetalLayers:layers];
++        }
+     }
+ 
+     - (BOOL) hasMetalDescendant
+@@ -1063,8 +1083,55 @@
+     {
+         _requestedOpaque = opaque;
+         [super setOpaque:opaque && !_glass];
++    }
++
++    - (void) dealloc
++    {
++        [_revealWindow release];
++        [super dealloc];
+     }
+ 
++    /* Called on the main thread when the window is ordered onto the screen while this layer
++       still shows its last frame from before (or none).  The renderer's next frame reveals it. */
++    - (void) wine_revealWindowOnNextFrame:(WineWindow*)window
++    {
++        @synchronized(self)
++        {
++            [window retain];
++            [_revealWindow release];
++            _revealWindow = window;
++        }
++    }
++
++    /* The renderer (DXMT, MoltenVK) acquires a drawable for every frame it presents. */
++    - (id<CAMetalDrawable>) nextDrawable
++    {
++        id<CAMetalDrawable> drawable = [super nextDrawable];
++        WineWindow* window = nil;
++
++        if (_revealWindow) /* unlocked peek; set and cleared under the lock */
++        {
++            @synchronized(self)
++            {
++                window = [_revealWindow retain];
++            }
++        }
++        if (window)
++        {
++            void (^presented)(void) = ^{
++                dispatch_async(dispatch_get_main_queue(), ^{
++                    [window revealFramePresented];
++                    [window release];
++                });
++            };
++            if (drawable)
++                [drawable addPresentedHandler:^(id<MTLDrawable> presentedDrawable) { presented(); }];
++            else
++                presented();
++        }
++        return drawable;
++    }
++
+     - (void) wine_setGlass:(BOOL)glass
+     {
+         if (_glass == glass) return;
+@@ -1880,6 +1947,8 @@
+             if ([NSApp isHidden])
+                 [NSApp unhide:nil];
+             wasVisible = [self isVisible];
++            if (!wasVisible)
++                [self hideUntilFirstFrame];
+ 
+             if (activate)
+                 [controller tryToActivateIgnoringOtherApps:YES];
+@@ -2840,6 +2909,74 @@
+         [super setFrame:frameRect display:displayFlag animate:animateFlag];
+     }
+ 
++    /* A window whose Metal content is shown again would first display the frame the renderer
++       presented while it was hidden (Chromium's popups: a blank frame from when they were
++       created), until the renderer's next frame some 100 ms later -- a black flash.  Keep such a
++       window transparent until a new frame is on screen, or 300 ms. */
++    - (void) hideUntilFirstFrame
++    {
++        NSMutableArray* layers = [NSMutableArray array];
++
++        [(WineContentView*)[self contentView] collectMetalLayers:layers];
++        if (![layers count])
++            return;
++
++        if (!hiddenUntilFirstFrame)
++        {
++            hiddenUntilFirstFrame = TRUE;
++            wineAlphaValue = [super alphaValue];
++            [super setAlphaValue:0];
++        }
++        /* Chromium's first frame after a popup is first shown is still blank; its next one has the
++           content.  Later showings present the content straight away. */
++        framesUntilReveal = revealedByFrame ? 1 : 2;
++        for (WineMetalLayer* layer in layers)
++            [layer wine_revealWindowOnNextFrame:self];
++
++        /* only this showing's timeout may reveal: a quick hide and show again starts a new one */
++        NSUInteger generation = ++revealGeneration;
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
++            if (revealGeneration == generation)
++                [self revealAfterFirstFrame];
++        });
++    }
++
++    - (void) revealFramePresented
++    {
++        if (!hiddenUntilFirstFrame || --framesUntilReveal > 0)
++            return;
++        revealedByFrame = TRUE;
++        [self revealAfterFirstFrame];
++    }
++
++    - (void) revealAfterFirstFrame
++    {
++        NSMutableArray* layers;
++
++        if (!hiddenUntilFirstFrame)
++            return;
++        hiddenUntilFirstFrame = FALSE;
++        [super setAlphaValue:wineAlphaValue];
++
++        layers = [NSMutableArray array];
++        [(WineContentView*)[self contentView] collectMetalLayers:layers];
++        for (WineMetalLayer* layer in layers)
++            [layer wine_revealWindowOnNextFrame:nil];
++    }
++
++    - (void) setAlphaValue:(CGFloat)alphaValue
++    {
++        if (hiddenUntilFirstFrame)
++            wineAlphaValue = alphaValue;
++        else
++            [super setAlphaValue:alphaValue];
++    }
++
++    - (CGFloat) alphaValue
++    {
++        return hiddenUntilFirstFrame ? wineAlphaValue : [super alphaValue];
++    }
++
+     - (void) windowDidDrawContent
+     {
+         if (!drawnSinceShown)

@@ -1,0 +1,79 @@
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -28,6 +28,7 @@
+ #include <assert.h>
+ #ifdef __APPLE__
+ #include <execinfo.h>
++#include <dlfcn.h>
+ #endif
+ 
+ #include "ntstatus.h"
+@@ -304,11 +305,43 @@
+ 
+ static pthread_mutex_t user_mutex;
+ static unsigned int user_lock_thread, user_lock_rec;
++
++#ifdef __APPLE__
++/* Patch 0180 diagnostics: the 0134 stack names the thread that hit the assert but stops
++ * short of whoever took the lock, because a WoW64 guest hides its own frames.  Remember
++ * how the outermost acquisition was reached, and label every frame with its module so a
++ * captured pc can be read without first working out the load slide. */
++#define PROTONMAC_USER_LOCK_FRAMES_V1 24
++#define PROTONMAC_USER_LOCK_ACQUIRE_FRAMES_V1 8
++
++static void *user_lock_acquired[PROTONMAC_USER_LOCK_ACQUIRE_FRAMES_V1];
++static int user_lock_acquired_count;
++static unsigned int user_lock_acquired_thread;
+ 
++static void dump_user_lock_frame_v1( const char *tag, unsigned int index, const void *pc )
++{
++    Dl_info info;
++
++    if (dladdr( pc, &info ) && info.dli_fname)
++        ERR( "%s index=%u pc=%p module=%s offset=0x%x symbol=%s\n", tag, index, pc,
++             info.dli_fname, (unsigned int)((const char *)pc - (const char *)info.dli_fbase),
++             info.dli_sname ? info.dli_sname : "?" );
++    else ERR( "%s index=%u pc=%p module=unknown offset=0 symbol=?\n", tag, index, pc );
++}
++#endif
++
+ void user_lock(void)
+ {
+     pthread_mutex_lock( &user_mutex );
+-    if (!user_lock_rec++) user_lock_thread = GetCurrentThreadId();
++    if (!user_lock_rec++)
++    {
++        user_lock_thread = GetCurrentThreadId();
++#ifdef __APPLE__
++        user_lock_acquired_thread = user_lock_thread;
++        user_lock_acquired_count = backtrace( user_lock_acquired,
++                                              ARRAY_SIZE( user_lock_acquired ) );
++#endif
++    }
+ }
+ 
+ void user_unlock(void)
+@@ -324,7 +357,7 @@
+     if (user_lock_thread == GetCurrentThreadId())
+     {
+ #ifdef __APPLE__
+-        void *frames[12];
++        void *frames[PROTONMAC_USER_LOCK_FRAMES_V1];
+         int frame_count, index;
+ #endif
+ 
+@@ -334,8 +367,12 @@
+              user_lock_rec, user_lock_thread, GetCurrentThreadId() );
+ #ifdef __APPLE__
+         frame_count = backtrace( frames, ARRAY_SIZE( frames ) );
+-        for (index = 0; index < frame_count && index < 12; index++)
+-            ERR( "PMUSER_LOCK_STACK_V1 index=%u pc=%p\n", (unsigned int)index, frames[index] );
++        for (index = 0; index < frame_count; index++)
++            dump_user_lock_frame_v1( "PMUSER_LOCK_STACK_V1", (unsigned int)index, frames[index] );
++        if (user_lock_acquired_thread == user_lock_thread)
++            for (index = 0; index < user_lock_acquired_count; index++)
++                dump_user_lock_frame_v1( "PMUSER_LOCK_ACQUIRE_V1", (unsigned int)index,
++                                         user_lock_acquired[index] );
+ #endif
+         assert( 0 );
+     }

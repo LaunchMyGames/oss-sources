@@ -1,0 +1,424 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac dxmt helper <noreply@anthropic.com>
+Date: Mon, 16 Nov 2026 06:00:00 +0000
+Subject: [PATCH] d3d11, d3d12: MetalFX spatial upscaling whenever the back
+ buffer is smaller than the window
+
+A game that renders below its window size (an exclusive-fullscreen mode
+lower than the desktop: Wine keeps the real display mode and the window
+at desktop size) had its frame stretched by the present pass's bilinear
+filter. DXMT's MetalFX spatial swapchain existed for D3D11 only, behind
+DXMT_METALFX_SPATIAL_SWAPCHAIN=1, with a fixed factor that also changed
+the layer size.
+
+"fit" mode, now the default for D3D11 and D3D12 swapchains: when the back
+buffer is smaller than the layer's pixel size (bounds x contents scale),
+upscale it to that size with MTLFXSpatialScaler and present the result;
+when it is not smaller, present exactly as before (no scaler, no extra
+texture). "native" targets bounds x the screen's backing scale instead
+(1512x982 -> 3024x1964 on a Retina panel whose Wine desktop is in
+points). "1" keeps the old fixed-factor D3D11 mode; "0" or "off" turns
+MetalFX off.
+
+WMTLayerProps gains read-only bounds_width, bounds_height and
+screen_scale (getProps fills them; setProps ignores them), so d3d11,
+d3d12 and winemetal.so must come from the same build.
+
+D3D12: the swapchain owns the scaler and the upscaled texture; the
+command queue's Present encodes the scale between its own work and the
+present pass, ordered by the scaler's fence.
+
+Verified on an M3 Max with the Metal HUD (Rise of the Tomb Raider):
+D3D11 and D3D12 exclusive fullscreen 1280x800 -> "MetalFX Spatial,
+input 1280x800, target 1512x982" with no environment set; native mode
+1512x982 -> 3024x1964 on both APIs; Steam's own windows report "no
+upscaling" and present as before.
+
+---
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 8f91160..27c961a 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -141,7 +141,12 @@ public:
+     }
+ 
+     if constexpr (EnableMetalFX) {
+-      scale_factor = std::max(Config::getInstance().getOption<float>("d3d11.metalSpatialUpscaleFactor", 2), 1.0f);
++      // ProtonMac: "fit" upscales to the layer's own pixel size instead of a fixed factor (see FitOutputSize)
++      /* DXMT_METALFX_SPATIAL_SWAPCHAIN: unset or "fit" (default), "native", "1" (fixed factor), "0"/"off" */
++      native_mode_ = env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") == "native";
++      fit_mode_ = env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") != "1";
++      scale_factor = fit_mode_ ? 1.0f
++                               : std::max(Config::getInstance().getOption<float>("d3d11.metalSpatialUpscaleFactor", 2), 1.0f);
+     }
+ 
+     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_,
+@@ -505,6 +510,9 @@ public:
+       backbuffer_desc_.Height = desc_.Height;
+     }
+ 
++    if constexpr (EnableMetalFX)
++      FitOutputSize();
++
+     ApplyLayerProps();
+ 
+     backbuffer_desc_.Format = desc_.Format;
+@@ -519,10 +527,13 @@ public:
+     backbuffer_->Release();
+ 
+     if constexpr (EnableMetalFX) {
+-      D3D11_TEXTURE2D_DESC1 upscaled_desc_ = backbuffer_desc_;
+-      upscaled_desc_.Height *= scale_factor;
+-      upscaled_desc_.Width *= scale_factor;
++      metalfx_scaler = nullptr;
+       upscaled_backbuffer_ = nullptr;
++      if (!output_width_)
++        return S_OK; /* fit mode, nothing to upscale: present the back buffer as is */
++      D3D11_TEXTURE2D_DESC1 upscaled_desc_ = backbuffer_desc_;
++      upscaled_desc_.Height = output_height_;
++      upscaled_desc_.Width = output_width_;
+       if (FAILED(dxmt::CreateDeviceTexture2D(
+               device_, &upscaled_desc_, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&upscaled_backbuffer_)
+           )))
+@@ -531,8 +542,8 @@ public:
+       WMTFXSpatialScalerInfo info;
+       info.input_height = desc_.Height;
+       info.input_width = desc_.Width;
+-      info.output_height = desc_.Height * scale_factor;
+-      info.output_width = desc_.Width * scale_factor;
++      info.output_height = output_height_;
++      info.output_width = output_width_;
+       info.color_format = backbuffer_->texture()->pixelFormat();
+       info.output_format =upscaled_backbuffer_->texture()->pixelFormat();
+       metalfx_scaler = new SpatialScaler(device_->GetMTLDevice(), info);
+@@ -589,13 +600,57 @@ public:
+                               ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                               : colorspace_,
+                           LayerSupportEDR());
++    double drawable_width = desc_.Width * scale_factor, drawable_height = desc_.Height * scale_factor;
++    if constexpr (EnableMetalFX) {
++      if (output_width_) {
++        drawable_width = output_width_;
++        drawable_height = output_height_;
++      } else {
++        drawable_width = desc_.Width;
++        drawable_height = desc_.Height;
++      }
++    }
+     if (presenter->changeLayerProperties(
+-            ConvertSwapChainFormat(desc_.Format), target_color_space, desc_.Width * scale_factor,
+-            desc_.Height * scale_factor, desc_.SampleDesc.Count
++            ConvertSwapChainFormat(desc_.Format), target_color_space, drawable_width,
++            drawable_height, desc_.SampleDesc.Count
+         ))
+       device_context_->WaitUntilGPUIdle();
+   };
+ 
++  /* ProtonMac: the MetalFX output size for the current back buffer.  Fixed-factor mode: back buffer x factor.
++     Fit mode: the layer's own pixel size (bounds x contents scale) when the back buffer is smaller -- a game
++     rendering below its window (a lower in-game or emulated display resolution) gets MetalFX instead of the
++     bilinear stretch -- and 0 (no upscaling, present as is) otherwise. */
++  void FitOutputSize() {
++    if constexpr (EnableMetalFX) {
++      uint32_t width = desc_.Width ? desc_.Width : 1, height = desc_.Height ? desc_.Height : 1;
++      if (!fit_mode_) {
++        output_width_ = width * scale_factor;
++        output_height_ = height * scale_factor;
++        return;
++      }
++      WMTLayerProps props{};
++      layer_weak_.getProps(props);
++      double scale = props.contents_scale > 0 ? props.contents_scale : 1.0;
++      if (native_mode_ && props.screen_scale > scale)
++        scale = props.screen_scale; /* the panel's own pixels, not the half-resolution desktop */
++      uint32_t target_width = (uint32_t)(props.bounds_width * scale + 0.5);
++      uint32_t target_height = (uint32_t)(props.bounds_height * scale + 0.5);
++      if (target_width > width || target_height > height) {
++        output_width_ = std::max(target_width, width);
++        output_height_ = std::max(target_height, height);
++      } else {
++        output_width_ = output_height_ = 0;
++      }
++      if (output_width_ != last_logged_output_width_ || output_height_ != last_logged_output_height_) {
++        WARN("MetalFX spatial (", native_mode_ ? "native" : "fit", "): back buffer ", width, "x", height, ", layer ", target_width, "x", target_height,
++             output_width_ ? " -> upscaling" : " -> no upscaling");
++        last_logged_output_width_ = output_width_;
++        last_logged_output_height_ = output_height_;
++      }
++    }
++  };
++
+   HRESULT GetOutputFromMonitor(
+           HMONITOR                  Monitor,
+           IDXGIOutput1**            ppOutput) {
+@@ -783,7 +838,11 @@ public:
+       auto output = static_cast<MTLDXGIOutput *>(target_.ptr());
+       presenter->changeGammaRamp(output->GetGammaRamp());
+     }
+-    if constexpr (EnableMetalFX) {
++    bool upscale = false;
++    if constexpr (EnableMetalFX)
++      upscale = metalfx_scaler != nullptr; /* fit mode presents as is when nothing needs upscaling */
++    if (upscale) {
++      if constexpr (EnableMetalFX)
+       chunk->emitcc([
+         this, vsync_duration, backbuffer = backbuffer_->texture(),
+         sync_state = SyncFrame(++presentation_count_),
+@@ -1129,6 +1188,9 @@ private:
+   std::conditional<EnableMetalFX, Rc<SpatialScaler>, std::monostate>::type metalfx_scaler;
+   std::conditional<EnableMetalFX, Com<D3D11ResourceCommon>, std::monostate>::type upscaled_backbuffer_;
+   float scale_factor = 1.0;
++  bool fit_mode_ = false, native_mode_ = false;
++  uint32_t output_width_ = 0, output_height_ = 0;
++  uint32_t last_logged_output_width_ = ~0u, last_logged_output_height_ = ~0u;
+ };
+ 
+ HRESULT
+@@ -1159,7 +1221,9 @@ CreateSwapChain(
+       pDesc->BufferCount != 1) {
+     WARN("CreateSwapChain: unsupported swap effect ", pDesc->SwapEffect, " with backbuffer size ", pDesc->BufferCount);
+   }
+-  if (env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") == "1") {
++  /* ProtonMac: MetalFX spatial upscaling is on by default ("fit": only when the back buffer is smaller than
++     the window, otherwise the frame is presented exactly as before); "0" or "off" turns it off. */
++  if (env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") != "0" && env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") != "off") {
+     if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
+       *ppSwapChain = new MTLD3D11SwapChain<true>(
+           pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index ebfaec5..45c437c 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -503,7 +503,8 @@ public:
+   }
+ 
+   HRESULT
+-  Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) {
++  Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after,
++          SpatialScaler *scaler, WMT::Texture upscaled) {
+     auto scope = StartCommitting();
+     auto &cmdbuf = scope.inflight.cmdbuf;
+ 
+@@ -511,9 +512,21 @@ public:
+     auto &view = g->texture->view(g->texture->fullView);
+ 
+     auto state = presenter->synchronizeLayerProperties();
++    WMT::Texture source = view.texture;
++    WMT::Fence source_fence = fence_;
++    if (scaler) {
++      /* MetalFX spatial upscale between the queue's work and the present pass, ordered by fences */
++      auto begin_scaler = cmdbuf.blitCommandEncoder();
++      begin_scaler.waitForFence(fence_);
++      begin_scaler.updateFence(scaler->fence());
++      begin_scaler.endEncoding();
++      cmdbuf.encodeSpatialScale(scaler->scaler(), view.texture, upscaled, scaler->fence());
++      source = upscaled;
++      source_fence = scaler->fence();
++    }
+     auto drawable = presenter->encodeCommands(
+-        cmdbuf, view.texture, state.metadata,
+-        [&](auto encoder) { encoder.waitForFence(fence_, WMTRenderStageFragment); },
++        cmdbuf, source, state.metadata,
++        [&](auto encoder) { encoder.waitForFence(source_fence, WMTRenderStageFragment); },
+         [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }
+     );
+ 
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 815860d..bb36dd3 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -30,6 +30,7 @@
+ #include "dxmt_fence.hpp"
+ #include "dxmt_format.hpp"
+ #include "dxmt_presenter.hpp"
++#include "dxmt_scaler.hpp"
+ #include "dxmt_texture.hpp"
+ #include "log/log.hpp"
+ 
+@@ -58,7 +59,9 @@ public:
+ 
+ class MTLD3D12CommandQueue : public ID3D12CommandQueue {
+ public:
+-  virtual HRESULT Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) = 0;
++  /* ProtonMac: scaler + upscaled non-null = MetalFX spatial upscale of the back buffer before it is presented */
++  virtual HRESULT Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after,
++                          SpatialScaler *scaler = nullptr, WMT::Texture upscaled = {}) = 0;
+ };
+ 
+ class MTLD3D12Resource : public ID3D12Resource {
+diff --git a/src/d3d12/d3d12_swapchain.cpp b/src/d3d12/d3d12_swapchain.cpp
+index 2c903ca..6792a20 100644
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -21,6 +21,8 @@
+ #include "dxgi_object.hpp"
+ #include "dxmt_hud_state.hpp"
+ #include "dxmt_presenter.hpp"
++#include "dxmt_scaler.hpp"
++#include "util_env.hpp"
+ #include "dxmt_info.hpp"
+ #include "com/com_pointer.hpp"
+ #include "log/log.hpp"
+@@ -142,6 +144,11 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
+   uint32_t frame_latency;
+   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+   float scale_factor = 1.0;
++  bool fit_mode_ = false, native_mode_ = false;
++  uint32_t output_width_ = 0, output_height_ = 0;
++  uint32_t last_logged_output_width_ = ~0u, last_logged_output_height_ = ~0u;
++  Rc<SpatialScaler> metalfx_scaler_;
++  WMT::Reference<WMT::Texture> upscaled_;
+   HUDState hud;
+   double init_refresh_rate_ = DBL_MAX;
+   int preferred_max_frame_rate = 0;
+@@ -180,6 +187,14 @@ public:
+       abort();
+     }
+ 
++    /* ProtonMac: MetalFX spatial upscaling of a back buffer smaller than the window ("fit": to the layer's
++       pixels; "native": to the panel's pixels on a Retina display).  See FitOutputSize. */
++    {
++      auto mode = env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN");
++      native_mode_ = mode == "native";
++      fit_mode_ = mode != "0" && mode != "off" && pDevice->GetMTLDevice().supportsFXSpatialScaler(); /* default on */
++    }
++
+     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count));
+ 
+     frame_latency = kSwapchainLatency;
+@@ -512,10 +527,14 @@ public:
+       backbuffer_desc_.Height = desc_.Height;
+     }
+ 
++    FitOutputSize();
++
+     ApplyLayerProps();
+ 
+     backbuffer_desc_.Format = desc_.Format;
+ 
++    metalfx_scaler_ = nullptr;
++    upscaled_ = {};
+     backbuffers_.clear();
+     if (BufferCount == 0) {
+       BufferCount = desc_.BufferCount;
+@@ -536,9 +555,66 @@ public:
+       backbuffers_.push_back(reinterpret_cast<MTLD3D12Resource *>(backbuffer.ptr()));
+     }
+ 
++    if (output_width_ && !backbuffers_.empty()) {
++      auto format = backbuffers_[0]->texture->pixelFormat();
++      WMTTextureInfo texture_info{};
++      texture_info.type = WMTTextureType2D;
++      texture_info.pixel_format = format;
++      texture_info.usage = (WMTTextureUsage)(WMTTextureUsageShaderRead | WMTTextureUsageRenderTarget);
++      texture_info.options = WMTResourceStorageModePrivate;
++      texture_info.width = output_width_;
++      texture_info.height = output_height_;
++      texture_info.depth = 1;
++      texture_info.mipmap_level_count = 1;
++      texture_info.sample_count = 1;
++      texture_info.array_length = 1;
++      upscaled_ = device_->GetMTLDevice().newTexture(texture_info);
++      WMTFXSpatialScalerInfo info;
++      info.input_width = backbuffer_desc_.Width;
++      info.input_height = backbuffer_desc_.Height;
++      info.output_width = output_width_;
++      info.output_height = output_height_;
++      info.color_format = format;
++      info.output_format = format;
++      metalfx_scaler_ = new SpatialScaler(device_->GetMTLDevice(), info);
++      if (!upscaled_ || !metalfx_scaler_->scaler()) {
++        WARN("MetalFX spatial: scaler or output texture creation failed, presenting without it");
++        metalfx_scaler_ = nullptr;
++        upscaled_ = {};
++        output_width_ = output_height_ = 0;
++        ApplyLayerProps();
++      }
++    }
++
+     return S_OK;
+   };
+ 
++  /* ProtonMac: the MetalFX output size for the current back buffer: the layer's pixel size (bounds x contents
++     scale, or x the screen's backing scale in native mode) when the back buffer is smaller, else 0 (no upscaling). */
++  void
++  FitOutputSize() {
++    output_width_ = output_height_ = 0;
++    if (!fit_mode_ || !desc_.Width || !desc_.Height)
++      return;
++    WMTLayerProps props{};
++    layer_weak_.getProps(props);
++    double scale = props.contents_scale > 0 ? props.contents_scale : 1.0;
++    if (native_mode_ && props.screen_scale > scale)
++      scale = props.screen_scale;
++    uint32_t target_width = (uint32_t)(props.bounds_width * scale + 0.5);
++    uint32_t target_height = (uint32_t)(props.bounds_height * scale + 0.5);
++    if (target_width > desc_.Width || target_height > desc_.Height) {
++      output_width_ = std::max(target_width, desc_.Width);
++      output_height_ = std::max(target_height, desc_.Height);
++    }
++    if (output_width_ != last_logged_output_width_ || output_height_ != last_logged_output_height_) {
++      WARN("MetalFX spatial (", native_mode_ ? "native" : "fit", "): back buffer ", desc_.Width, "x", desc_.Height, ", layer ",
++           target_width, "x", target_height, output_width_ ? " -> upscaling" : " -> no upscaling");
++      last_logged_output_width_ = output_width_;
++      last_logged_output_height_ = output_height_;
++    }
++  };
++
+   DXMT_HOTPATCHABLE
+   HRESULT
+   STDMETHODCALLTYPE
+@@ -585,8 +661,9 @@ public:
+         LayerSupportEDR()
+     );
+     if (presenter->changeLayerProperties(
+-            ConvertSwapChainFormat(desc_.Format), target_color_space, desc_.Width * scale_factor,
+-            desc_.Height * scale_factor, desc_.SampleDesc.Count
++            ConvertSwapChainFormat(desc_.Format), target_color_space,
++            output_width_ ? output_width_ : desc_.Width * scale_factor,
++            output_height_ ? output_height_ : desc_.Height * scale_factor, desc_.SampleDesc.Count
+         )) {
+       // TODO(d3d12): flush command queue
+     }
+@@ -715,7 +792,8 @@ public:
+     );
+ 
+     auto &backbuffer = backbuffers_[presentation_count_ % backbuffers_.size()];
+-    hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, vsync_duration);
++    hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, vsync_duration,
++                         metalfx_scaler_.ptr(), upscaled_);
+ 
+     presentation_count_ += 1;
+ 
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index a5798fc..d0bf3b7 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1782,6 +1782,12 @@ _MetalLayer_getProps(void *obj) {
+   props->drawable_height = layer.drawableSize.height;
+   props->drawable_width = layer.drawableSize.width;
+   props->pixel_format = layer.pixelFormat;
++  props->bounds_width = layer.bounds.size.width;
++  props->bounds_height = layer.bounds.size.height;
++  props->screen_scale = 1.0;
++  for (NSScreen *screen in [NSScreen screens])
++    if (screen.backingScaleFactor > props->screen_scale)
++      props->screen_scale = screen.backingScaleFactor;
+   return STATUS_SUCCESS;
+ }
+ 
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 92b269c..ef385dd 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1773,6 +1773,10 @@ struct WMTLayerProps {
+   bool display_sync_enabled;
+   bool framebuffer_only;
+   enum WMTPixelFormat pixel_format;
++  /* ProtonMac: read-only, the layer's bounds in points (getProps fills them, setProps ignores them) */
++  double bounds_width;
++  double bounds_height;
++  double screen_scale; /* the largest backing scale factor of the attached screens (2 on a Retina panel) */
+ };
+ 
+ WINEMETAL_API void MetalLayer_setProps(obj_handle_t layer, const struct WMTLayerProps *props);

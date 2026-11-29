@@ -1,0 +1,43 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] winemac.drv: give non-forward-compatible 3.2+ core requests a core context
+
+FALLSTRUKTUR, a free Steam game, requests an OpenGL 3.2 core context without
+WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB and fails because
+macdrv_wglCreateContextAttribsARB rejects every 3.2-4.1 request without that
+flag with ERROR_INVALID_VERSION_ARB.  SDL and GLFW leave the flag clear by
+default, so the same check fails any game built on them that asks for a core
+profile.
+
+macOS core contexts are always forward-compatible.  For a 3.2+ core profile
+the flag only removes wide lines, which the core profile deprecates anyway, so
+give those requests the same core context.  Compatibility-profile requests
+above 2.1 are still refused, because macOS has none.  wined3d already retries
+with the flag after the first refusal and gets this same context, so its
+behaviour is unchanged.
+
+Probe (glctx.exe on core0267, M3 Max, macOS 27.2): stock refuses core
+3.2/3.3/4.1 without the flag with 0x2095 and creates 4.1 Metal with it; with
+this change all five requests return "4.1 Metal - 91.7".
+
+---
+--- a/dlls/winemac.drv/opengl.c
++++ b/dlls/winemac.drv/opengl.c
+@@ -2163,12 +2163,13 @@
+     if ((major == 3 && (minor == 2 || minor == 3)) ||
+         (major == 4 && (minor == 0 || minor == 1)))
+     {
++        /* macOS core contexts are always forward-compatible.  For a 3.2+ core
++           profile that only drops wide lines, which core profiles deprecate
++           anyway, and SDL and GLFW leave the flag clear by default, so give
++           those requests the same core context instead of failing them. */
+         if (!(flags & WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB))
+-        {
+-            WARN("OS X only supports forward-compatible 3.2+ contexts\n");
+-            RtlSetLastWin32Error(ERROR_INVALID_VERSION_ARB);
+-            return FALSE;
+-        }
++            TRACE("creating a forward-compatible context for non-forward-compatible %u.%u core request\n",
++                  major, minor);
+         if (profile != WGL_CONTEXT_CORE_PROFILE_BIT_ARB)
+         {
+             WARN("Compatibility profiles for GL version >= 3.2 not supported\n");

@@ -1,0 +1,101 @@
+{
+  "architecture": "arm64",
+  "build": {
+    "commonCMakeArguments": [
+      "-G",
+      "Unix Makefiles",
+      "-DCMAKE_MAKE_PROGRAM=/usr/bin/make",
+      "-DCMAKE_BUILD_TYPE=Release",
+      "-DCMAKE_OSX_ARCHITECTURES=arm64",
+      "-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0",
+      "-DCMAKE_C_COMPILER=/usr/bin/clang",
+      "-DCMAKE_C_FLAGS_RELEASE=-O2 -DNDEBUG -ffile-prefix-map=$BUILD_ROOT=/protonmac/wine-build-deps/build",
+      "-DCMAKE_INSTALL_NAME_DIR=@rpath",
+      "-DCMAKE_BUILD_WITH_INSTALL_NAME_DIR=ON",
+      "-DCMAKE_SKIP_BUILD_RPATH=TRUE",
+      "-DCMAKE_IGNORE_PREFIX_PATH=/opt/homebrew;/usr/local"
+    ],
+    "environment": {
+      "LANG": "C",
+      "LC_ALL": "C",
+      "MACOSX_DEPLOYMENT_TARGET": "14.0",
+      "SOURCE_DATE_EPOCH": "0",
+      "ZERO_AR_DATE": "1"
+    },
+    "freetypeCMakeArguments": [
+      "-DBUILD_SHARED_LIBS=ON",
+      "-DFT_REQUIRE_ZLIB=TRUE",
+      "-DFT_REQUIRE_BZIP2=TRUE",
+      "-DFT_REQUIRE_PNG=TRUE",
+      "-DFT_DISABLE_HARFBUZZ=TRUE",
+      "-DFT_DISABLE_BROTLI=TRUE",
+      "-DPKG_CONFIG_EXECUTABLE=/usr/bin/false"
+    ],
+    "independentBuildCount": 2,
+    "libpngCMakeArguments": [
+      "-DPNG_SHARED=ON",
+      "-DPNG_STATIC=OFF",
+      "-DPNG_FRAMEWORK=OFF",
+      "-DPNG_TESTS=OFF",
+      "-DPNG_TOOLS=OFF",
+      "-DPNG_HARDWARE_OPTIMIZATIONS=ON"
+    ],
+    "uuidNormalization": "sha256-zero-uuid-and-code-signature-v1"
+  },
+  "deployable": false,
+  "kind": "protonmac-wine-build-dependency-lock",
+  "minimumMacOS": "14.0",
+  "schemaVersion": 1,
+  "sdkVersion": "26.5",
+  "sources": {
+    "freetype": {
+      "archiveFilename": "freetype-2.14.3.tar.xz",
+      "artifactFilename": "libfreetype.6.20.6.dylib",
+      "destinationFilename": "libfreetype.6.dylib",
+      "normalizedBuildSha256": "eaac29fc965ea0fabffb8674f67169105c20f29db70e1f939f879304ae287001",
+      "normalizedUUID": "A893794B-51C0-5077-BAC2-69D9532D96B5",
+      "postRewriteDependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libbz2.1.0.dylib",
+        "/usr/lib/libz.1.dylib",
+        "@loader_path/libpng16.16.dylib"
+      ],
+      "postRewriteInstallName": "@loader_path/libfreetype.6.dylib",
+      "preRewriteDependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libbz2.1.0.dylib",
+        "/usr/lib/libz.1.dylib",
+        "@rpath/libpng16.16.dylib"
+      ],
+      "preRewriteInstallName": "@rpath/libfreetype.6.dylib",
+      "runtimeSha256": "1eb9f6422a432fb4cfeb60ae34532a56c06332faca95babe1e1471c629392892",
+      "sha256": "36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f",
+      "sourceDirectory": "freetype-2.14.3",
+      "url": "https://downloads.sourceforge.net/project/freetype/freetype2/2.14.3/freetype-2.14.3.tar.xz",
+      "version": "2.14.3"
+    },
+    "libpng": {
+      "archiveFilename": "libpng-1.6.58.tar.xz",
+      "artifactFilename": "libpng16.16.58.0.dylib",
+      "destinationFilename": "libpng16.16.dylib",
+      "normalizedBuildSha256": "7e6c90409d16eee5c924abc77ed4e925d1af456f8af067d277911dfc46797e4d",
+      "normalizedUUID": "A1A240A7-6E75-5B46-80CF-DC8C9CE883F0",
+      "postRewriteDependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libz.1.dylib"
+      ],
+      "postRewriteInstallName": "@loader_path/libpng16.16.dylib",
+      "preRewriteDependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libz.1.dylib"
+      ],
+      "preRewriteInstallName": "@rpath/libpng16.16.dylib",
+      "runtimeSha256": "2ce1e07d6defd32340e426823e8c3cb18a6364845184c995258a48841a7240b1",
+      "sha256": "28eb403f51f0f7405249132cecfe82ea5c0ef97f1b32c5a65828814ae0d34775",
+      "sourceDirectory": "libpng-1.6.58",
+      "url": "https://downloads.sourceforge.net/project/libpng/libpng16/1.6.58/libpng-1.6.58.tar.xz",
+      "version": "1.6.58"
+    }
+  },
+  "stage": "build-input"
+}

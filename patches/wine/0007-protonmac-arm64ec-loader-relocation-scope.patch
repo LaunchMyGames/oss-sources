@@ -1,0 +1,1186 @@
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index c739548..1278be9 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -1139,7 +1139,8 @@ void * WINAPI RtlFindExportedRoutineByName( HMODULE module, const char *name )
+  * Import the dll specified by the given import descriptor.
+  * The loader_section must be locked while calling this function.
+  */
+-static BOOL import_dll( WINE_MODREF *wm, const IMAGE_IMPORT_DESCRIPTOR *descr, LPCWSTR load_path, WINE_MODREF **pwm )
++static BOOL import_dll( WINE_MODREF *wm, const IMAGE_IMPORT_DESCRIPTOR *descr, LPCWSTR load_path,
++                        WINE_MODREF **pwm, BOOL image_staged )
+ {
+     HMODULE module = wm->ldr.DllBase;
+     BOOL system = wm->system || (wm->ldr.Flags & LDR_WINE_INTERNAL);
+@@ -1189,8 +1190,9 @@ static BOOL import_dll( WINE_MODREF *wm, const IMAGE_IMPORT_DESCRIPTOR *descr, L
+     while (import_list[protect_size].u1.Ordinal) protect_size++;
+     protect_base = thunk_list;
+     protect_size *= sizeof(*thunk_list);
+-    NtProtectVirtualMemory( NtCurrentProcess(), &protect_base,
+-                            &protect_size, PAGE_READWRITE, &protect_old );
++    if (!image_staged)
++        NtProtectVirtualMemory( NtCurrentProcess(), &protect_base,
++                                &protect_size, PAGE_READWRITE, &protect_old );
+ 
+     imp_mod = wmImp->ldr.DllBase;
+     exports = RtlImageDirectoryEntryToData( imp_mod, TRUE, IMAGE_DIRECTORY_ENTRY_EXPORT, &exp_size );
+@@ -1261,7 +1263,9 @@ static BOOL import_dll( WINE_MODREF *wm, const IMAGE_IMPORT_DESCRIPTOR *descr, L
+ 
+ done:
+     /* restore old protection of the import address table */
+-    NtProtectVirtualMemory( NtCurrentProcess(), &protect_base, &protect_size, protect_old, &protect_old );
++    if (!image_staged)
++        NtProtectVirtualMemory( NtCurrentProcess(), &protect_base, &protect_size,
++                                protect_old, &protect_old );
+     *pwm = wmImp;
+     return TRUE;
+ }
+@@ -1479,7 +1483,7 @@ static NTSTATUS fixup_imports_ilonly( WINE_MODREF *wm, LPCWSTR load_path, void *
+  * Fixup all imports of a given module.
+  * The loader_section must be locked while calling this function.
+  */
+-static NTSTATUS fixup_imports( WINE_MODREF *wm, LPCWSTR load_path )
++static NTSTATUS fixup_imports( WINE_MODREF *wm, LPCWSTR load_path, BOOL image_staged )
+ {
+     const IMAGE_IMPORT_DESCRIPTOR *imports;
+     SINGLE_LIST_ENTRY *dep_after;
+@@ -1513,7 +1517,7 @@ static NTSTATUS fixup_imports( WINE_MODREF *wm, LPCWSTR load_path )
+     for (i = 0; i < nb_imports; i++)
+     {
+         dep_after = wm->ldr.DdagNode->Dependencies.Tail;
+-        if (!import_dll( wm, &imports[i], load_path, &imp ))
++        if (!import_dll( wm, &imports[i], load_path, &imp, image_staged ))
+             status = STATUS_DLL_NOT_FOUND;
+         else if (imp && imp->ldr.DdagNode != node_ntdll && imp->ldr.DdagNode != node_kernel32)
+             add_module_dependency_after( wm->ldr.DdagNode, imp->ldr.DdagNode, dep_after );
+@@ -2108,7 +2112,7 @@ NTSTATUS WINAPI LdrGetProcedureAddress(HMODULE module, const ANSI_STRING *name,
+  * Create a random security cookie for buffer overflow protection. Make
+  * sure it does not accidentally match the default cookie value.
+  */
+-static void set_security_cookie( ULONG_PTR *cookie )
++static void set_security_cookie( ULONG_PTR *cookie, BOOL image_staged )
+ {
+     static ULONG seed;
+     ULONG_PTR new_cookie;
+@@ -2140,6 +2144,12 @@ static void set_security_cookie( ULONG_PTR *cookie )
+ 
+     if (new_cookie == *cookie) return;  /* already initialized */
+ 
++    if (image_staged)
++    {
++        *cookie = new_cookie;
++        return;
++    }
++
+     addr = cookie;
+     size = sizeof(*cookie);
+     if (!NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE, &old_prot ))
+@@ -2161,7 +2171,8 @@ static BOOL arm64ec_load_config_pointer_valid( void *module, SIZE_T image_size,
+     return offset <= image_size && size <= image_size - offset;
+ }
+ 
+-static NTSTATUS update_arm64ec_module_metadata( void *module, IMAGE_NT_HEADERS *nt )
++static NTSTATUS update_arm64ec_module_metadata( void *module, IMAGE_NT_HEADERS *nt,
++                                                 BOOL image_staged )
+ {
+     IMAGE_LOAD_CONFIG_DIRECTORY *cfg;
+     SIZE_T image_size;
+@@ -2182,14 +2193,15 @@ static NTSTATUS update_arm64ec_module_metadata( void *module, IMAGE_NT_HEADERS *
+         !arm64ec_load_config_pointer_valid( module, image_size, cfg->CHPEMetadataPointer,
+                                              sizeof(IMAGE_ARM64EC_METADATA) ))
+         return STATUS_INVALID_IMAGE_FORMAT;
+-    return arm64ec_update_hybrid_metadata( module, nt, (void *)cfg->CHPEMetadataPointer );
++    return arm64ec_update_hybrid_metadata( module, nt, (void *)cfg->CHPEMetadataPointer,
++                                            image_staged );
+ }
+ #endif
+ 
+ /***********************************************************************
+  *           update_load_config
+  */
+-static NTSTATUS update_load_config( void *module )
++static NTSTATUS update_load_config( void *module, BOOL image_staged )
+ {
+     IMAGE_NT_HEADERS *nt = RtlImageNtHeader( module );
+     IMAGE_LOAD_CONFIG_DIRECTORY *cfg;
+@@ -2217,35 +2229,42 @@ static NTSTATUS update_load_config( void *module )
+             cfg->SecurityCookie >= (ULONG_PTR)module + nt->OptionalHeader.SizeOfImage)
+             return STATUS_INVALID_IMAGE_FORMAT;
+ #endif
+-        set_security_cookie( (ULONG_PTR *)cfg->SecurityCookie );
++        set_security_cookie( (ULONG_PTR *)cfg->SecurityCookie, image_staged );
+     }
+ #ifdef __arm64ec__
+-    status = update_arm64ec_module_metadata( module, nt );
++    status = update_arm64ec_module_metadata( module, nt, image_staged );
+ #endif
+     return status;
+ }
+ 
+ 
+-static NTSTATUS perform_relocations( void *module, IMAGE_NT_HEADERS *nt, SIZE_T len )
++static NTSTATUS perform_relocations( void *module, IMAGE_NT_HEADERS *nt, SIZE_T len,
++                                     BOOL image_staged )
+ {
++    struct relocation_protection
++    {
++        ULONG old_protect;
++        BOOL changed;
++    } *protections = NULL;
+     char *base;
+     IMAGE_BASE_RELOCATION *rel, *end;
+     const IMAGE_DATA_DIRECTORY *relocs;
+     const IMAGE_SECTION_HEADER *sec;
+     INT_PTR delta;
+-    ULONG *protect_old, i;
++    ULONG i;
+     NTSTATUS status = STATUS_SUCCESS;
++    NTSTATUS cleanup_status;
+ 
+     base = (char *)nt->OptionalHeader.ImageBase;
+     if (module == base) return STATUS_SUCCESS;  /* nothing to do */
+ 
+     /* no relocations are performed on non page-aligned binaries */
+     if (nt->OptionalHeader.SectionAlignment < page_size)
+-        return STATUS_SUCCESS;
++        goto done;
+ 
+     if (!(nt->FileHeader.Characteristics & IMAGE_FILE_DLL) &&
+         module != NtCurrentTeb()->Peb->ImageBaseAddress)
+-        return STATUS_SUCCESS;
++        goto done;
+ 
+     relocs = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+ 
+@@ -2253,23 +2272,37 @@ static NTSTATUS perform_relocations( void *module, IMAGE_NT_HEADERS *nt, SIZE_T
+     {
+         WARN( "Need to relocate module from %p to %p, but there are no relocation records\n",
+               base, module );
+-        return STATUS_CONFLICTING_ADDRESSES;
++        status = STATUS_CONFLICTING_ADDRESSES;
++        goto done;
+     }
+ 
+-    if (!relocs->Size) return STATUS_SUCCESS;
+-    if (!relocs->VirtualAddress) return STATUS_CONFLICTING_ADDRESSES;
++    if (!relocs->Size) goto done;
++    if (!relocs->VirtualAddress)
++    {
++        status = STATUS_CONFLICTING_ADDRESSES;
++        goto done;
++    }
+ 
+-    if (!(protect_old = RtlAllocateHeap( GetProcessHeap(), 0,
+-                                         nt->FileHeader.NumberOfSections * sizeof(*protect_old ))))
+-        return STATUS_NO_MEMORY;
++    if (!image_staged &&
++        !(protections = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY,
++                                         nt->FileHeader.NumberOfSections *
++                                         sizeof(*protections) )))
++    {
++        status = STATUS_NO_MEMORY;
++        goto done;
++    }
+ 
+     sec = IMAGE_FIRST_SECTION( nt );
+-    for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
++    for (i = 0; !image_staged && i < nt->FileHeader.NumberOfSections; i++)
+     {
+         void *addr = get_rva( module, sec[i].VirtualAddress );
+         SIZE_T size = sec[i].SizeOfRawData;
+-        NtProtectVirtualMemory( NtCurrentProcess(), &addr,
+-                                &size, PAGE_READWRITE, &protect_old[i] );
++
++        if (!size) continue;
++        status = NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE,
++                                         &protections[i].old_protect );
++        if (status) goto done;
++        protections[i].changed = TRUE;
+     }
+ 
+     TRACE( "relocating from %p-%p to %p-%p\n",
+@@ -2297,16 +2330,22 @@ static NTSTATUS perform_relocations( void *module, IMAGE_NT_HEADERS *nt, SIZE_T
+         }
+     }
+ 
+-    for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
++done:
++    for (i = 0; protections && i < nt->FileHeader.NumberOfSections; i++)
+     {
+-        void *addr = get_rva( module, sec[i].VirtualAddress );
+-        SIZE_T size = sec[i].SizeOfRawData;
+-        NtProtectVirtualMemory( NtCurrentProcess(), &addr,
+-                                &size, protect_old[i], &protect_old[i] );
+-    }
++        ULONG ignored;
++        void *addr;
++        SIZE_T size;
+ 
+-done:
+-    RtlFreeHeap( GetProcessHeap(), 0, protect_old );
++        if (!protections[i].changed) continue;
++        addr = get_rva( module, sec[i].VirtualAddress );
++        size = sec[i].SizeOfRawData;
++        cleanup_status = NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size,
++                                                  protections[i].old_protect, &ignored );
++        if (cleanup_status && !status) status = cleanup_status;
++        if (!cleanup_status) protections[i].changed = FALSE;
++    }
++    if (protections) RtlFreeHeap( GetProcessHeap(), 0, protections );
+     return status;
+ }
+ 
+@@ -2321,25 +2360,40 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name,
+                               DWORD flags, BOOL system, BOOL redirected, WINE_MODREF **pwm )
+ {
+     static const char builtin_signature[] = "Wine builtin DLL";
++#ifdef __arm64ec__
++    struct protonmac_arm64ec_relocation_scope_params scope = {0};
++    NTSTATUS cleanup_status;
++#endif
+     char *signature = (char *)((IMAGE_DOS_HEADER *)*module + 1);
+-    BOOL is_builtin;
++    BOOL is_builtin, image_staged = FALSE;
+     IMAGE_NT_HEADERS *nt;
+-    WINE_MODREF *wm;
++    WINE_MODREF *wm = NULL;
+     NTSTATUS status;
+     SIZE_T map_size;
+ 
+     if (!(nt = RtlImageNtHeader( *module ))) return STATUS_INVALID_IMAGE_FORMAT;
+ 
+     map_size = (nt->OptionalHeader.SizeOfImage + page_size - 1) & ~(page_size - 1);
+-    if ((status = perform_relocations( *module, nt, map_size ))) return status;
+-    if ((status = update_load_config( *module ))) return status;
++#ifdef __arm64ec__
++    scope.module = *module;
++    scope.size = map_size;
++    status = WINE_UNIX_CALL( unix_protonmac_begin_arm64ec_relocation, &scope );
++    if (!status) image_staged = TRUE;
++    else if (status != STATUS_NOT_SUPPORTED) return status;
++#endif
++    if ((status = perform_relocations( *module, nt, map_size, image_staged ))) goto failed;
++    if ((status = update_load_config( *module, image_staged ))) goto failed;
+ 
+     is_builtin = ((char *)nt - signature >= sizeof(builtin_signature) &&
+                   !memcmp( signature, builtin_signature, sizeof(builtin_signature) ));
+ 
+     /* create the MODREF */
+ 
+-    if (!(wm = alloc_module( *module, nt_name, is_builtin ))) return STATUS_NO_MEMORY;
++    if (!(wm = alloc_module( *module, nt_name, is_builtin )))
++    {
++        status = STATUS_NO_MEMORY;
++        goto failed;
++    }
+ 
+     if (id) wm->id = *id;
+     if (image_info->LoaderFlags) wm->ldr.Flags |= LDR_COR_IMAGE;
+@@ -2356,26 +2410,20 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name,
+         if (wm->ldr.Flags & LDR_COR_ILONLY)
+             status = fixup_imports_ilonly( wm, load_path, &wm->ldr.EntryPoint );
+         else
+-            status = fixup_imports( wm, load_path );
+-        if (status != STATUS_SUCCESS)
+-        {
+-            /* the module has only be inserted in the load & memory order lists */
+-            RemoveEntryList(&wm->ldr.InLoadOrderLinks);
+-            RemoveEntryList(&wm->ldr.InMemoryOrderLinks);
+-            RemoveEntryList(&wm->ldr.HashLinks);
+-            RtlRbRemoveNode( &base_address_index_tree, &wm->ldr.BaseAddressIndexNode );
+-
+-            /* FIXME: there are several more dangling references
+-             * left. Including dlls loaded by this dll before the
+-             * failed one. Unrolling is rather difficult with the
+-             * current structure and we can leave them lying
+-             * around with no problems, so we don't care.
+-             * As these might reference our wm, we don't free it.
+-             */
+-            *module = NULL;
+-            return status;
+-        }
++            status = fixup_imports( wm, load_path, image_staged );
++        if (status != STATUS_SUCCESS) goto failed_module;
++    }
++
++#ifdef __arm64ec__
++    if (image_staged)
++    {
++        if ((status = NtFlushInstructionCache( NtCurrentProcess(), *module, map_size )))
++            goto failed_module;
++        if ((status = WINE_UNIX_CALL( unix_protonmac_end_arm64ec_relocation, &scope )))
++            goto failed_module;
++        image_staged = FALSE;
+     }
++#endif
+ 
+     TRACE( "loaded %s %p %p\n", debugstr_us(nt_name), wm, *module );
+ 
+@@ -2395,6 +2443,40 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name,
+     *pwm = wm;
+     *module = NULL;
+     return STATUS_SUCCESS;
++
++failed_module:
++#ifdef __arm64ec__
++    if (image_staged)
++    {
++        cleanup_status = WINE_UNIX_CALL( unix_protonmac_abort_arm64ec_relocation, &scope );
++        if (cleanup_status)
++            ERR( "failed to abort ARM64EC loader fixup scope for %p, status %lx\n",
++                 *module, (unsigned long)cleanup_status );
++        image_staged = FALSE;
++    }
++#endif
++    /* the module has only been inserted in the load & memory order lists */
++    RemoveEntryList(&wm->ldr.InLoadOrderLinks);
++    RemoveEntryList(&wm->ldr.InMemoryOrderLinks);
++    RemoveEntryList(&wm->ldr.HashLinks);
++    RtlRbRemoveNode( &base_address_index_tree, &wm->ldr.BaseAddressIndexNode );
++
++    /* FIXME: dependencies loaded before this failure may retain references to
++       wm, so keep the existing Wine fail-closed leak instead of freeing it. */
++    *module = NULL;
++    return status;
++
++failed:
++#ifdef __arm64ec__
++    if (image_staged)
++    {
++        cleanup_status = WINE_UNIX_CALL( unix_protonmac_abort_arm64ec_relocation, &scope );
++        if (cleanup_status)
++            ERR( "failed to abort ARM64EC loader fixup scope for %p, status %lx\n",
++                 *module, (unsigned long)cleanup_status );
++    }
++#endif
++    return status;
+ }
+ 
+ 
+@@ -4599,7 +4681,7 @@ static NTSTATUS update_loaded_arm64ec_modules(void)
+         NTSTATUS status;
+ 
+         if (!nt) return STATUS_INVALID_IMAGE_FORMAT;
+-        if ((status = update_arm64ec_module_metadata( mod->DllBase, nt ))) return status;
++        if ((status = update_arm64ec_module_metadata( mod->DllBase, nt, FALSE ))) return status;
+     }
+     return STATUS_SUCCESS;
+ }
+@@ -4834,7 +4916,7 @@ void loader_init( CONTEXT *context, void **entry )
+         build_ntdll_module();
+ #ifdef __arm64ec__
+         load_arm64ec_module();
+-        if ((status = update_load_config( wm->ldr.DllBase )))
++        if ((status = update_load_config( wm->ldr.DllBase, FALSE )))
+         {
+             ERR( "could not update main module load config, status %lx\n", status );
+             NtTerminateProcess( GetCurrentProcess(), status );
+@@ -4858,7 +4940,7 @@ void loader_init( CONTEXT *context, void **entry )
+         if (wm->ldr.Flags & LDR_COR_ILONLY)
+             status = fixup_imports_ilonly( wm, NULL, entry );
+         else
+-            status = fixup_imports( wm, NULL );
++            status = fixup_imports( wm, NULL, FALSE );
+ 
+         if (status)
+         {
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+index 9d773a6..7c2993a 100644
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -169,7 +169,8 @@ extern NTSTATUS arm64ec_thread_term( HANDLE handle, LONG exit_code );
+ extern IMAGE_ARM64EC_METADATA *arm64ec_get_module_metadata( HMODULE module );
+ extern void *arm64ec_redirect_module_ptr( HMODULE module, void *ptr );
+ extern NTSTATUS arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
+-                                                const IMAGE_ARM64EC_METADATA *metadata );
++                                                const IMAGE_ARM64EC_METADATA *metadata,
++                                                BOOL image_staged );
+ extern void invoke_arm64ec_syscall(void);
+ 
+ extern void *__os_arm64x_check_call;
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index 7758838..6cf1da0 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -383,7 +383,8 @@ struct arm64ec_hybrid_update
+  *         arm64ec_update_hybrid_metadata
+  */
+ NTSTATUS arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
+-                                         const IMAGE_ARM64EC_METADATA *metadata )
++                                         const IMAGE_ARM64EC_METADATA *metadata,
++                                         BOOL image_staged )
+ {
+     const IMAGE_SECTION_HEADER *section = NULL;
+     SIZE_T image_size, metadata_offset;
+@@ -448,13 +449,18 @@ NTSTATUS arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
+ 
+     protect_base = get_rva( module, min_rva );
+     protect_size = max_rva - min_rva;
+-    status = NtProtectVirtualMemory( NtCurrentProcess(), &protect_base, &protect_size,
+-                                     PAGE_READWRITE, &protect_old );
+-    if (status) return status;
++    if (!image_staged)
++    {
++        status = NtProtectVirtualMemory( NtCurrentProcess(), &protect_base, &protect_size,
++                                         PAGE_READWRITE, &protect_old );
++        if (status) return status;
++    }
+ 
+     for (i = 0; i < ARRAY_SIZE(updates); i++)
+         if (updates[i].rva) *(void **)get_rva( module, updates[i].rva ) = updates[i].value;
+ 
++    if (image_staged) return STATUS_SUCCESS;
++
+     {
+         void *restore_base = protect_base;
+         SIZE_T restore_size = protect_size;
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index b094e02..95fe0d2 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1015,6 +1015,9 @@ static const unixlib_entry_t unix_call_funcs[] =
+     unixcall_wine_server_handle_to_fd,
+     unixcall_wine_spawnvp,
+     system_time_precise,
++    virtual_protonmac_begin_arm64ec_relocation,
++    virtual_protonmac_end_arm64ec_relocation,
++    virtual_protonmac_abort_arm64ec_relocation,
+ };
+ 
+ 
+@@ -1022,6 +1025,7 @@ static const unixlib_entry_t unix_call_funcs[] =
+ 
+ static NTSTATUS wow64_load_so_dll( void *args ) { return STATUS_INVALID_IMAGE_FORMAT; }
+ static NTSTATUS wow64_unwind_builtin_dll( void *args ) { return STATUS_UNSUCCESSFUL; }
++static NTSTATUS wow64_protonmac_arm64ec_relocation( void *args ) { return STATUS_NOT_SUPPORTED; }
+ 
+ const unixlib_entry_t unix_call_wow64_funcs[] =
+ {
+@@ -1033,6 +1037,9 @@ const unixlib_entry_t unix_call_wow64_funcs[] =
+     wow64_wine_server_handle_to_fd,
+     wow64_wine_spawnvp,
+     system_time_precise,
++    wow64_protonmac_arm64ec_relocation,
++    wow64_protonmac_arm64ec_relocation,
++    wow64_protonmac_arm64ec_relocation,
+ };
+ 
+ #endif  /* _WIN64 */
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 62834f2..571aa19 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -310,6 +310,9 @@ extern NTSTATUS virtual_map_module( HANDLE mapping, void **module, SIZE_T *size,
+ extern NTSTATUS virtual_create_builtin_view( void *module, const UNICODE_STRING *nt_name,
+                                              struct pe_image_info *info, void *so_handle );
+ extern NTSTATUS virtual_relocate_module( void *module );
++extern NTSTATUS virtual_protonmac_begin_arm64ec_relocation( void *args );
++extern NTSTATUS virtual_protonmac_end_arm64ec_relocation( void *args );
++extern NTSTATUS virtual_protonmac_abort_arm64ec_relocation( void *args );
+ extern TEB *virtual_alloc_first_teb(void);
+ extern NTSTATUS virtual_alloc_teb( struct thread_data *data );
+ struct thread_data *virtual_alloc_thread_data(void);
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index a30513b..d964ee0 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -123,12 +123,27 @@ struct builtin_module
+ 
+ static struct list builtin_modules = LIST_INIT( builtin_modules );
+ 
++struct protonmac_arm64ec_relocation_scope
++{
++    pthread_t owner;
++    UINT64 token;
++    UINT64 view_generation;
++    size_t page_count;
++    size_t host_size;
++    BOOL poisoned;
++    BYTE saved_vprot[];
++};
++
+ struct file_view
+ {
+     struct wine_rb_entry entry;  /* entry in global view tree */
+     void         *base;          /* base address */
+     size_t        size;          /* size in bytes */
+     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
++    UINT64        generation;    /* structural identity for one-shot loader capabilities */
++    pthread_t     relocation_owner;
++    BOOL          relocation_pending;
++    struct protonmac_arm64ec_relocation_scope *relocation_scope;
+ };
+ 
+ /* per-page protection flags */
+@@ -180,6 +195,8 @@ static const BYTE VIRTUAL_Win32Flags[16] =
+ static struct wine_rb_tree views_tree;
+ static pthread_mutex_t virtual_mutex;
+ pthread_key_t thread_data_key = 0;
++static UINT64 protonmac_view_generation;
++static UINT64 protonmac_relocation_token;
+ 
+ static const UINT page_shift = 12;
+ static const UINT_PTR page_mask = 0xfff;
+@@ -2156,6 +2173,13 @@ static struct file_view *alloc_view(void)
+ }
+ 
+ 
++static UINT64 next_protonmac_generation( UINT64 *generation )
++{
++    if (!++*generation) ++*generation;
++    return *generation;
++}
++
++
+ /***********************************************************************
+  *           free_view
+  *
+@@ -2188,10 +2212,23 @@ static void unregister_view( struct file_view *view )
+  */
+ static void delete_view( struct file_view *view ) /* [in] View */
+ {
++    struct protonmac_arm64ec_relocation_scope *scope = view->relocation_scope;
++
++    /* Invalidate the one-shot capability before the view leaves the tree.
++       A successful abort normally removes the scope first; deletion is the
++       final poison boundary for every error path that could not do so. */
++    view->relocation_pending = FALSE;
++    if (scope)
++    {
++        scope->poisoned = TRUE;
++        scope->token = 0;
++        view->relocation_scope = NULL;
++    }
+     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
+     set_page_vprot( view->base, view->size, 0 );
+     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
+     unregister_view( view );
++    free( scope );
+     free_view( view );
+ }
+ 
+@@ -2246,6 +2283,9 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
+     view->base    = base;
+     view->size    = size;
+     view->protect = vprot;
++    view->generation = next_protonmac_generation( &protonmac_view_generation );
++    view->relocation_pending = FALSE;
++    view->relocation_scope = NULL;
+     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
+     set_page_vprot( base, size, vprot );
+ 
+@@ -2519,6 +2559,365 @@ failed:
+ }
+ 
+ 
++/* Return the protection union for one host granule from a complete logical
++   4 KiB page matrix.  Pages beyond a non-host-aligned view retain their
++   current metadata and can therefore never be broadened by this operation. */
++static BYTE protonmac_matrix_host_vprot( const struct file_view *view, const char *host,
++                                         const BYTE *matrix )
++{
++    const char *view_end = (const char *)view->base + view->size;
++    const char *page;
++    BYTE combined = 0;
++
++    for (page = host; page < host + host_page_size; page += page_size)
++    {
++        if (page >= (const char *)view->base && page < view_end)
++            combined |= matrix[(page - (const char *)view->base) >> page_shift];
++        else
++            combined |= get_page_vprot( page );
++    }
++    return combined;
++}
++
++
++static void protonmac_install_vprot_matrix( struct file_view *view, const BYTE *matrix )
++{
++    char *base = view->base;
++    size_t i, page_count = view->size / page_size;
++
++    for (i = 0; i < page_count; i++) set_page_vprot( base + i * page_size, page_size, matrix[i] );
++}
++
++
++/* Apply an exact per-page matrix while keeping the current Wine metadata as
++   the rollback source.  This is the relocation scope's host-side transaction:
++   no logical page is published until all 16 KiB host granules are accepted. */
++static int protonmac_mprotect_vprot_matrix( struct file_view *view, const BYTE *matrix )
++{
++    char *range_base = ROUND_ADDR( view->base, host_page_mask );
++    char *addr = range_base;
++    size_t size = ROUND_SIZE( view->base, view->size, host_page_mask );
++    size_t i, count, pages = size / host_page_size;
++    BOOL invalid;
++    BYTE vprot;
++    int prot, next, saved_errno;
++
++    if (!pages) return 0;
++
++    for (i = 0; i < pages; i++)
++    {
++        char *host = range_base + i * host_page_size;
++        vprot = protonmac_matrix_host_vprot( view, host, matrix );
++        get_view_unix_prot( view, host, vprot, &invalid );
++        if (invalid)
++        {
++            errno = EACCES;
++            return -1;
++        }
++    }
++
++    vprot = protonmac_matrix_host_vprot( view, addr, matrix );
++    prot = get_view_unix_prot( view, addr, vprot, &invalid );
++    assert( !invalid );
++    for (count = i = 1; i < pages; i++, count++)
++    {
++        char *host = addr + count * host_page_size;
++        vprot = protonmac_matrix_host_vprot( view, host, matrix );
++        next = get_view_unix_prot( view, host, vprot, &invalid );
++        assert( !invalid );
++        if (next == prot) continue;
++        if (mprotect_exec( addr, count * host_page_size, prot, is_managed_exec_view( view ) ))
++            goto failed;
++        addr += count * host_page_size;
++        prot = next;
++        count = 0;
++    }
++    if (!mprotect_exec( addr, count * host_page_size, prot, is_managed_exec_view( view ) ))
++        return 0;
++
++failed:
++    saved_errno = errno;
++    size = addr + count * host_page_size - range_base;
++    if (restore_mprotect_range( view, range_base, size, is_managed_exec_view( view ) ))
++    {
++        ERR( "failed to roll back ProtonMac relocation matrix for %p-%p\n",
++             range_base, range_base + size );
++        if (mprotect( range_base, size, PROT_NONE ))
++        {
++            ERR( "failed to make ProtonMac relocation rollback range %p-%p inaccessible\n",
++                 range_base, range_base + size );
++            abort();
++        }
++    }
++    errno = saved_errno;
++    return -1;
++}
++
++
++/* A partial terminal host granule is safe only while its padding is not owned
++   by another Wine view and has no logical 4 KiB protection state. */
++static BOOL protonmac_relocation_envelope_isolated( const struct file_view *view )
++{
++    const char *view_end = (const char *)view->base + view->size;
++    size_t host_size = ROUND_SIZE( view->base, view->size, host_page_mask );
++    const char *host_end = (const char *)view->base + host_size;
++    const char *page;
++
++    if (view_end == host_end) return TRUE;
++    if (find_view_range( (void *)view_end, host_end - view_end )) return FALSE;
++    for (page = view_end; page < host_end; page += page_size)
++        if (get_page_vprot( page )) return FALSE;
++    return TRUE;
++}
++
++
++static NTSTATUS protonmac_get_relocation_view( void *module, SIZE_T size,
++                                                struct file_view **view_ret )
++{
++    struct file_view *view;
++
++    if (!protonmac_shadow_enabled || !is_arm64ec()) return STATUS_NOT_SUPPORTED;
++    if (!module || !size) return STATUS_INVALID_PARAMETER;
++    if (!(view = find_view( module, size )) || view->base != module || view->size != size)
++        return STATUS_INVALID_PARAMETER;
++    if (!(view->protect & VPROT_ARM64EC)) return STATUS_NOT_SUPPORTED;
++    if (((UINT_PTR)module & host_page_mask) || (size & page_mask) ||
++        !protonmac_relocation_envelope_isolated( view )) return STATUS_INVALID_PARAMETER;
++    if (!(view->protect & SEC_IMAGE) ||
++        (view->protect & (VPROT_SYSTEM | VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER |
++                          VPROT_JIT | VPROT_GUEST_EXEC_DATA)))
++        return STATUS_INVALID_PARAMETER;
++    *view_ret = view;
++    return STATUS_SUCCESS;
++}
++
++
++/* Arm the capability only at the successful image-map boundary and only when
++   the mapped host address differs from the intermediate PE ImageBase.  That
++   is the exact unpublished image state in which the PE loader will perform
++   Wine's second relocation pass. */
++static void protonmac_arm_relocation_pending( struct file_view *view, IMAGE_NT_HEADERS *nt )
++{
++    const IMAGE_DATA_DIRECTORY *relocs;
++    SIZE_T image_size = ROUND_SIZE( 0, nt->OptionalHeader.SizeOfImage, page_mask );
++
++    view->relocation_pending = FALSE;
++    if (!protonmac_shadow_enabled || !is_arm64ec() ||
++        !(view->protect & SEC_IMAGE) || !(view->protect & VPROT_ARM64EC) ||
++        (view->protect & (VPROT_SYSTEM | VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER |
++                          VPROT_JIT | VPROT_GUEST_EXEC_DATA)) ||
++        view->size != image_size || !protonmac_relocation_envelope_isolated( view ) ||
++        view->base == (void *)nt->OptionalHeader.ImageBase ||
++        nt->OptionalHeader.SectionAlignment < page_size ||
++        (!(nt->FileHeader.Characteristics & IMAGE_FILE_DLL) &&
++         view->base != peb->ImageBaseAddress) ||
++        (nt->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED) ||
++        nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_BASERELOC)
++        return;
++    relocs = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
++    if (!relocs->Size || !relocs->VirtualAddress || relocs->VirtualAddress >= view->size ||
++        relocs->Size > view->size - relocs->VirtualAddress)
++        return;
++
++    view->relocation_owner = pthread_self();
++    view->relocation_pending = TRUE;
++    TRACE( "armed one-shot ARM64EC relocation capability for %p-%p generation %llu\n",
++           view->base, (char *)view->base + view->size,
++           (unsigned long long)view->generation );
++}
++
++
++static NTSTATUS protonmac_begin_arm64ec_relocation( void *module, SIZE_T size, UINT64 *token )
++{
++    struct protonmac_arm64ec_relocation_scope *scope;
++    struct file_view *view;
++    sigset_t sigset;
++    BYTE *staged;
++    size_t i, page_count, allocation_size;
++    NTSTATUS status;
++
++    *token = 0;
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if ((status = protonmac_get_relocation_view( module, size, &view ))) goto done;
++    if (!view->relocation_pending || view->relocation_scope)
++    {
++        status = STATUS_INVALID_DEVICE_STATE;
++        goto done;
++    }
++    if (!pthread_equal( view->relocation_owner, pthread_self() ))
++    {
++        status = STATUS_ACCESS_DENIED;
++        goto done;
++    }
++
++    /* The loader capability is consumed before any allocation or host call.
++       A failed begin can never be retried by later guest code. */
++    view->relocation_pending = FALSE;
++    page_count = view->size / page_size;
++    if (page_count > ~(size_t)0 - sizeof(*scope))
++    {
++        status = STATUS_NO_MEMORY;
++        goto done;
++    }
++    allocation_size = sizeof(*scope) + page_count;
++    if (!(scope = malloc( allocation_size )) || !(staged = malloc( page_count )))
++    {
++        free( scope );
++        status = STATUS_NO_MEMORY;
++        goto done;
++    }
++
++    scope->owner = pthread_self();
++    scope->token = next_protonmac_generation( &protonmac_relocation_token );
++    scope->view_generation = view->generation;
++    scope->page_count = page_count;
++    scope->host_size = ROUND_SIZE( view->base, view->size, host_page_mask );
++    scope->poisoned = FALSE;
++    for (i = 0; i < page_count; i++)
++    {
++        BYTE vprot = get_page_vprot( (char *)view->base + i * page_size );
++
++        scope->saved_vprot[i] = vprot;
++        staged[i] = vprot & ~VPROT_EXEC;
++        if ((vprot & VPROT_COMMITTED) && !(vprot & VPROT_GUARD) &&
++            (vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY | VPROT_EXEC)))
++            staged[i] = VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY;
++    }
++
++    if (protonmac_mprotect_vprot_matrix( view, staged ))
++    {
++        free( staged );
++        free( scope );
++        status = STATUS_ACCESS_DENIED;
++        goto done;
++    }
++    protonmac_install_vprot_matrix( view, staged );
++    free( staged );
++    view->relocation_scope = scope;
++    *token = scope->token;
++    status = STATUS_SUCCESS;
++
++done:
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return status;
++}
++
++
++static NTSTATUS protonmac_validate_relocation_scope( void *module, SIZE_T size, UINT64 token,
++                                                      struct file_view **view_ret,
++                                                      struct protonmac_arm64ec_relocation_scope **scope_ret )
++{
++    struct protonmac_arm64ec_relocation_scope *scope;
++    struct file_view *view;
++    NTSTATUS status;
++
++    if ((status = protonmac_get_relocation_view( module, size, &view ))) return status;
++    if (!(scope = view->relocation_scope)) return STATUS_INVALID_DEVICE_STATE;
++    if (!token || token != scope->token || scope->view_generation != view->generation ||
++        scope->page_count != view->size / page_size ||
++        scope->host_size != ROUND_SIZE( view->base, view->size, host_page_mask ) ||
++        !pthread_equal( scope->owner, pthread_self() ))
++        return STATUS_ACCESS_DENIED;
++    *view_ret = view;
++    *scope_ret = scope;
++    return STATUS_SUCCESS;
++}
++
++
++static NTSTATUS protonmac_end_arm64ec_relocation( void *module, SIZE_T size, UINT64 token )
++{
++    struct protonmac_arm64ec_relocation_scope *scope;
++    struct file_view *view;
++    sigset_t sigset;
++    NTSTATUS status;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if ((status = protonmac_validate_relocation_scope( module, size, token, &view, &scope )))
++        goto done;
++    if (scope->poisoned)
++    {
++        status = STATUS_ACCESS_DENIED;
++        goto done;
++    }
++
++    /* The unchanged get_view_unix_prot() strict guard validates the saved
++       final matrix before any host permission changes are made. */
++    if (protonmac_mprotect_vprot_matrix( view, scope->saved_vprot ))
++    {
++        status = STATUS_ACCESS_DENIED;
++        goto done;
++    }
++    protonmac_install_vprot_matrix( view, scope->saved_vprot );
++    scope->token = 0;
++    view->relocation_scope = NULL;
++    free( scope );
++    status = STATUS_SUCCESS;
++
++done:
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return status;
++}
++
++
++static NTSTATUS protonmac_abort_arm64ec_relocation( void *module, SIZE_T size, UINT64 token )
++{
++    struct protonmac_arm64ec_relocation_scope *scope;
++    struct file_view *view;
++    sigset_t sigset;
++    size_t host_size;
++    NTSTATUS status;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if ((status = protonmac_validate_relocation_scope( module, size, token, &view, &scope )))
++        goto done;
++    scope->poisoned = TRUE;
++    host_size = scope->host_size;
++    if (mprotect( view->base, host_size, PROT_NONE ))
++    {
++        /* Keep the poisoned token and RW+NX staged metadata.  Deletion will
++           invalidate it; cleanup is unsafe until the host is inaccessible. */
++        status = STATUS_ACCESS_DENIED;
++        goto done;
++    }
++    set_page_vprot( view->base, view->size, 0 );
++    scope->token = 0;
++    view->relocation_scope = NULL;
++    free( scope );
++    status = STATUS_SUCCESS;
++
++done:
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return status;
++}
++
++
++NTSTATUS virtual_protonmac_begin_arm64ec_relocation( void *args )
++{
++    struct protonmac_arm64ec_relocation_scope_params *params = args;
++
++    if (!params) return STATUS_ACCESS_VIOLATION;
++    return protonmac_begin_arm64ec_relocation( params->module, params->size, &params->token );
++}
++
++
++NTSTATUS virtual_protonmac_end_arm64ec_relocation( void *args )
++{
++    const struct protonmac_arm64ec_relocation_scope_params *params = args;
++
++    if (!params) return STATUS_ACCESS_VIOLATION;
++    return protonmac_end_arm64ec_relocation( params->module, params->size, params->token );
++}
++
++
++NTSTATUS virtual_protonmac_abort_arm64ec_relocation( void *args )
++{
++    const struct protonmac_arm64ec_relocation_scope_params *params = args;
++
++    if (!params) return STATUS_ACCESS_VIOLATION;
++    return protonmac_abort_arm64ec_relocation( params->module, params->size, params->token );
++}
++
++
+ /***********************************************************************
+  *           mprotect_range
+  *
+@@ -3029,6 +3428,9 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+     if (use_kernel_writewatch && vprot & VPROT_WRITEWATCH)
+         unix_prot = get_unix_prot( vprot & ~VPROT_WRITEWATCH );
+ 
++    /* PROTONMAC_INITIAL_SEC_IMAGE_RW_NX: SEC_IMAGE starts as anonymous
++       writable loading storage.  It must remain host-NX until PE machine and
++       ARM64EC range classification has installed the final section matrix. */
+     unix_prot &= ~PROT_EXEC;
+ 
+ #if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
+@@ -3319,6 +3721,7 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
+ {
+     assert( size < view->size );
+     assert( !(view->protect & VPROT_JIT) );
++    if (view->relocation_pending || view->relocation_scope) return STATUS_INVALID_DEVICE_STATE;
+ 
+     if (view->base != base && base + size != (char *)view->base + view->size)
+     {
+@@ -3332,9 +3735,14 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
+         new_view->base    = base + size;
+         new_view->size    = (char *)view->base + view->size - (char *)new_view->base;
+         new_view->protect = view->protect;
++        new_view->generation = next_protonmac_generation( &protonmac_view_generation );
++        new_view->relocation_pending = FALSE;
++        new_view->relocation_scope = NULL;
+ 
+         unregister_view( view );
+         view->size = base - (char *)view->base;
++        view->generation = next_protonmac_generation( &protonmac_view_generation );
++        view->relocation_pending = FALSE;
+         register_view( view );
+         register_view( new_view );
+ 
+@@ -3351,6 +3759,9 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
+         }
+         else view->size = base - (char *)view->base;
+ 
++        view->generation = next_protonmac_generation( &protonmac_view_generation );
++        view->relocation_pending = FALSE;
++
+         register_view( view );
+         VIRTUAL_DEBUG_DUMP_VIEW( view );
+     }
+@@ -3486,6 +3897,8 @@ static NTSTATUS coalesce_placeholders( struct file_view *view, char *base, size_
+ 
+     unregister_view( view );
+     view->size = views_size;
++    view->generation = next_protonmac_generation( &protonmac_view_generation );
++    view->relocation_pending = FALSE;
+     register_view( view );
+ 
+     VIRTUAL_DEBUG_DUMP_VIEW( view );
+@@ -4114,6 +4527,8 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+         goto done;
+     }
+ 
++    protonmac_arm_relocation_pending( view, nt );
++
+ #ifdef VALGRIND_LOAD_PDB_DEBUGINFO
+     VALGRIND_LOAD_PDB_DEBUGINFO(fd, ptr, total_size, ptr - (char *)wine_server_get_ptr( image_info->base ));
+ #endif
+@@ -4798,15 +5213,23 @@ NTSTATUS virtual_create_builtin_view( void *module, const UNICODE_STRING *nt_nam
+  */
+ NTSTATUS virtual_relocate_module( void *module )
+ {
++    struct relocation_protection
++    {
++        ULONG old_protect;
++        BOOL changed;
++    } *protections = NULL;
++    struct protonmac_arm64ec_relocation_scope_params scope = {0};
+     char *ptr = module;
+     IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(ptr + ((IMAGE_DOS_HEADER *)module)->e_lfanew);
+     IMAGE_DATA_DIRECTORY *relocs;
+     IMAGE_BASE_RELOCATION *rel, *end;
+     IMAGE_SECTION_HEADER *sec;
+     ULONG total_size = ROUND_SIZE( 0, nt->OptionalHeader.SizeOfImage, page_mask );
+-    ULONG *protect_old, i;
++    ULONG i;
+     ULONG_PTR image_base;
+     INT_PTR delta;
++    BOOL scoped = FALSE;
++    NTSTATUS status = STATUS_SUCCESS, cleanup_status;
+ 
+     if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+         image_base = ((const IMAGE_NT_HEADERS64 *)nt)->OptionalHeader.ImageBase;
+@@ -4820,39 +5243,100 @@ NTSTATUS virtual_relocate_module( void *module )
+     {
+         ERR( "Need to relocate module from %p to %p, but relocation records are stripped\n",
+              (void *)image_base, module );
+-        return STATUS_CONFLICTING_ADDRESSES;
++        status = STATUS_CONFLICTING_ADDRESSES;
++        goto done;
+     }
+ 
+     TRACE( "%p -> %p\n", (void *)image_base, module );
+ 
+-    if (!(relocs = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_BASERELOC ))) return STATUS_SUCCESS;
++    if (!(relocs = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_BASERELOC ))) goto done;
+ 
+-    if (!(protect_old = malloc( nt->FileHeader.NumberOfSections * sizeof(*protect_old ))))
+-        return STATUS_NO_MEMORY;
++    scope.module = module;
++    scope.size = total_size;
++    status = protonmac_begin_arm64ec_relocation( scope.module, scope.size, &scope.token );
++    if (!status) scoped = TRUE;
++    else if (status != STATUS_NOT_SUPPORTED) return status;
++    status = STATUS_SUCCESS;
++
++    if (!scoped && !(protections = calloc( nt->FileHeader.NumberOfSections, sizeof(*protections) )))
++    {
++        status = STATUS_NO_MEMORY;
++        goto done;
++    }
+ 
+     sec = IMAGE_FIRST_SECTION( nt );
+-    for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
++    for (i = 0; !scoped && i < nt->FileHeader.NumberOfSections; i++)
+     {
+         void *addr = (char *)module + sec[i].VirtualAddress;
+         SIZE_T size = sec[i].SizeOfRawData;
+-        NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE, &protect_old[i] );
++
++        if (!size) continue;
++        status = NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE,
++                                         &protections[i].old_protect );
++        if (status) goto done;
++        protections[i].changed = TRUE;
+     }
+ 
+ 
+     rel = (IMAGE_BASE_RELOCATION *)((char *)module + relocs->VirtualAddress);
+     end = (IMAGE_BASE_RELOCATION *)((char *)rel + relocs->Size);
+ 
+-    while (rel && rel < end - 1 && rel->SizeOfBlock && rel->VirtualAddress < total_size)
+-        rel = process_relocation_block( (char *)module + rel->VirtualAddress, rel, delta );
++    while (rel && rel < end - 1 && rel->SizeOfBlock)
++    {
++        if (rel->VirtualAddress >= total_size)
++        {
++            status = STATUS_ACCESS_VIOLATION;
++            goto done;
++        }
++        if (!(rel = process_relocation_block( (char *)module + rel->VirtualAddress, rel, delta )))
++        {
++            status = STATUS_INVALID_IMAGE_FORMAT;
++            goto done;
++        }
++    }
+ 
+-    for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
++done:
++    if (scoped)
+     {
+-        void *addr = (char *)module + sec[i].VirtualAddress;
+-        SIZE_T size = sec[i].SizeOfRawData;
+-        NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, protect_old[i], &protect_old[i] );
++        if (!status)
++        {
++            cleanup_status = protonmac_end_arm64ec_relocation( scope.module, scope.size, scope.token );
++            if (cleanup_status)
++            {
++                status = cleanup_status;
++                cleanup_status = protonmac_abort_arm64ec_relocation( scope.module, scope.size,
++                                                                      scope.token );
++                if (cleanup_status)
++                    ERR( "failed to abort ARM64EC relocation scope for %p, status %lx\n",
++                         module, (unsigned long)cleanup_status );
++            }
++        }
++        else
++        {
++            cleanup_status = protonmac_abort_arm64ec_relocation( scope.module, scope.size, scope.token );
++            if (cleanup_status)
++                ERR( "failed to abort ARM64EC relocation scope for %p, status %lx\n",
++                     module, (unsigned long)cleanup_status );
++        }
++        return status;
+     }
+-    free( protect_old );
+-    return STATUS_SUCCESS;
++
++    for (i = 0; protections && i < nt->FileHeader.NumberOfSections; i++)
++    {
++        ULONG ignored;
++        void *addr;
++        SIZE_T size;
++
++        if (!protections[i].changed) continue;
++        addr = (char *)module + sec[i].VirtualAddress;
++        size = sec[i].SizeOfRawData;
++        cleanup_status = NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size,
++                                                  protections[i].old_protect, &ignored );
++        if (cleanup_status && !status) status = cleanup_status;
++        if (!cleanup_status) protections[i].changed = FALSE;
++    }
++    free( protections );
++    return status;
+ }
+ 
+ 
+@@ -6555,8 +7039,13 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T
+ 
+     if ((view = find_view( base, size )))
+     {
++        /* Only the private loader scope may mutate this unpublished image.
++           Ordinary NtProtect calls cannot observe or extend the RW+NX window. */
++        if (view->relocation_scope)
++            status = STATUS_INVALID_DEVICE_STATE;
+         /* Make sure all the pages are committed */
+-        if (get_committed_size( view, base, size, &vprot, VPROT_COMMITTED ) >= size && (vprot & VPROT_COMMITTED))
++        else if (get_committed_size( view, base, size, &vprot, VPROT_COMMITTED ) >= size &&
++                 (vprot & VPROT_COMMITTED))
+         {
+             old = get_win32_prot( vprot, view->protect );
+             status = set_protection( view, base, size, new_prot );
+diff --git a/dlls/ntdll/unixlib.h b/dlls/ntdll/unixlib.h
+index 9cb4443..a723792 100644
+--- a/dlls/ntdll/unixlib.h
++++ b/dlls/ntdll/unixlib.h
+@@ -66,6 +66,18 @@ struct unwind_builtin_dll_params
+     CONTEXT                    *context;
+ };
+ 
++/* Private, loader-only capability used while relocating an unpublished
++ * ARM64EC image in ProtonMac shadow mode.  The Unix side returns an opaque,
++ * one-shot token from begin; end or abort must present the exact same view,
++ * generation and owner token.
++ */
++struct protonmac_arm64ec_relocation_scope_params
++{
++    void   *module;
++    SIZE_T  size;
++    UINT64  token;
++};
++
+ enum ntdll_unix_funcs
+ {
+     unix_load_so_dll,
+@@ -76,6 +88,9 @@ enum ntdll_unix_funcs
+     unix_wine_server_handle_to_fd,
+     unix_wine_spawnvp,
+     unix_system_time_precise,
++    unix_protonmac_begin_arm64ec_relocation,
++    unix_protonmac_end_arm64ec_relocation,
++    unix_protonmac_abort_arm64ec_relocation,
+ };
+ 
+ extern unixlib_handle_t __wine_unixlib_handle;

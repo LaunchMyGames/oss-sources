@@ -1,0 +1,145 @@
+From: ProtonMac <protonmac@local>
+Subject: [PATCH] vkd3d-shader/hlsl: allow linear/point/texture state block keywords and track nesting
+
+Inside D3D9/FX state blocks (sampler_state, pass, and effect state objects),
+Windows d3dcompiler/fxc accepts case-insensitive enum constants such as
+`MinFilter = linear;`, `MagFilter = linear;`, `MipFilter = point;`,
+`FillMode = point;`, `FogTableMode = linear;`, and `ColorArg1 = texture;`.
+
+Previously, hlsl.l unconditionally lexed lowercase `linear`, `point`, and
+`texture` as KW_LINEAR, KW_POINT, and KW_TEXTURE even when ctx->in_state_block
+was active. Because postfix_expr accepts var_modifiers (which begins with
+KW_LINEAR / KW_POINT), expressions like `MinFilter = linear;` shifted KW_LINEAR
+and failed with `E5000: syntax error, unexpected ';'` (blocking D3D9 titles
+such as LIMBO during PostProcessPS compilation).
+
+Additionally, ctx->in_state_block was a 1-bit flag that was never decremented
+at the end of a `pass` block and was unconditionally zeroed at the end of a
+nested `sampler_state` block before checking whether the sampler_state was
+enclosed in an outer state block.
+
+Track ctx->in_state_block as a nesting depth counter across all state_block
+entry/exit productions (pass, variable_def state_block / state_block_list, and
+sampler_state), and lex `linear`, `point`, and `texture` as NEW_IDENTIFIER
+while ctx->in_state_block is non-zero so both RHS stateblock constants and LHS
+state names parse cleanly without grammar conflicts.
+
+---
+diff --git a/libs/vkd3d/libs/vkd3d-shader/hlsl.h b/libs/vkd3d/libs/vkd3d-shader/hlsl.h
+index d996f63..b8d547c 100644
+--- a/libs/vkd3d/libs/vkd3d-shader/hlsl.h
++++ b/libs/vkd3d/libs/vkd3d-shader/hlsl.h
+@@ -1271,8 +1271,8 @@ struct hlsl_ctx
+      * polluting the user namespace. */
+     const char *internal_func_name;
+ 
+-    /* Whether the parser is inside a state block (effects' metadata) inside a variable declaration. */
+-    uint32_t in_state_block : 1;
++    /* Nesting depth inside state blocks (effects' metadata or sampler_state initializers). */
++    unsigned int in_state_block;
+     /* Whether the numthreads() attribute has been provided in the entry-point function. */
+     uint32_t found_numthreads : 1;
+ 
+diff --git a/libs/vkd3d/libs/vkd3d-shader/hlsl.l b/libs/vkd3d/libs/vkd3d-shader/hlsl.l
+index 85f0d89..ac673a5 100644
+--- a/libs/vkd3d/libs/vkd3d-shader/hlsl.l
++++ b/libs/vkd3d/libs/vkd3d-shader/hlsl.l
+@@ -111,7 +111,15 @@ InputPatch              {return KW_INPUTPATCH;          }
+ LineStream              {return KW_LINESTREAM;          }
+ line                    {return KW_LINE;                }
+ lineadj                 {return KW_LINEADJ;             }
+-linear                  {return KW_LINEAR;              }
++linear                  {
++                            struct hlsl_ctx *ctx = yyget_extra(yyscanner);
++                            if (ctx->in_state_block)
++                            {
++                                yylval->name = hlsl_strdup(ctx, yytext);
++                                return NEW_IDENTIFIER;
++                            }
++                            return KW_LINEAR;
++                        }
+ matrix                  {return KW_MATRIX;              }
+ namespace               {return KW_NAMESPACE;           }
+ nointerpolation         {return KW_NOINTERPOLATION;     }
+@@ -124,7 +132,15 @@ pass                    {return KW_PASS;                }
+ PixelShader             {return KW_PIXELSHADER;         }
+ PointStream             {return KW_POINTSTREAM;         }
+ pixelshader             {return KW_PIXELSHADER;         }
+-point                   {return KW_POINT;               }
++point                   {
++                            struct hlsl_ctx *ctx = yyget_extra(yyscanner);
++                            if (ctx->in_state_block)
++                            {
++                                yylval->name = hlsl_strdup(ctx, yytext);
++                                return NEW_IDENTIFIER;
++                            }
++                            return KW_POINT;
++                        }
+ RasterizerOrderedBuffer           {return KW_RASTERIZERORDEREDBUFFER;            }
+ RasterizerOrderedStructuredBuffer {return KW_RASTERIZERORDEREDSTRUCTUREDBUFFER;  }
+ RasterizerOrderedTexture1D        {return KW_RASTERIZERORDEREDTEXTURE1D;         }
+@@ -167,7 +183,15 @@ tbuffer                 {return KW_TBUFFER;             }
+ (?i:technique)          {return KW_TECHNIQUE;           }
+ technique10             {return KW_TECHNIQUE10;         }
+ technique11             {return KW_TECHNIQUE11;         }
+-texture                 {return KW_TEXTURE;             }
++texture                 {
++                            struct hlsl_ctx *ctx = yyget_extra(yyscanner);
++                            if (ctx->in_state_block)
++                            {
++                                yylval->name = hlsl_strdup(ctx, yytext);
++                                return NEW_IDENTIFIER;
++                            }
++                            return KW_TEXTURE;
++                        }
+ Texture1D               {return KW_TEXTURE1D;           }
+ texture1D               {return KW_TEXTURE1D;           }
+ Texture1DArray          {return KW_TEXTURE1DARRAY;      }
+diff --git a/libs/vkd3d/libs/vkd3d-shader/hlsl.y b/libs/vkd3d/libs/vkd3d-shader/hlsl.y
+index 8e0d131..a21ed61 100644
+--- a/libs/vkd3d/libs/vkd3d-shader/hlsl.y
++++ b/libs/vkd3d/libs/vkd3d-shader/hlsl.y
+@@ -7375,6 +7375,7 @@ name_opt:
+ pass:
+       KW_PASS name_opt annotations_opt '{' state_block_start state_block '}'
+         {
++            --ctx->in_state_block;
+             add_pass(ctx, $2, $3, $6, &@1);
+         }
+ 
+@@ -8800,7 +8801,7 @@ variable_decl:
+ state_block_start:
+       %empty
+         {
+-            ctx->in_state_block = 1;
++            ++ctx->in_state_block;
+         }
+ 
+ stateblock_lhs_identifier:
+@@ -8957,7 +8958,7 @@ variable_def:
+     | variable_decl '{' state_block_start state_block '}'
+         {
+             $$ = $1;
+-            ctx->in_state_block = 0;
++            --ctx->in_state_block;
+ 
+             if(!(vkd3d_array_reserve((void **)&$$->state_blocks, &$$->state_block_capacity,
+                     $$->state_block_count + 1, sizeof(*$$->state_blocks))))
+@@ -8967,7 +8968,7 @@ variable_def:
+     | variable_decl '{' state_block_start state_block_list '}'
+         {
+             $$ = $1;
+-            ctx->in_state_block = 0;
++            --ctx->in_state_block;
+ 
+             $$->state_blocks = $4->state_blocks;
+             $$->state_block_count = $4->state_block_count;
+@@ -9649,7 +9650,7 @@ primary_expr:
+     | KW_SAMPLER_STATE '{' state_block_start state_block '}'
+         {
+             struct hlsl_ir_node *sampler_state;
+-            ctx->in_state_block = 0;
++            --ctx->in_state_block;
+ 
+             if (!ctx->in_state_block && ctx->cur_scope != ctx->globals)
+                 hlsl_error(ctx, &@1, VKD3D_SHADER_ERROR_HLSL_MISPLACED_SAMPLER_STATE,

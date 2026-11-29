@@ -1,0 +1,65 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: tell the ARM64EC emulator about executable non-image section views
+
+  On ARM64EC, NtMapViewOfSection notifies the emulator only for image
+  sections (pNotifyMapViewOfSection, loader maps only).  FEX learns that
+  guest memory is executable solely through its alloc/protect/map
+  notifications, so a view of a non-image section mapped PAGE_EXECUTE_*
+  never enters its executable ranges.  The first x64 instruction there
+  raises c0000005 with ExceptionInformation[0] = 8 (execute) and FEX logs
+  "NoExec instruction in entry block".
+
+  Overwatch (2357570): Overwatch_loader.dll's DllMain creates a
+  pagefile-backed section, maps it PAGE_EXECUTE_READ at 0x405970000 and
+  PAGE_READWRITE at 0x405a70000, writes code through the RW view and
+  calls 0x4059734cb through the RX view.  The call faults, the loader
+  fails to initialise, and Overwatch.exe exits c0000005 about 2 s after
+  start.
+
+  For a non-image view whose protection has an execute bit, send the
+  same NotifyMemoryProtect pair NtProtectVirtualMemory sends.  Image
+  views and non-executable views are unchanged, and a non-executable
+  view outside the loader still returns before NtQuerySection, so no
+  server call is added to ordinary file mappings; unmapping already
+  notifies FEX for every view.
+
+  Known limit: code rewritten through a second, writable alias of the
+  section is not seen by FEX's write tracking; it is retranslated only
+  after FlushInstructionCache on the executable address (as ARM64
+  Windows requires) or an unmap.
+
+  Reproducer: Support/Repro/core0229/av2/secexec.exe
+  (T1 T2 T3 fail -> pass on a scratch core0229 runtime).
+
+---
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1018,9 +1018,25 @@
+     SECTION_IMAGE_INFORMATION info;
+     NTSTATUS status;
+ 
+-    if (!pNotifyMapViewOfSection) return;
+-    if (!NtCurrentTeb()->Tib.ArbitraryUserPointer) return;
+-    if (NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL )) return;
++    BOOL exec = (protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
++                            PAGE_EXECUTE_WRITECOPY)) != 0;
++    BOOL loader_map = pNotifyMapViewOfSection && NtCurrentTeb()->Tib.ArbitraryUserPointer;
++
++    if (!loader_map && !(exec && pNotifyMemoryProtect)) return;
++    if (NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL ))
++    {
++        /* Not an image: the emulator only learns a view is executable through a protection
++         * notification.  Without one, code mapped PAGE_EXECUTE_* through a section view
++         * (a code buffer written via a second, writable view of the same section) is not
++         * in FEX's executable ranges and faults as NoExec on its first instruction. */
++        if (exec && pNotifyMemoryProtect)
++        {
++            pNotifyMemoryProtect( addr, size, protect, FALSE, 0 );
++            pNotifyMemoryProtect( addr, size, protect, TRUE, STATUS_SUCCESS );
++        }
++        return;
++    }
++    if (!loader_map) return;
+     status = pNotifyMapViewOfSection( NULL, addr, NULL, size, alloc, protect );
+     if (NT_SUCCESS(status)) return;
+     NtUnmapViewOfSection( GetCurrentProcess(), addr );

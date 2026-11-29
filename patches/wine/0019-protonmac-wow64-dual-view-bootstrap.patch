@@ -1,0 +1,585 @@
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index d0ccef0274481982d0cffd474fbcbade71164f0b..993ff4866ed1b9b2da951a2f7e69bf923ce5208a 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -80,6 +80,7 @@ void *__wine_syscall_dispatcher = NULL;
+ unixlib_handle_t __wine_unixlib_handle = 0;
+ void *__wine_protonmac_shadow_address_provider_v1 = NULL;
+ void *__wine_protonmac_wow64_shadow_address_provider_v1 = NULL;
++void *__wine_protonmac_wow64_bootstrap_descriptor_v1 = NULL;
+ BOOL __wine_protonmac_shadow_required_v1 = FALSE;
+ 
+ /* windows directory */
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index 486771f43a3c67a9f221ae5bc5026a58dcceadcd..6e08b7b6d531fba38f414f865f07bada6b02974b 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1771,6 +1771,7 @@
+ @ extern __wine_protonmac_kuser_shared_data_v1 user_shared_data
+ @ extern -private -arch=arm64ec __wine_protonmac_shadow_address_provider_v1
+ @ extern -private __wine_protonmac_wow64_shadow_address_provider_v1
++@ extern -private __wine_protonmac_wow64_bootstrap_descriptor_v1
+ @ extern -private __wine_protonmac_shadow_required_v1
+ 
+ # Debugging
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+index 7c2993afe9e92ca1559b434285ceb70c32e321b4..38de0d32b9e5e081e8548d567bd1368e592a03b1 100644
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -163,6 +163,7 @@ extern void heap_thread_detach(void);
+ #ifdef __arm64ec__
+ 
+ extern void *__wine_protonmac_shadow_address_provider_v1;
++extern void *__wine_protonmac_wow64_bootstrap_descriptor_v1;
+ extern NTSTATUS arm64ec_process_init( HMODULE module );
+ extern NTSTATUS arm64ec_thread_init(void);
+ extern NTSTATUS arm64ec_thread_term( HANDLE handle, LONG exit_code );
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 5238f629db1c75fb66f3c320f6ce1c77ecc22db1..eb7c6233f9c9e45485d899736e2b5c0b30b8899a 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1605,14 +1605,19 @@ static void load_ntdll_functions( HMODULE module )
+             module, exports, "__wine_protonmac_shadow_required_v1" );
+         void **wow64_provider = (void *)find_named_export(
+             module, exports, "__wine_protonmac_wow64_shadow_address_provider_v1" );
++        void **wow64_bootstrap = (void *)find_named_export(
++            module, exports, "__wine_protonmac_wow64_bootstrap_descriptor_v1" );
+         void **kuser = (void *)find_named_export( module, exports,
+                                                   "__wine_protonmac_kuser_shared_data_v1" );
+ 
+-        if (!kuser || !shadow_required || !wow64_provider)
++        if (!kuser || !shadow_required || !wow64_provider || !wow64_bootstrap)
+             fatal_error( "ntdll is missing a ProtonMac shadow bootstrap export\n" );
+         *kuser = user_shared_data;
+         *shadow_required = TRUE;
+         *wow64_provider = (void *)protonmac_get_wow64_shadow_address_provider_v1();
++        *wow64_bootstrap = (void *)protonmac_get_wow64_bootstrap_descriptor_v1();
++        if (!*wow64_provider || !*wow64_bootstrap)
++            fatal_error( "ProtonMac WoW64 bootstrap storage is unavailable\n" );
+         if (is_arm64ec())
+         {
+             void **provider = (void *)find_named_export(
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index e427032aa96673a926c137e81668745a97b183ed..b60b279310c949e96b4ffe4b02421fc7a2652865 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -225,11 +225,12 @@ extern ULONG process_cookie;
+ 
+ extern const void *protonmac_get_shadow_address_provider_v1(void);
+ extern const void *protonmac_get_wow64_shadow_address_provider_v1(void);
++extern const void *protonmac_get_wow64_bootstrap_descriptor_v1(void);
+ extern NTSTATUS virtual_protonmac_alloc_low_shadow( SIZE_T *size, ULONG protect,
+                                                     ULONG_PTR limit_high, ULONG_PTR *guest_base );
+ extern NTSTATUS virtual_protonmac_copy_to_low_shadow( ULONG_PTR guest_base, const void *src, SIZE_T size );
+ extern ULONG_PTR virtual_protonmac_get_wow64_image_guest_base( const void *host_base );
+-extern NTSTATUS virtual_protonmac_finalize_wow64_images(void);
++extern NTSTATUS virtual_protonmac_finalize_wow64_images( TEB *teb );
+ extern NTSTATUS virtual_protonmac_complete_wow64_bootstrap( TEB *teb );
+ extern ULONG_PTR virtual_protonmac_get_wow64_peb_guest(void);
+ extern BOOL virtual_protonmac_defer_wow64_apiset(void);
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 7a3c897775e024cdfd34f51a5752791c424859da..963aff7187ea7ddf48a385a699ee9ec5b8b2bd89 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -88,6 +88,7 @@
+ #include "ddk/wdm.h"
+ #include "wine/list.h"
+ #include "wine/protonmac_shadow_address_v1.h"
++#include "wine/protonmac_wow64_bootstrap_v1.h"
+ #include "wine/rbtree.h"
+ #include "unix_private.h"
+ #include "wine/debug.h"
+@@ -248,6 +249,7 @@ static uintptr_t protonmac_shadow_aperture_base;
+ static uintptr_t protonmac_shadow_kuser_host;
+ static PMShadowProviderV1 protonmac_shadow_provider;
+ static PMShadowProviderV1 protonmac_wow64_shadow_provider;
++static PMWOW64BootstrapDescriptorV1 protonmac_wow64_bootstrap_descriptor;
+ /* Read-only cache for the pre-existing low NtQueryVirtualMemory shim.  The
+  * guest-keyed object catalog remains the ownership and provider authority. */
+ static ULONG_PTR protonmac_wow64_params_guest;
+@@ -318,6 +320,8 @@ static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_reverse_host(
+ static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_validate_native_pointer(
+     void *opaque, uintptr_t pointer, uint64_t size, uint32_t boundary );
+ static uint64_t PM_SHADOW_CALL_V1 protonmac_wow64_shadow_generation( void *opaque );
++static BOOL protonmac_wow64_shadow_catalog_ready_locked(void);
++static NTSTATUS protonmac_wow64_prepare_bootstrap_descriptor_locked( TEB *teb );
+ 
+ /* TEB allocation blocks */
+ static void *teb_block;
+@@ -1081,6 +1085,15 @@ const void *protonmac_get_wow64_shadow_address_provider_v1(void)
+     return &protonmac_wow64_shadow_provider;
+ }
+ 
++/* The pointer itself is stable from ntdll load onward.  struct_size remains
++ * zero until the canonical catalog, dual views and all descriptor invariants
++ * have been published atomically under virtual_mutex. */
++const void *protonmac_get_wow64_bootstrap_descriptor_v1(void)
++{
++    if (!protonmac_shadow_enabled || !protonmac_shadow_published) return NULL;
++    return &protonmac_wow64_bootstrap_descriptor;
++}
++
+ static BOOL protonmac_wow64_ranges_overlap( ULONG_PTR first, SIZE_T first_size,
+                                              ULONG_PTR second, SIZE_T second_size )
+ {
+@@ -1589,6 +1602,8 @@ static NTSTATUS protonmac_wow64_poison_shadow_catalog_locked(void)
+     protonmac_wow64_shadow_images_finalized = FALSE;
+     protonmac_wow64_shadow_catalog_poisoned = TRUE;
+     protonmac_wow64_bootstrap_generation = 0;
++    memset( &protonmac_wow64_bootstrap_descriptor, 0,
++            sizeof(protonmac_wow64_bootstrap_descriptor) );
+     for (i = 0; i < owned_view_count; ++i) delete_view( owned_views[i] );
+     return status;
+ }
+@@ -3933,7 +3948,7 @@ static NTSTATUS protonmac_wow64_register_shadow_image_locked( struct file_view *
+     return STATUS_SUCCESS;
+ }
+ 
+-NTSTATUS virtual_protonmac_finalize_wow64_images(void)
++NTSTATUS virtual_protonmac_finalize_wow64_images( TEB *teb )
+ {
+     struct protonmac_wow64_shadow_object *object;
+     sigset_t sigset;
+@@ -4040,6 +4055,8 @@ NTSTATUS virtual_protonmac_finalize_wow64_images(void)
+         for (i = 0; !status && i < protonmac_wow64_shadow_object_count; ++i)
+             status = protonmac_wow64_protect_object_locked(
+                 &protonmac_wow64_shadow_objects[i] );
++        if (!status)
++            status = protonmac_wow64_prepare_bootstrap_descriptor_locked( teb );
+         if (!status)
+         {
+             protonmac_wow64_bootstrap_generation = PROTONMAC_SHADOW_GENERATION;
+@@ -4047,6 +4064,8 @@ NTSTATUS virtual_protonmac_finalize_wow64_images(void)
+                 protonmac_wow64_shadow_images[i].generation =
+                     protonmac_wow64_bootstrap_generation;
+             protonmac_wow64_shadow_images_finalized = TRUE;
++            __atomic_store_n( &protonmac_wow64_bootstrap_descriptor.catalog_generation,
++                              protonmac_wow64_bootstrap_generation, __ATOMIC_RELEASE );
+             TRACE_(module)( "finalized %u ProtonMac PE32 images and %u guest-keyed bootstrap objects at generation %llu\n",
+                             protonmac_wow64_shadow_image_count,
+                             protonmac_wow64_shadow_object_count,
+@@ -4161,7 +4180,7 @@ NTSTATUS virtual_protonmac_complete_wow64_bootstrap( TEB *teb )
+     }
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     if (status) return status;
+-    return virtual_protonmac_finalize_wow64_images();
++    return virtual_protonmac_finalize_wow64_images( teb );
+ #else
+     if (!protonmac_shadow_enabled) return STATUS_NOT_SUPPORTED;
+     return STATUS_INVALID_DEVICE_STATE;
+@@ -4170,13 +4189,26 @@ NTSTATUS virtual_protonmac_complete_wow64_bootstrap( TEB *teb )
+ 
+ static BOOL protonmac_wow64_shadow_catalog_ready_locked(void)
+ {
++    const uint32_t expected_flags = PM_WOW64_BOOTSTRAP_INITIAL_THREAD_ONLY_V1 |
++                                    PM_WOW64_BOOTSTRAP_DUAL_VIEW_CANONICAL_V1 |
++                                    PM_WOW64_BOOTSTRAP_WOW64INFO_NATIVE_ONLY_V1;
++    uint64_t descriptor_generation;
+     unsigned int i;
+ 
++    descriptor_generation = __atomic_load_n(
++        &protonmac_wow64_bootstrap_descriptor.catalog_generation,
++        __ATOMIC_ACQUIRE );
+     if (!protonmac_shadow_enabled || !protonmac_shadow_published ||
+         protonmac_wow64_shadow_catalog_poisoned ||
+         !protonmac_wow64_shadow_images_finalized ||
+         !protonmac_wow64_bootstrap_prerequisites_locked() ||
+-        !protonmac_wow64_bootstrap_generation)
++        !protonmac_wow64_bootstrap_generation ||
++        descriptor_generation != protonmac_wow64_bootstrap_generation ||
++        protonmac_wow64_bootstrap_descriptor.struct_size !=
++            sizeof(protonmac_wow64_bootstrap_descriptor) ||
++        protonmac_wow64_bootstrap_descriptor.abi_version !=
++            PM_WOW64_BOOTSTRAP_ABI_VERSION_V1 ||
++        protonmac_wow64_bootstrap_descriptor.flags != expected_flags)
+         return FALSE;
+     if (protonmac_wow64_bootstrap_generation & 1) return FALSE;
+     for (i = 0; i < protonmac_wow64_shadow_image_count; ++i)
+@@ -4194,6 +4226,140 @@ static BOOL protonmac_wow64_shadow_catalog_ready_locked(void)
+     return TRUE;
+ }
+ 
++/* Prepare the one initial-thread dual-view descriptor only after the complete
++ * Wine0018 catalog has been copied and protected, but before its stable even
++ * generation is published.  The canonical
++ * sparse copies become the byte authority for PEB32/TEB32; copying exactly
++ * those structure sizes back to Wine's high views deliberately stops before
++ * the native-only WOW64INFO immediately following PEB32. */
++static NTSTATUS protonmac_wow64_prepare_bootstrap_descriptor_locked( TEB *teb )
++{
++#ifdef _WIN64
++    const uint32_t expected_flags = PM_WOW64_BOOTSTRAP_INITIAL_THREAD_ONLY_V1 |
++                                    PM_WOW64_BOOTSTRAP_DUAL_VIEW_CANONICAL_V1 |
++                                    PM_WOW64_BOOTSTRAP_WOW64INFO_NATIVE_ONLY_V1;
++    struct protonmac_wow64_shadow_object *peb_block, *teb_block;
++    struct protonmac_wow64_shadow_image *main_image;
++    PMWOW64BootstrapDescriptorV1 descriptor = { 0 };
++    ULONG_PTR guest_peb32, guest_teb32;
++    uintptr_t expected_peb_host, expected_teb_host;
++    PEB32 *guest_peb32_host;
++    TEB32 *guest_teb32_host, *native_teb32;
++    WOW64INFO *native_wow64_information;
++    BYTE preserved_wow64_information[sizeof(WOW64INFO)];
++    NTSTATUS status = STATUS_SUCCESS;
++
++    if (!protonmac_shadow_enabled || !protonmac_shadow_published ||
++        protonmac_wow64_shadow_catalog_poisoned ||
++        protonmac_wow64_shadow_images_finalized ||
++        protonmac_wow64_bootstrap_generation ||
++        protonmac_wow64_bootstrap_descriptor.struct_size ||
++        !protonmac_wow64_bootstrap_prerequisites_locked() ||
++        !teb || !peb || !wow_peb ||
++        protonmac_wow64_bootstrap_descriptor.catalog_generation ||
++        !(native_teb32 = get_wow_teb( teb )) ||
++        native_teb32 != (TEB32 *)((char *)teb + teb_offset) ||
++        wow_peb != (PEB32 *)((char *)peb + PM_SHADOW_GUEST_PAGE_SIZE_V1) ||
++        (uintptr_t)teb < PROTONMAC_HOST_ALLOCATION_FLOOR ||
++        (uintptr_t)native_teb32 < PROTONMAC_HOST_ALLOCATION_FLOOR ||
++        (uintptr_t)wow_peb < PROTONMAC_HOST_ALLOCATION_FLOOR ||
++        !protonmac_wow64_source_is_readable_locked( wow_peb, sizeof(*wow_peb) ) ||
++        !protonmac_wow64_source_is_readable_locked( wow_peb + 1,
++                                                     sizeof(WOW64INFO) ) ||
++        !protonmac_wow64_source_is_readable_locked( native_teb32,
++                                                     sizeof(*native_teb32) ))
++    {
++        status = STATUS_INVALID_DEVICE_STATE;
++        goto done;
++    }
++
++    peb_block = protonmac_wow64_find_object_kind_locked(
++        PROTONMAC_WOW64_SHADOW_OBJECT_PEB32_BLOCK );
++    teb_block = protonmac_wow64_find_object_kind_locked(
++        PROTONMAC_WOW64_SHADOW_OBJECT_TEB32_BLOCK );
++    main_image = protonmac_wow64_find_host_image_locked( peb->ImageBaseAddress );
++    if (!peb_block || !teb_block || !main_image ||
++        peb_block->size != PROTONMAC_WOW64_BOOTSTRAP_BLOCK_SIZE ||
++        teb_block->size != PROTONMAC_WOW64_BOOTSTRAP_BLOCK_SIZE ||
++        peb_block->guest_base > UINT32_MAX - PM_SHADOW_GUEST_PAGE_SIZE_V1 ||
++        teb_block->guest_base > UINT32_MAX - teb_offset ||
++        !main_image->guest_base || main_image->guest_base > UINT32_MAX ||
++        main_image->generation)
++    {
++        status = STATUS_INVALID_DEVICE_STATE;
++        goto done;
++    }
++
++    guest_peb32 = peb_block->guest_base + PM_SHADOW_GUEST_PAGE_SIZE_V1;
++    guest_teb32 = teb_block->guest_base + teb_offset;
++    guest_peb32_host = protonmac_wow64_guest_span_locked(
++        guest_peb32, sizeof(*guest_peb32_host) );
++    guest_teb32_host = protonmac_wow64_guest_span_locked(
++        guest_teb32, sizeof(*guest_teb32_host) );
++    expected_peb_host = protonmac_shadow_aperture_base +
++                        ((guest_peb32 >> 12) << 14) +
++                        (guest_peb32 & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1));
++    expected_teb_host = protonmac_shadow_aperture_base +
++                        ((guest_teb32 >> 12) << 14) +
++                        (guest_teb32 & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1));
++    if (!guest_peb32_host || !guest_teb32_host ||
++        (uintptr_t)guest_peb32_host != expected_peb_host ||
++        (uintptr_t)guest_teb32_host != expected_teb_host ||
++        guest_peb32 >= PM_SHADOW_IDENTITY_FLOOR_V1 ||
++        guest_teb32 >= PM_SHADOW_IDENTITY_FLOOR_V1 ||
++        (uintptr_t)(wow_peb + 1) < PROTONMAC_HOST_ALLOCATION_FLOOR ||
++        HandleToULong( teb->ClientId.UniqueProcess ) !=
++            guest_teb32_host->ClientId.UniqueProcess ||
++        HandleToULong( teb->ClientId.UniqueThread ) !=
++            guest_teb32_host->ClientId.UniqueThread)
++    {
++        status = STATUS_INVALID_DEVICE_STATE;
++        goto done;
++    }
++
++    native_wow64_information = (WOW64INFO *)(wow_peb + 1);
++    memcpy( preserved_wow64_information, native_wow64_information,
++            sizeof(preserved_wow64_information) );
++    memcpy( wow_peb, guest_peb32_host, sizeof(*wow_peb) );
++    memcpy( native_teb32, guest_teb32_host, sizeof(*native_teb32) );
++    if (memcmp( wow_peb, guest_peb32_host, sizeof(*wow_peb) ) ||
++        memcmp( native_teb32, guest_teb32_host, sizeof(*native_teb32) ) ||
++        memcmp( native_wow64_information, preserved_wow64_information,
++                sizeof(preserved_wow64_information) ))
++    {
++        status = STATUS_INVALID_DEVICE_STATE;
++        goto done;
++    }
++
++    descriptor.struct_size = sizeof(descriptor);
++    descriptor.abi_version = PM_WOW64_BOOTSTRAP_ABI_VERSION_V1;
++    descriptor.flags = expected_flags;
++    descriptor.native_peb32 = (uintptr_t)wow_peb;
++    descriptor.guest_peb32 = guest_peb32;
++    descriptor.guest_peb32_host = (uintptr_t)guest_peb32_host;
++    descriptor.native_wow64_information = (uintptr_t)native_wow64_information;
++    descriptor.native_teb64 = (uintptr_t)teb;
++    descriptor.native_teb32 = (uintptr_t)native_teb32;
++    descriptor.guest_teb32 = guest_teb32;
++    descriptor.guest_teb32_host = (uintptr_t)guest_teb32_host;
++    descriptor.guest_main_image = main_image->guest_base;
++    descriptor.process_id = HandleToULong( teb->ClientId.UniqueProcess );
++    descriptor.thread_id = HandleToULong( teb->ClientId.UniqueThread );
++    descriptor.peb32_size = sizeof(*wow_peb);
++    descriptor.teb32_size = sizeof(*native_teb32);
++    protonmac_wow64_bootstrap_descriptor = descriptor;
++    TRACE_(module)( "prepared ProtonMac initial WoW64 dual views: native PEB32 %p, guest %#lx (host %p), native TEB32 %p, guest %#lx (host %p)\n",
++                    wow_peb, (unsigned long)guest_peb32, guest_peb32_host,
++                    native_teb32, (unsigned long)guest_teb32, guest_teb32_host );
++
++done:
++    return status;
++#else
++    if (!protonmac_shadow_enabled) return STATUS_NOT_SUPPORTED;
++    return STATUS_INVALID_DEVICE_STATE;
++#endif
++}
++
+ ULONG_PTR virtual_protonmac_get_wow64_peb_guest(void)
+ {
+     struct protonmac_wow64_shadow_object *object;
+diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
+index 625b0eaff75c76809bb40d421681dadd6d3abb36..17cb76082cc1535e6cd9c76e54f5ffdc7f27fe43 100644
+--- a/dlls/wow64/process.c
++++ b/dlls/wow64/process.c
+@@ -33,6 +33,18 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(wow);
+ 
++static BOOL protonmac_wow64_is_current_initial_thread(void)
++{
++    const PMWOW64BootstrapDescriptorV1 *descriptor =
++        protonmac_wow64_bootstrap_descriptor;
++    TEB *teb = NtCurrentTeb();
++
++    return descriptor &&
++           descriptor->process_id == HandleToULong( teb->ClientId.UniqueProcess ) &&
++           descriptor->thread_id == HandleToULong( teb->ClientId.UniqueThread ) &&
++           descriptor->native_teb64 == (uintptr_t)teb;
++}
++
+ 
+ static BOOL is_process_wow64( HANDLE handle )
+ {
+@@ -574,9 +586,17 @@ NTSTATUS WINAPI wow64_NtQueryInformationProcess( UINT *args )
+             PROCESS_BASIC_INFORMATION info;
+             PROCESS_BASIC_INFORMATION32 *info32 = ptr;
+ 
++            if (protonmac_wow64_bootstrap_descriptor &&
++                (handle != GetCurrentProcess() ||
++                 !protonmac_wow64_is_current_initial_thread()))
++                return STATUS_NOT_SUPPORTED;
++
+             if (!(status = NtQueryInformationProcess( handle, class, &info, sizeof(info), NULL )))
+             {
+-                if (is_process_wow64( handle ))
++                if (protonmac_wow64_bootstrap_descriptor)
++                    info32->PebBaseAddress =
++                        (ULONG)protonmac_wow64_bootstrap_descriptor->guest_peb32;
++                else if (is_process_wow64( handle ))
+                     info32->PebBaseAddress = PtrToUlong( info.PebBaseAddress ) + 0x1000;
+                 else
+                     info32->PebBaseAddress = 0;
+@@ -643,9 +663,32 @@ NTSTATUS WINAPI wow64_NtQueryInformationProcess( UINT *args )
+         if (retlen) *retlen = sizeof(VM_COUNTERS_EX32);
+         return STATUS_INFO_LENGTH_MISMATCH;
+ 
++    case ProcessWow64Information:  /* ULONG_PTR */
++        if (retlen) *(volatile ULONG *)retlen |= 0;
++        if (len != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
++        if (protonmac_wow64_bootstrap_descriptor)
++        {
++            if (handle != GetCurrentProcess() ||
++                !protonmac_wow64_is_current_initial_thread())
++                return STATUS_NOT_SUPPORTED;
++            *(ULONG *)ptr = (ULONG)protonmac_wow64_bootstrap_descriptor->guest_peb32;
++            if (retlen) *retlen = sizeof(ULONG);
++            return STATUS_SUCCESS;
++        }
++        else
++        {
++            ULONG_PTR data;
++
++            if (!(status = NtQueryInformationProcess( handle, class, &data, sizeof(data), NULL )))
++            {
++                *(ULONG *)ptr = data;
++                if (retlen) *retlen = sizeof(ULONG);
++            }
++            return status;
++        }
++
+     case ProcessDebugPort:  /* ULONG_PTR */
+     case ProcessAffinityMask:  /* ULONG_PTR */
+-    case ProcessWow64Information:  /* ULONG_PTR */
+     case ProcessDebugObjectHandle:  /* HANDLE */
+         if (retlen) *(volatile ULONG *)retlen |= 0;
+         if (len == sizeof(ULONG))
+@@ -727,12 +770,21 @@ NTSTATUS WINAPI wow64_NtQueryInformationThread( UINT *args )
+         THREAD_BASIC_INFORMATION32 info32;
+         THREAD_BASIC_INFORMATION info;
+ 
++        if (protonmac_wow64_bootstrap_descriptor &&
++            (handle != GetCurrentThread() ||
++             !protonmac_wow64_is_current_initial_thread()))
++            return STATUS_NOT_SUPPORTED;
++
+         status = NtQueryInformationThread( handle, class, &info, sizeof(info), NULL );
+         if (!status)
+         {
+             info32.ExitStatus = info.ExitStatus;
+-            info32.TebBaseAddress = is_process_id_wow64( &info.ClientId ) && info.TebBaseAddress ?
+-                                    PtrToUlong(info.TebBaseAddress) + 0x2000 : 0;
++            if (protonmac_wow64_bootstrap_descriptor)
++                info32.TebBaseAddress =
++                    (ULONG)protonmac_wow64_bootstrap_descriptor->guest_teb32;
++            else
++                info32.TebBaseAddress = is_process_id_wow64( &info.ClientId ) && info.TebBaseAddress ?
++                                        PtrToUlong(info.TebBaseAddress) + 0x2000 : 0;
+             info32.ClientId.UniqueProcess = HandleToULong( info.ClientId.UniqueProcess );
+             info32.ClientId.UniqueThread = HandleToULong( info.ClientId.UniqueThread );
+             info32.AffinityMask = info.AffinityMask;
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+index d5ffc11d4c792d1e919943b0c037ba0eee6545aa..5ffcdf80ba41be0994960cb31aef671502a042f4 100644
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -92,6 +92,7 @@ SYSTEM_DLL_INIT_BLOCK *pLdrSystemDllInitBlock = NULL;
+ 
+ static WOW64INFO *wow64info;
+ static WORD ss32_sel;
++const PMWOW64BootstrapDescriptorV1 *protonmac_wow64_bootstrap_descriptor;
+ 
+ /* cpu backend dll functions */
+ /* the function prototypes most likely differ from Windows */
+@@ -99,6 +100,7 @@ static void *   (WINAPI *pBTCpuGetBopCode)(void);
+ static NTSTATUS (WINAPI *pBTCpuGetContext)(HANDLE,HANDLE,void *,void *);
+ static BOOLEAN  (WINAPI *pBTCpuIsProcessorFeaturePresent)(UINT);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacConfigureShadowAddressProviderV1)(const void *);
++static NTSTATUS (WINAPI *pBTCpuProtonMacConfigureWOW64BootstrapDescriptorV1)(const void *);
+ static void     (WINAPI *pBTCpuProcessInit)(void);
+ static NTSTATUS (WINAPI *pBTCpuSetContext)(HANDLE,HANDLE,void *,void *);
+ static void     (WINAPI *pBTCpuThreadInit)(void);
+@@ -977,6 +979,42 @@ static NTSTATUS create_cross_process_work_list( WOW64INFO *wow64info )
+     return STATUS_SUCCESS;
+ }
+ 
++static BOOL validate_protonmac_wow64_bootstrap_descriptor(
++    const PMWOW64BootstrapDescriptorV1 *descriptor )
++{
++    const uint32_t expected_flags = PM_WOW64_BOOTSTRAP_INITIAL_THREAD_ONLY_V1 |
++                                    PM_WOW64_BOOTSTRAP_DUAL_VIEW_CANONICAL_V1 |
++                                    PM_WOW64_BOOTSTRAP_WOW64INFO_NATIVE_ONLY_V1;
++    uint64_t generation;
++
++    if (!descriptor) return FALSE;
++    generation = __atomic_load_n( &descriptor->catalog_generation, __ATOMIC_ACQUIRE );
++    if (descriptor->struct_size != sizeof(*descriptor) ||
++        descriptor->abi_version != PM_WOW64_BOOTSTRAP_ABI_VERSION_V1 ||
++        descriptor->flags != expected_flags || descriptor->reserved ||
++        !generation || (generation & 1) ||
++        !descriptor->native_peb32 || descriptor->native_peb32 < 0x100000000ull ||
++        !descriptor->guest_peb32 || descriptor->guest_peb32 >= 0x100000000ull ||
++        !descriptor->guest_peb32_host ||
++            descriptor->guest_peb32_host < 0x100000000ull ||
++        descriptor->native_wow64_information !=
++            descriptor->native_peb32 + sizeof(PEB32) ||
++        !descriptor->native_teb64 || descriptor->native_teb64 < 0x100000000ull ||
++        descriptor->native_teb32 != descriptor->native_teb64 + 0x2000 ||
++        !descriptor->guest_teb32 || descriptor->guest_teb32 >= 0x100000000ull ||
++        !descriptor->guest_teb32_host ||
++            descriptor->guest_teb32_host < 0x100000000ull ||
++        !descriptor->guest_main_image || descriptor->guest_main_image >= 0x100000000ull ||
++        descriptor->process_id != HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess ) ||
++        descriptor->thread_id != HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ) ||
++        descriptor->peb32_size != sizeof(PEB32) ||
++        descriptor->teb32_size != sizeof(TEB32) ||
++        descriptor->reserved2[0] || descriptor->reserved2[1] ||
++        __atomic_load_n( &descriptor->catalog_generation, __ATOMIC_ACQUIRE ) != generation)
++        return FALSE;
++    return TRUE;
++}
++
+ 
+ /**********************************************************************
+  *           process_init
+@@ -989,6 +1027,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     SYSTEM_BASIC_INFORMATION info;
+     BOOL *p__wine_protonmac_shadow_required_v1;
+     void **p__wine_protonmac_wow64_shadow_address_provider_v1;
++    void **p__wine_protonmac_wow64_bootstrap_descriptor_v1;
+     ULONG *p__wine_syscall_dispatcher, *p__wine_unix_call_dispatcher;
+     const SYSTEM_SERVICE_TABLE *psdwhwin32;
+     NTSTATUS status;
+@@ -1012,12 +1051,14 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     GET_PTR( LdrSystemDllInitBlock );
+     GET_PTR( __wine_protonmac_shadow_required_v1 );
+     GET_PTR( __wine_protonmac_wow64_shadow_address_provider_v1 );
++    GET_PTR( __wine_protonmac_wow64_bootstrap_descriptor_v1 );
+ 
+     module = load_64bit_module( get_cpu_dll_name() );
+     GET_PTR( BTCpuGetBopCode );
+     GET_PTR( BTCpuGetContext );
+     GET_PTR( BTCpuIsProcessorFeaturePresent );
+     GET_PTR( BTCpuProtonMacConfigureShadowAddressProviderV1 );
++    GET_PTR( BTCpuProtonMacConfigureWOW64BootstrapDescriptorV1 );
+     GET_PTR( BTCpuProcessInit );
+     GET_PTR( BTCpuThreadInit );
+     GET_PTR( BTCpuResetToConsistentState );
+@@ -1045,14 +1086,26 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     {
+         if (!p__wine_protonmac_wow64_shadow_address_provider_v1 ||
+             !*p__wine_protonmac_wow64_shadow_address_provider_v1 ||
+-            !pBTCpuProtonMacConfigureShadowAddressProviderV1)
++            !pBTCpuProtonMacConfigureShadowAddressProviderV1 ||
++            !p__wine_protonmac_wow64_bootstrap_descriptor_v1 ||
++            !validate_protonmac_wow64_bootstrap_descriptor(
++                *p__wine_protonmac_wow64_bootstrap_descriptor_v1 ) ||
++            !pBTCpuProtonMacConfigureWOW64BootstrapDescriptorV1)
+             status = STATUS_NOT_SUPPORTED;
+         else
++        {
+             status = pBTCpuProtonMacConfigureShadowAddressProviderV1(
+                 *p__wine_protonmac_wow64_shadow_address_provider_v1 );
++            if (!status)
++                status = pBTCpuProtonMacConfigureWOW64BootstrapDescriptorV1(
++                    *p__wine_protonmac_wow64_bootstrap_descriptor_v1 );
++            if (!status)
++                protonmac_wow64_bootstrap_descriptor =
++                    *p__wine_protonmac_wow64_bootstrap_descriptor_v1;
++        }
+         if (status)
+         {
+-            ERR( "ProtonMac WoW64 shadow provider handoff failed, status %08lx\n", status );
++            ERR( "ProtonMac WoW64 bootstrap handoff failed, status %08lx\n", status );
+             NtTerminateProcess( GetCurrentProcess(), status );
+             return FALSE;
+         }
+diff --git a/dlls/wow64/wow64_private.h b/dlls/wow64/wow64_private.h
+index 2ac3e51f1f0a84c12b9033470903f1bd8799e932..e215c381b26ce1957fef772bfb945cde26a0ee94 100644
+--- a/dlls/wow64/wow64_private.h
++++ b/dlls/wow64/wow64_private.h
+@@ -23,6 +23,7 @@
+ 
+ #include "../ntdll/ntsyscalls.h"
+ #include "struct32.h"
++#include "wine/protonmac_wow64_bootstrap_v1.h"
+ 
+ #define SYSCALL_ENTRY(id,name,_args) extern NTSTATUS WINAPI wow64_ ## name( UINT *args );
+ ALL_SYSCALLS32
+@@ -38,6 +39,7 @@ extern ULONG_PTR args_alignment;
+ extern ULONG_PTR highest_user_address;
+ extern ULONG_PTR default_zero_bits;
+ extern SYSTEM_DLL_INIT_BLOCK *pLdrSystemDllInitBlock;
++extern const PMWOW64BootstrapDescriptorV1 *protonmac_wow64_bootstrap_descriptor;
+ 
+ extern void     (WINAPI *pBTCpuFlushInstructionCache2)( const void *, SIZE_T );
+ extern void     (WINAPI *pBTCpuFlushInstructionCacheHeavy)( const void *, SIZE_T );
+diff --git a/include/Makefile.in b/include/Makefile.in
+index fca6e976c4d3201dae777b928eda8b63b357b700..501a27fd1f8a2d5b978f2f243a10f470d2fc9bc3 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1136,6 +1136,7 @@ SOURCES = \
+ 	wine/orpc.idl \
+ 	wine/plugplay.idl \
+ 	wine/protonmac_shadow_address_v1.h \
++	wine/protonmac_wow64_bootstrap_v1.h \
+ 	wine/rbtree.h \
+ 	wine/schrpc.idl \
+ 	wine/server.h \

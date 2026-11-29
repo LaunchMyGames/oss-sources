@@ -1,0 +1,853 @@
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index f14c45d..c739548 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -1614,6 +1614,11 @@ static NTSTATUS alloc_thread_tls(void)
+     void **pointers;
+     UINT i, size;
+ 
++    /* ARM64EC loads and initializes its emulator before the normal loader
++       attach pass.  Keep the early TLS vector: alloc_tls_slot() has already
++       populated it for every module loaded since it was created. */
++    if (NtCurrentTeb()->ThreadLocalStoragePointer) return STATUS_SUCCESS;
++
+     if (!(pointers = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY,
+                                       tls_module_count * sizeof(*pointers) )))
+         return STATUS_NO_MEMORY;
+@@ -2145,32 +2150,79 @@ static void set_security_cookie( ULONG_PTR *cookie )
+ }
+ 
+ 
++#ifdef __arm64ec__
++static BOOL arm64ec_load_config_pointer_valid( void *module, SIZE_T image_size,
++                                                ULONG_PTR pointer, SIZE_T size )
++{
++    SIZE_T offset;
++
++    if (pointer < (ULONG_PTR)module) return FALSE;
++    offset = pointer - (ULONG_PTR)module;
++    return offset <= image_size && size <= image_size - offset;
++}
++
++static NTSTATUS update_arm64ec_module_metadata( void *module, IMAGE_NT_HEADERS *nt )
++{
++    IMAGE_LOAD_CONFIG_DIRECTORY *cfg;
++    SIZE_T image_size;
++    ULONG size;
++
++    if (!module || !nt) return STATUS_INVALID_IMAGE_FORMAT;
++    image_size = nt->OptionalHeader.SizeOfImage;
++    cfg = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, &size );
++    if (!cfg) return STATUS_SUCCESS;
++    if (!arm64ec_load_config_pointer_valid( module, image_size, (ULONG_PTR)cfg,
++                                             sizeof(cfg->Size) ))
++        return STATUS_INVALID_IMAGE_FORMAT;
++    size = min( size, cfg->Size );
++    if (size < offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, CHPEMetadataPointer ) +
++               sizeof(cfg->CHPEMetadataPointer) || !cfg->CHPEMetadataPointer)
++        return STATUS_SUCCESS;
++    if ((cfg->CHPEMetadataPointer & (sizeof(ULONG) - 1)) ||
++        !arm64ec_load_config_pointer_valid( module, image_size, cfg->CHPEMetadataPointer,
++                                             sizeof(IMAGE_ARM64EC_METADATA) ))
++        return STATUS_INVALID_IMAGE_FORMAT;
++    return arm64ec_update_hybrid_metadata( module, nt, (void *)cfg->CHPEMetadataPointer );
++}
++#endif
++
+ /***********************************************************************
+  *           update_load_config
+  */
+-static void update_load_config( void *module )
++static NTSTATUS update_load_config( void *module )
+ {
+     IMAGE_NT_HEADERS *nt = RtlImageNtHeader( module );
+     IMAGE_LOAD_CONFIG_DIRECTORY *cfg;
++    NTSTATUS status = STATUS_SUCCESS;
+     ULONG size;
+ 
++    if (!nt) return STATUS_INVALID_IMAGE_FORMAT;
+     cfg = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, &size );
+-    if (!cfg) return;
++    if (!cfg) return STATUS_SUCCESS;
++#ifdef __arm64ec__
++    if (!arm64ec_load_config_pointer_valid( module, nt->OptionalHeader.SizeOfImage,
++                                             (ULONG_PTR)cfg, sizeof(cfg->Size) ))
++        return STATUS_INVALID_IMAGE_FORMAT;
++#endif
+     size = min( size, cfg->Size );
+-    if (size > offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, SecurityCookie ) &&
+-        cfg->SecurityCookie > (ULONG_PTR)module &&
+-        cfg->SecurityCookie < (ULONG_PTR)module + nt->OptionalHeader.SizeOfImage)
++    if (size >= offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, SecurityCookie ) +
++                sizeof(cfg->SecurityCookie) && cfg->SecurityCookie)
+     {
++#ifdef __arm64ec__
++        if (!arm64ec_load_config_pointer_valid( module, nt->OptionalHeader.SizeOfImage,
++                                                 cfg->SecurityCookie, sizeof(ULONG_PTR) ))
++            return STATUS_INVALID_IMAGE_FORMAT;
++#else
++        if (cfg->SecurityCookie <= (ULONG_PTR)module ||
++            cfg->SecurityCookie >= (ULONG_PTR)module + nt->OptionalHeader.SizeOfImage)
++            return STATUS_INVALID_IMAGE_FORMAT;
++#endif
+         set_security_cookie( (ULONG_PTR *)cfg->SecurityCookie );
+     }
+ #ifdef __arm64ec__
+-    if (size > offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, CHPEMetadataPointer ) &&
+-        cfg->CHPEMetadataPointer > (ULONG_PTR)module &&
+-        cfg->CHPEMetadataPointer < (ULONG_PTR)module + nt->OptionalHeader.SizeOfImage)
+-    {
+-        arm64ec_update_hybrid_metadata( module, nt, (void *)cfg->CHPEMetadataPointer );
+-    }
++    status = update_arm64ec_module_metadata( module, nt );
+ #endif
++    return status;
+ }
+ 
+ 
+@@ -2280,6 +2332,7 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name,
+ 
+     map_size = (nt->OptionalHeader.SizeOfImage + page_size - 1) & ~(page_size - 1);
+     if ((status = perform_relocations( *module, nt, map_size ))) return status;
++    if ((status = update_load_config( *module ))) return status;
+ 
+     is_builtin = ((char *)nt - signature >= sizeof(builtin_signature) &&
+                   !memcmp( signature, builtin_signature, sizeof(builtin_signature) ));
+@@ -2294,8 +2347,6 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name,
+     if (redirected) wm->ldr.Flags |= LDR_REDIRECTED;
+     wm->system = system;
+ 
+-    update_load_config( *module );
+-
+     /* fixup imports */
+ 
+     if (!(flags & LDR_DONT_RESOLVE_REFS) &&
+@@ -3953,6 +4004,9 @@ void WINAPI LdrShutdownThread(void)
+     WINE_MODREF *wm;
+     UINT i;
+     void **pointers;
++#ifdef __arm64ec__
++    NTSTATUS status;
++#endif
+ 
+     TRACE("()\n");
+ 
+@@ -3983,6 +4037,18 @@ void WINAPI LdrShutdownThread(void)
+         if (wm->ldr.TlsIndex == -1) call_tls_callbacks( wm->ldr.DllBase, DLL_THREAD_DETACH );
+     }
+ 
++#ifdef __arm64ec__
++    /* FEX's allocator teardown uses its static PE TLS.  Run it after all x64
++       DLL/TLS detach callbacks, while the Wine TLS vector is still alive.
++       arm64ec_thread_term() clears its per-thread sentinel so the later
++       NtTerminateThread wrapper cannot enter FEX a second time. */
++    if ((status = arm64ec_thread_term( GetCurrentThread(), 0 )))
++    {
++        ERR( "ARM64EC emulator thread teardown failed, status %lx\n", status );
++        for (;;) NtTerminateProcess( GetCurrentProcess(), status );
++    }
++#endif
++
+     RtlAcquirePebLock();
+     if ((pointers = NtCurrentTeb()->ThreadLocalStoragePointer))
+     {
+@@ -4271,6 +4337,273 @@ static void open_known_dll_ntdir(void)
+ 
+ #ifdef __arm64ec__
+ 
++struct arm64ec_aux_iat_patch
++{
++    ULONG_PTR *slot;
++    ULONG_PTR value;
++};
++
++static BOOL arm64ec_image_pointer_valid( const void *module, SIZE_T image_size,
++                                         ULONG_PTR pointer, SIZE_T size )
++{
++    ULONG_PTR base = (ULONG_PTR)module;
++    SIZE_T offset;
++
++    if (pointer < base) return FALSE;
++    offset = pointer - base;
++    return offset <= image_size && size <= image_size - offset;
++}
++
++static BOOL arm64ec_image_rva_offset_valid( SIZE_T image_size, ULONG rva,
++                                            SIZE_T offset, SIZE_T size )
++{
++    if (!rva || rva >= image_size || offset > image_size - rva) return FALSE;
++    return size <= image_size - rva - offset;
++}
++
++static BOOL arm64ec_ranges_overlap( ULONG_PTR first, ULONG_PTR second, SIZE_T size )
++{
++    return first < second + size && second < first + size;
++}
++
++static const IMAGE_ARM64EC_METADATA *get_validated_arm64ec_metadata( void *module,
++                                                                     IMAGE_NT_HEADERS *nt )
++{
++    const SIZE_T metadata_size = offsetof( IMAGE_ARM64EC_METADATA, AuxiliaryIATCopy ) +
++                                 sizeof(((IMAGE_ARM64EC_METADATA *)0)->AuxiliaryIATCopy);
++    const IMAGE_ARM64EC_METADATA *metadata;
++    IMAGE_LOAD_CONFIG_DIRECTORY *cfg;
++    ULONG size;
++
++    cfg = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, &size );
++    if (!cfg) return NULL;
++    if (!arm64ec_image_pointer_valid( module, nt->OptionalHeader.SizeOfImage,
++                                      (ULONG_PTR)cfg, sizeof(cfg->Size) ))
++        return NULL;
++    size = min( size, cfg->Size );
++    if (size < offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, CHPEMetadataPointer ) +
++               sizeof(cfg->CHPEMetadataPointer))
++        return NULL;
++    if (!arm64ec_image_pointer_valid( module, nt->OptionalHeader.SizeOfImage,
++                                      cfg->CHPEMetadataPointer, metadata_size ))
++        return NULL;
++    if (cfg->CHPEMetadataPointer & (sizeof(ULONG) - 1)) return NULL;
++    metadata = (const IMAGE_ARM64EC_METADATA *)cfg->CHPEMetadataPointer;
++    return metadata->Version ? metadata : NULL;
++}
++
++static void *get_arm64ec_fast_forward_target( LDR_DATA_TABLE_ENTRY *provider, void *proc )
++{
++    const IMAGE_ARM64EC_METADATA *metadata;
++    IMAGE_NT_HEADERS *nt;
++    SIZE_T image_size, map_size;
++    void *target;
++
++    if (!(nt = RtlImageNtHeader( provider->DllBase ))) return NULL;
++    image_size = nt->OptionalHeader.SizeOfImage;
++    if (!arm64ec_image_pointer_valid( provider->DllBase, image_size, (ULONG_PTR)proc, 1 ))
++        return NULL;
++    if (RtlIsEcCode( (ULONG_PTR)proc )) return proc;
++
++    if (!(metadata = get_validated_arm64ec_metadata( provider->DllBase, nt ))) return NULL;
++    if (metadata->RedirectionMetadataCount > image_size / sizeof(IMAGE_ARM64EC_REDIRECTION_ENTRY))
++        return NULL;
++    map_size = metadata->RedirectionMetadataCount * sizeof(IMAGE_ARM64EC_REDIRECTION_ENTRY);
++    if (!map_size || metadata->RedirectionMetadata & (sizeof(ULONG) - 1) ||
++        !arm64ec_image_rva_offset_valid( image_size, metadata->RedirectionMetadata, 0, map_size ))
++        return NULL;
++
++    target = arm64ec_redirect_module_ptr( provider->DllBase, proc );
++    if (target == proc ||
++        !arm64ec_image_pointer_valid( provider->DllBase, image_size, (ULONG_PTR)target, 1 ) ||
++        !RtlIsEcCode( (ULONG_PTR)target ))
++        return NULL;
++    return target;
++}
++
++/* Fast-forward only the emulator's auxiliary IAT.  The regular IAT remains
++   x64-compatible, while native emulator calls can bypass an import-check
++   thunk when the resolved provider has an ARM64EC destination. */
++static NTSTATUS fast_forward_emulator_aux_iat( WINE_MODREF *wm )
++{
++    const IMAGE_ARM64EC_METADATA *metadata;
++    const IMAGE_IMPORT_DESCRIPTOR *imports;
++    const IMAGE_DATA_DIRECTORY *iat_dir;
++    struct arm64ec_aux_iat_patch *patches = NULL;
++    const IMAGE_SECTION_HEADER *aux_section = NULL;
++    const IMAGE_SECTION_HEADER *copy_section = NULL;
++    IMAGE_NT_HEADERS *nt;
++    SIZE_T image_size, import_count, patch_capacity, patch_count = 0;
++    SIZE_T table_min = ~(SIZE_T)0, table_max = 0;
++    ULONG import_size, i;
++    ULONG_PTR aux_min = ~(ULONG_PTR)0, aux_max = 0;
++    BOOL imports_terminated = FALSE;
++    NTSTATUS status = STATUS_INVALID_IMAGE_FORMAT;
++    void *module = wm->ldr.DllBase;
++
++    if (!(nt = RtlImageNtHeader( module ))) return STATUS_INVALID_IMAGE_FORMAT;
++    image_size = nt->OptionalHeader.SizeOfImage;
++    if (!(metadata = get_validated_arm64ec_metadata( module, nt )) ||
++        !metadata->AuxiliaryIAT || !metadata->AuxiliaryIATCopy ||
++        (metadata->AuxiliaryIAT & (sizeof(ULONG_PTR) - 1)) ||
++        (metadata->AuxiliaryIATCopy & (sizeof(ULONG_PTR) - 1)))
++        return STATUS_INVALID_IMAGE_FORMAT;
++
++    if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IAT)
++        return STATUS_INVALID_IMAGE_FORMAT;
++    iat_dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT];
++    if (!iat_dir->VirtualAddress || (iat_dir->VirtualAddress & (sizeof(ULONG_PTR) - 1)) ||
++        iat_dir->Size < sizeof(ULONG_PTR) || (iat_dir->Size & (sizeof(ULONG_PTR) - 1)) ||
++        !arm64ec_image_rva_offset_valid( image_size, iat_dir->VirtualAddress, 0, iat_dir->Size ))
++        return STATUS_INVALID_IMAGE_FORMAT;
++
++    imports = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_IMPORT, &import_size );
++    if (!imports || import_size < sizeof(*imports) ||
++        !arm64ec_image_pointer_valid( module, image_size, (ULONG_PTR)imports, import_size ))
++        return STATUS_INVALID_IMAGE_FORMAT;
++    import_count = import_size / sizeof(*imports);
++    patch_capacity = iat_dir->Size / sizeof(ULONG_PTR);
++    if (patch_capacity > ~(SIZE_T)0 / sizeof(*patches)) return STATUS_NO_MEMORY;
++    if (!(patches = RtlAllocateHeap( GetProcessHeap(), 0, patch_capacity * sizeof(*patches) )))
++        return STATUS_NO_MEMORY;
++
++    for (i = 0; i < import_count; i++)
++    {
++        const IMAGE_IMPORT_DESCRIPTOR *descr = imports + i;
++        const IMAGE_THUNK_DATA *iat;
++        SIZE_T first_offset, max_slots, j;
++        BOOL thunk_terminated = FALSE;
++
++        if (!descr->Name)
++        {
++            imports_terminated = TRUE;
++            break;
++        }
++        if (!descr->FirstThunk || descr->Name >= image_size ||
++            descr->FirstThunk < iat_dir->VirtualAddress)
++            goto done;
++        first_offset = descr->FirstThunk - iat_dir->VirtualAddress;
++        if (first_offset & (sizeof(ULONG_PTR) - 1) || first_offset >= iat_dir->Size)
++            goto done;
++        max_slots = (iat_dir->Size - first_offset) / sizeof(ULONG_PTR);
++        iat = (const IMAGE_THUNK_DATA *)((char *)module + descr->FirstThunk);
++
++        for (j = 0; j < max_slots; j++)
++        {
++            LDR_DATA_TABLE_ENTRY *provider;
++            const IMAGE_SECTION_HEADER *section, *current_copy_section;
++            SIZE_T offset = first_offset + j * sizeof(ULONG_PTR), k;
++            ULONG_PTR *aux, *copy;
++            ULONG_PTR resolved, original;
++            void *target;
++
++            resolved = iat[j].u1.Function;
++            if (!arm64ec_image_rva_offset_valid( image_size, metadata->AuxiliaryIAT,
++                                                  offset, sizeof(*aux) ) ||
++                !arm64ec_image_rva_offset_valid( image_size, metadata->AuxiliaryIATCopy,
++                                                  offset, sizeof(*copy) ))
++                goto done;
++            aux = (ULONG_PTR *)((char *)module + metadata->AuxiliaryIAT + offset);
++            copy = (ULONG_PTR *)((char *)module + metadata->AuxiliaryIATCopy + offset);
++            section = RtlImageRvaToSection( nt, module, metadata->AuxiliaryIAT + offset );
++            current_copy_section = RtlImageRvaToSection( nt, module,
++                                                         metadata->AuxiliaryIATCopy + offset );
++            if (!section || !current_copy_section ||
++                !(section->Characteristics & IMAGE_SCN_MEM_READ) ||
++                (section->Characteristics & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE)) ||
++                !(current_copy_section->Characteristics & IMAGE_SCN_MEM_READ) ||
++                (current_copy_section->Characteristics &
++                 (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE)) ||
++                (aux_section && section != aux_section) ||
++                (copy_section && current_copy_section != copy_section))
++                goto done;
++            aux_section = section;
++            copy_section = current_copy_section;
++            table_min = min( table_min, offset );
++            table_max = max( table_max, offset + sizeof(ULONG_PTR) );
++            if (!resolved)
++            {
++                thunk_terminated = TRUE;
++                break;
++            }
++            if (!(original = *copy)) continue;  /* data import or table padding */
++            if (*aux != original) continue;     /* already fast-forwarded */
++            if (!arm64ec_image_pointer_valid( module, image_size, original, 1 ) ||
++                !RtlIsEcCode( original ))
++                goto done;
++            if (LdrFindEntryForAddress( (void *)resolved, &provider )) continue;
++            if (!(target = get_arm64ec_fast_forward_target( provider, (void *)resolved ))) continue;
++            if ((ULONG_PTR)target == original) continue;
++
++            if (patch_count >= patch_capacity) goto done;
++            for (k = 0; k < patch_count; k++)
++                if (patches[k].slot == aux) goto done;
++            patches[patch_count].slot = aux;
++            patches[patch_count++].value = (ULONG_PTR)target;
++            aux_min = min( aux_min, (ULONG_PTR)aux );
++            aux_max = max( aux_max, (ULONG_PTR)aux );
++        }
++        if (!thunk_terminated) goto done;
++    }
++    if (!imports_terminated) goto done;
++
++    if (table_min == ~(SIZE_T)0 || table_max <= table_min) goto done;
++    {
++        SIZE_T table_size = table_max - table_min;
++        ULONG_PTR iat = iat_dir->VirtualAddress + table_min;
++        ULONG_PTR aux = metadata->AuxiliaryIAT + table_min;
++        ULONG_PTR copy = metadata->AuxiliaryIATCopy + table_min;
++
++        if (arm64ec_ranges_overlap( aux, copy, table_size ) ||
++            arm64ec_ranges_overlap( aux, iat, table_size ) ||
++            arm64ec_ranges_overlap( copy, iat, table_size ))
++            goto done;
++    }
++
++    status = STATUS_SUCCESS;
++    if (patch_count)
++    {
++        void *protect_base = (void *)aux_min;
++        SIZE_T protect_size = aux_max - aux_min + sizeof(ULONG_PTR);
++        ULONG old_protect, ignored;
++
++        if ((status = NtProtectVirtualMemory( NtCurrentProcess(), &protect_base, &protect_size,
++                                              PAGE_READWRITE, &old_protect )))
++            goto done;
++        for (i = 0; i < patch_count; i++) *patches[i].slot = patches[i].value;
++        if (NtProtectVirtualMemory( NtCurrentProcess(), &protect_base, &protect_size,
++                                    old_protect, &ignored ))
++        {
++            ERR( "failed to restore emulator auxiliary IAT protection at %p size %p\n",
++                 protect_base, (void *)protect_size );
++            status = STATUS_ACCESS_DENIED;
++        }
++        else
++            TRACE( "fast-forwarded %lu emulator auxiliary IAT entries\n", (ULONG)patch_count );
++    }
++
++done:
++    RtlFreeHeap( GetProcessHeap(), 0, patches );
++    return status;
++}
++
++static NTSTATUS update_loaded_arm64ec_modules(void)
++{
++    LIST_ENTRY *mark = &NtCurrentTeb()->Peb->LdrData->InLoadOrderModuleList;
++    LIST_ENTRY *entry;
++
++    for (entry = mark->Flink; entry != mark; entry = entry->Flink)
++    {
++        LDR_DATA_TABLE_ENTRY *mod = CONTAINING_RECORD( entry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
++        IMAGE_NT_HEADERS *nt = RtlImageNtHeader( mod->DllBase );
++        NTSTATUS status;
++
++        if (!nt) return STATUS_INVALID_IMAGE_FORMAT;
++        if ((status = update_arm64ec_module_metadata( mod->DllBase, nt ))) return status;
++    }
++    return STATUS_SUCCESS;
++}
++
+ static void load_arm64ec_module(void)
+ {
+     ULONG buffer[16];
+@@ -4298,11 +4631,21 @@ static void load_arm64ec_module(void)
+     }
+ 
+     if ((status = load_dll( NULL, module, 0, &wm, FALSE )) ||
+-        (status = arm64ec_process_init( wm->ldr.DllBase )))
++        (status = alloc_thread_tls()) ||
++        (status = fast_forward_emulator_aux_iat( wm )) ||
++        (status = arm64ec_process_init( wm->ldr.DllBase )) ||
++        (status = update_loaded_arm64ec_modules()))
+     {
+         ERR( "could not load %s, status %lx\n", debugstr_w(module), status );
+         NtTerminateProcess( GetCurrentProcess(), status );
++        return;
+     }
++
++    /* ARM64X system modules are mapped before the emulator exports its
++       dispatch functions.  Their hybrid metadata was therefore initialized
++       with null dispatch-return/call pointers.  Refresh only the ARM64EC
++       metadata now that arm64ec_process_init() has published FEX's validated
++       entrypoints; later modules continue to use update_load_config(). */
+ }
+ 
+ #endif
+@@ -4491,7 +4834,11 @@ void loader_init( CONTEXT *context, void **entry )
+         build_ntdll_module();
+ #ifdef __arm64ec__
+         load_arm64ec_module();
+-        update_load_config( wm->ldr.DllBase );
++        if ((status = update_load_config( wm->ldr.DllBase )))
++        {
++            ERR( "could not update main module load config, status %lx\n", status );
++            NtTerminateProcess( GetCurrentProcess(), status );
++        }
+ #endif
+ 
+         if ((status = load_dll( NULL, L"kernel32.dll", 0, &kernel32, FALSE )) != STATUS_SUCCESS)
+@@ -4527,7 +4874,9 @@ void loader_init( CONTEXT *context, void **entry )
+         if (NtCurrentTeb()->WowTebOffset) init_wow64( context );
+ #endif
+ #ifdef __arm64ec__
+-        arm64ec_thread_init();
++        if ((status = alloc_thread_tls()) != STATUS_SUCCESS ||
++            (status = arm64ec_thread_init()) != STATUS_SUCCESS)
++            NtTerminateThread( GetCurrentThread(), status );
+ #endif
+ 
+         if (NtCurrentTeb()->SkipThreadAttach)
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+index b453ba3..9d773a6 100644
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -165,9 +165,11 @@ extern void heap_thread_detach(void);
+ extern void *__wine_protonmac_shadow_address_provider_v1;
+ extern NTSTATUS arm64ec_process_init( HMODULE module );
+ extern NTSTATUS arm64ec_thread_init(void);
++extern NTSTATUS arm64ec_thread_term( HANDLE handle, LONG exit_code );
+ extern IMAGE_ARM64EC_METADATA *arm64ec_get_module_metadata( HMODULE module );
+-extern void arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
+-                                            const IMAGE_ARM64EC_METADATA *metadata );
++extern void *arm64ec_redirect_module_ptr( HMODULE module, void *ptr );
++extern NTSTATUS arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
++                                                const IMAGE_ARM64EC_METADATA *metadata );
+ extern void invoke_arm64ec_syscall(void);
+ 
+ extern void *__os_arm64x_check_call;
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index 288ea01..7758838 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -55,7 +55,7 @@ static NTSTATUS (WINAPI *pProcessInit)(void);
+ static void     (WINAPI *pProcessTerm)(HANDLE,BOOL,NTSTATUS);
+ static void     (WINAPI *pResetToConsistentState)(EXCEPTION_RECORD*,CONTEXT*,ARM64_NT_CONTEXT*);
+ static NTSTATUS (WINAPI *pThreadInit)(void);
+-static void     (WINAPI *pThreadTerm)(HANDLE,LONG);
++static NTSTATUS (WINAPI *pThreadTerm)(HANDLE,LONG);
+ static void     (WINAPI *pUpdateProcessorInformation)(SYSTEM_CPU_INFORMATION*);
+ 
+ static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX];
+@@ -166,11 +166,41 @@ static BOOL send_cross_process_notification( HANDLE process, UINT id, const void
+ 
+ static void *arm64ec_redirect_ptr( HMODULE module, void *ptr, const IMAGE_ARM64EC_METADATA *metadata )
+ {
+-    const IMAGE_ARM64EC_REDIRECTION_ENTRY *map = get_rva( module, metadata->RedirectionMetadata );
+-    int min = 0, max = metadata->RedirectionMetadataCount - 1;
+-    ULONG_PTR rva = (ULONG_PTR)ptr - (ULONG_PTR)module;
++    const IMAGE_ARM64EC_REDIRECTION_ENTRY *map;
++    IMAGE_NT_HEADERS *nt;
++    SIZE_T image_size, map_size, metadata_offset;
++    ULONG_PTR rva;
++    unsigned int i;
++    int min, max;
+ 
+     if (!ptr) return NULL;
++    if (!metadata || !(nt = RtlImageNtHeader( module ))) return ptr;
++    image_size = nt->OptionalHeader.SizeOfImage;
++    if ((ULONG_PTR)metadata < (ULONG_PTR)module) return ptr;
++    metadata_offset = (ULONG_PTR)metadata - (ULONG_PTR)module;
++    if (metadata_offset > image_size || sizeof(*metadata) > image_size - metadata_offset ||
++        !metadata->RedirectionMetadata ||
++        (metadata->RedirectionMetadata & (sizeof(ULONG) - 1)) ||
++        !metadata->RedirectionMetadataCount || metadata->RedirectionMetadataCount > INT_MAX ||
++        metadata->RedirectionMetadataCount > image_size / sizeof(*map))
++        return ptr;
++    map_size = metadata->RedirectionMetadataCount * sizeof(*map);
++    if (metadata->RedirectionMetadata > image_size ||
++        map_size > image_size - metadata->RedirectionMetadata)
++        return ptr;
++    map = get_rva( module, metadata->RedirectionMetadata );
++    for (i = 0; i < metadata->RedirectionMetadataCount; i++)
++    {
++        if (!map[i].Source || map[i].Source >= image_size ||
++            !map[i].Destination || map[i].Destination >= image_size ||
++            (i && map[i - 1].Source >= map[i].Source))
++            return ptr;
++    }
++    if ((ULONG_PTR)ptr < (ULONG_PTR)module) return ptr;
++    rva = (ULONG_PTR)ptr - (ULONG_PTR)module;
++    if (rva >= image_size) return ptr;
++    min = 0;
++    max = metadata->RedirectionMetadataCount - 1;
+     while (min <= max)
+     {
+         int pos = (min + max) / 2;
+@@ -181,6 +211,22 @@ static void *arm64ec_redirect_ptr( HMODULE module, void *ptr, const IMAGE_ARM64E
+     return ptr;
+ }
+ 
++
++/*******************************************************************
++ *         arm64ec_redirect_module_ptr
++ *
++ * Resolve an ARM64X export thunk to its native ARM64EC implementation.
++ * Static imports from an ARM64EC module must be callable before the x64
++ * emulator has initialized, so their IAT entries cannot point at x64 thunks.
++ */
++void *arm64ec_redirect_module_ptr( HMODULE module, void *ptr )
++{
++    const IMAGE_ARM64EC_METADATA *metadata = arm64ec_get_module_metadata( module );
++
++    if (!metadata) return ptr;
++    return arm64ec_redirect_ptr( module, ptr, metadata );
++}
++
+ static void arm64x_check_call(void);
+ 
+ /*******************************************************************
+@@ -218,6 +264,14 @@ NTSTATUS arm64ec_process_init( HMODULE module )
+     GET_PTR( UpdateProcessorInformation );
+ #undef GET_PTR
+ 
++    if (!metadata || !pBTCpu64IsProcessorFeaturePresent || !pProcessInit ||
++        !pThreadInit || !pThreadTerm ||
++        !RtlIsEcCode( (ULONG_PTR)pBTCpu64IsProcessorFeaturePresent ) ||
++        !RtlIsEcCode( (ULONG_PTR)pProcessInit ) ||
++        !RtlIsEcCode( (ULONG_PTR)pThreadInit ) ||
++        !RtlIsEcCode( (ULONG_PTR)pThreadTerm ))
++        return STATUS_INVALID_IMAGE_FORMAT;
++
+     RtlGetCurrentPeb()->ChpeV2ProcessInfo = info;
+     info->NativeMachineType = IMAGE_FILE_MACHINE_ARM64;
+     info->EmulatedMachineType = IMAGE_FILE_MACHINE_AMD64;
+@@ -263,78 +317,166 @@ NTSTATUS arm64ec_thread_init(void)
+ }
+ 
+ 
++/*******************************************************************
++ *         arm64ec_thread_term
++ */
++NTSTATUS arm64ec_thread_term( HANDLE handle, LONG exit_code )
++{
++    CHPE_V2_CPU_AREA_INFO *area = NULL;
++    BOOL current = RtlIsCurrentThread( handle );
++    NTSTATUS status;
++
++    if (!current) return STATUS_NOT_SUPPORTED;
++    area = get_arm64ec_cpu_area();
++    if (!area || !area->EmulatorData[1]) return STATUS_SUCCESS;
++    if (!pThreadTerm) return STATUS_SUCCESS;
++    if (!enter_syscall_callback()) return STATUS_UNSUCCESSFUL;
++    /* Pass the current-thread pseudo handle so FEX never needs rights beyond
++       those carried by an arbitrary duplicated handle supplied by the app. */
++    status = pThreadTerm( GetCurrentThread(), exit_code );
++    leave_syscall_callback();
++    return status;
++}
++
++
+ /**********************************************************************
+  *           arm64ec_get_module_metadata
+  */
+ IMAGE_ARM64EC_METADATA *arm64ec_get_module_metadata( HMODULE module )
+ {
+     IMAGE_LOAD_CONFIG_DIRECTORY *cfg;
++    IMAGE_NT_HEADERS *nt;
++    SIZE_T image_size, offset;
+     ULONG size;
+ 
++    if (!(nt = RtlImageNtHeader( module ))) return NULL;
++    image_size = nt->OptionalHeader.SizeOfImage;
+     if (!(cfg = RtlImageDirectoryEntryToData( module, TRUE,
+                                               IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, &size )))
+         return NULL;
+ 
++    if ((ULONG_PTR)cfg < (ULONG_PTR)module) return NULL;
++    offset = (ULONG_PTR)cfg - (ULONG_PTR)module;
++    if (offset > image_size || sizeof(cfg->Size) > image_size - offset) return NULL;
+     size = min( size, cfg->Size );
+-    if (size <= offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, CHPEMetadataPointer )) return NULL;
++    if (size < offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, CHPEMetadataPointer ) +
++               sizeof(cfg->CHPEMetadataPointer) || !cfg->CHPEMetadataPointer ||
++        cfg->CHPEMetadataPointer < (ULONG_PTR)module)
++        return NULL;
++    offset = cfg->CHPEMetadataPointer - (ULONG_PTR)module;
++    if ((cfg->CHPEMetadataPointer & (sizeof(ULONG) - 1)) || offset > image_size ||
++        sizeof(IMAGE_ARM64EC_METADATA) > image_size - offset)
++        return NULL;
+     return (IMAGE_ARM64EC_METADATA *)cfg->CHPEMetadataPointer;
+ }
+ 
+ 
+-static void update_hybrid_pointer( void *module, const IMAGE_SECTION_HEADER *sec, UINT rva, void *ptr )
++struct arm64ec_hybrid_update
+ {
+-    if (!rva) return;
++    ULONG rva;
++    void *value;
++    void *old_value;
++};
+ 
+-    if (rva < sec->VirtualAddress || rva >= sec->VirtualAddress + sec->Misc.VirtualSize)
+-        ERR( "rva %x outside of section %s (%lx-%lx)\n", rva,
+-             sec->Name, sec->VirtualAddress, sec->VirtualAddress + sec->Misc.VirtualSize );
+-    else
+-        *(void **)get_rva( module, rva ) = ptr;
+-}
+ 
+ /*******************************************************************
+  *         arm64ec_update_hybrid_metadata
+  */
+-void arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
+-                                     const IMAGE_ARM64EC_METADATA *metadata )
+-{
+-    DWORD i, protect_old;
+-    const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION( nt );
++NTSTATUS arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
++                                         const IMAGE_ARM64EC_METADATA *metadata )
++{
++    const IMAGE_SECTION_HEADER *section = NULL;
++    SIZE_T image_size, metadata_offset;
++    ULONG min_rva = ~0u, max_rva = 0, protect_old, ignored;
++    NTSTATUS status, restore_status;
++    unsigned int i, count = 0;
++    void *protect_base;
++    SIZE_T protect_size;
++    struct arm64ec_hybrid_update updates[14];
++
++    if (!module || !nt || !metadata) return STATUS_INVALID_IMAGE_FORMAT;
++    image_size = nt->OptionalHeader.SizeOfImage;
++    if ((ULONG_PTR)metadata < (ULONG_PTR)module) return STATUS_INVALID_IMAGE_FORMAT;
++    metadata_offset = (ULONG_PTR)metadata - (ULONG_PTR)module;
++    if (metadata_offset > image_size || sizeof(*metadata) > image_size - metadata_offset)
++        return STATUS_INVALID_IMAGE_FORMAT;
++
++#define INIT_UPDATE(index,field,target) \
++    updates[index] = (struct arm64ec_hybrid_update){ metadata->field, target, NULL }
++    INIT_UPDATE( 0, __os_arm64x_dispatch_call, arm64x_check_call );
++    INIT_UPDATE( 1, __os_arm64x_dispatch_call_no_redirect, __os_arm64x_dispatch_call_no_redirect );
++    INIT_UPDATE( 2, __os_arm64x_dispatch_fptr, __os_arm64x_dispatch_fptr );
++    INIT_UPDATE( 3, __os_arm64x_dispatch_icall, arm64x_check_call );
++    INIT_UPDATE( 4, __os_arm64x_dispatch_icall_cfg, arm64x_check_call );
++    INIT_UPDATE( 5, __os_arm64x_dispatch_ret, __os_arm64x_dispatch_ret );
++    INIT_UPDATE( 6, __os_arm64x_helper3, __os_arm64x_helper3 );
++    INIT_UPDATE( 7, __os_arm64x_helper4, __os_arm64x_helper4 );
++    INIT_UPDATE( 8, __os_arm64x_helper5, __os_arm64x_helper5 );
++    INIT_UPDATE( 9, __os_arm64x_helper6, __os_arm64x_helper6 );
++    INIT_UPDATE( 10, __os_arm64x_helper7, __os_arm64x_helper7 );
++    INIT_UPDATE( 11, __os_arm64x_helper8, __os_arm64x_helper8 );
++    INIT_UPDATE( 12, GetX64InformationFunctionPointer, __os_arm64x_get_x64_information );
++    INIT_UPDATE( 13, SetX64InformationFunctionPointer, __os_arm64x_set_x64_information );
++#undef INIT_UPDATE
++
++    for (i = 0; i < ARRAY_SIZE(updates); i++)
++    {
++        const IMAGE_SECTION_HEADER *current;
++        SIZE_T section_size;
++
++        if (!updates[i].rva) continue;
++        if ((updates[i].rva & (sizeof(void *) - 1)) || updates[i].rva > image_size ||
++            sizeof(void *) > image_size - updates[i].rva)
++            return STATUS_INVALID_IMAGE_FORMAT;
++        if (!(current = RtlImageRvaToSection( nt, module, updates[i].rva )))
++            return STATUS_INVALID_IMAGE_FORMAT;
++        section_size = max( current->Misc.VirtualSize, current->SizeOfRawData );
++        if (updates[i].rva < current->VirtualAddress ||
++            updates[i].rva - current->VirtualAddress > section_size ||
++            sizeof(void *) > section_size - (updates[i].rva - current->VirtualAddress) ||
++            !(current->Characteristics & IMAGE_SCN_MEM_READ) ||
++            (current->Characteristics & IMAGE_SCN_MEM_EXECUTE) ||
++            (section && current != section))
++            return STATUS_INVALID_IMAGE_FORMAT;
++        section = current;
++        updates[i].old_value = *(void **)get_rva( module, updates[i].rva );
++        min_rva = min( min_rva, updates[i].rva );
++        max_rva = max( max_rva, updates[i].rva + (ULONG)sizeof(void *) );
++        count++;
++    }
++    if (!count) return STATUS_SUCCESS;
+ 
+-    /* assume that all pointers are in the same section */
++    protect_base = get_rva( module, min_rva );
++    protect_size = max_rva - min_rva;
++    status = NtProtectVirtualMemory( NtCurrentProcess(), &protect_base, &protect_size,
++                                     PAGE_READWRITE, &protect_old );
++    if (status) return status;
++
++    for (i = 0; i < ARRAY_SIZE(updates); i++)
++        if (updates[i].rva) *(void **)get_rva( module, updates[i].rva ) = updates[i].value;
+ 
+-    for (i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++)
+     {
+-        if ((sec->VirtualAddress <= metadata->__os_arm64x_dispatch_call) &&
+-            (sec->VirtualAddress + sec->Misc.VirtualSize > metadata->__os_arm64x_dispatch_call))
+-        {
+-            void *base = get_rva( module, sec->VirtualAddress );
+-            SIZE_T size = sec->Misc.VirtualSize;
+-
+-            NtProtectVirtualMemory( NtCurrentProcess(), &base, &size, PAGE_READWRITE, &protect_old );
+-
+-#define SET_FUNC(func,val) update_hybrid_pointer( module, sec, metadata->func, val )
+-            SET_FUNC( __os_arm64x_dispatch_call, arm64x_check_call );
+-            SET_FUNC( __os_arm64x_dispatch_call_no_redirect, __os_arm64x_dispatch_call_no_redirect );
+-            SET_FUNC( __os_arm64x_dispatch_fptr, __os_arm64x_dispatch_fptr );
+-            SET_FUNC( __os_arm64x_dispatch_icall, arm64x_check_call );
+-            SET_FUNC( __os_arm64x_dispatch_icall_cfg, arm64x_check_call );
+-            SET_FUNC( __os_arm64x_dispatch_ret, __os_arm64x_dispatch_ret );
+-            SET_FUNC( __os_arm64x_helper3, __os_arm64x_helper3 );
+-            SET_FUNC( __os_arm64x_helper4, __os_arm64x_helper4 );
+-            SET_FUNC( __os_arm64x_helper5, __os_arm64x_helper5 );
+-            SET_FUNC( __os_arm64x_helper6, __os_arm64x_helper6 );
+-            SET_FUNC( __os_arm64x_helper7, __os_arm64x_helper7 );
+-            SET_FUNC( __os_arm64x_helper8, __os_arm64x_helper8 );
+-            SET_FUNC( GetX64InformationFunctionPointer, __os_arm64x_get_x64_information );
+-            SET_FUNC( SetX64InformationFunctionPointer, __os_arm64x_set_x64_information );
+-#undef SET_FUNC
+-
+-            NtProtectVirtualMemory( NtCurrentProcess(), &base, &size, protect_old, &protect_old );
+-            return;
+-        }
++        void *restore_base = protect_base;
++        SIZE_T restore_size = protect_size;
++
++        restore_status = NtProtectVirtualMemory( NtCurrentProcess(), &restore_base, &restore_size,
++                                                  protect_old, &ignored );
+     }
+-    ERR( "module %p no section found for %lx\n", module, metadata->__os_arm64x_dispatch_call );
++    if (!restore_status) return STATUS_SUCCESS;
++
++    /* NtProtectVirtualMemory is atomic for a single range. A failed restore
++       leaves the range writable, so roll back every published pointer before
++       a final best-effort protection restore and propagate the failure. */
++    for (i = 0; i < ARRAY_SIZE(updates); i++)
++        if (updates[i].rva) *(void **)get_rva( module, updates[i].rva ) = updates[i].old_value;
++    {
++        void *restore_base = protect_base;
++        SIZE_T restore_size = protect_size;
++
++        NtProtectVirtualMemory( NtCurrentProcess(), &restore_base, &restore_size,
++                                protect_old, &ignored );
++    }
++    return restore_status;
+ }
+ 
+ 
+@@ -866,16 +1008,46 @@ NTSTATUS SYSCALL_API NtTerminateProcess( HANDLE handle, LONG exit_code )
+ 
+ NTSTATUS SYSCALL_API NtTerminateThread( HANDLE handle, LONG exit_code )
+ {
++    static const UNICODE_STRING thread_type = RTL_CONSTANT_STRING( L"Thread" );
++    union
++    {
++        OBJECT_TYPE_INFORMATION info;
++        BYTE buffer[sizeof(OBJECT_TYPE_INFORMATION) + 32];
++    } type_buffer;
++    OBJECT_TYPE_INFORMATION *type = &type_buffer.info;
++    OBJECT_BASIC_INFORMATION basic;
++    ULONG used;
+     NTSTATUS status;
+ 
+-    if (pThreadTerm && enter_syscall_callback())
++    if (!RtlIsCurrentThread( handle ))
+     {
+-        pThreadTerm( handle, exit_code );
+-        status = syscall_NtTerminateThread( handle, exit_code );
+-        leave_syscall_callback();
+-        return status;
++        /* Wine's callback is one-phase: destroying remote FEX state before
++           the native termination syscall would corrupt a still-live target
++           if that syscall failed. Preserve native errors for invalid,
++           wrong-type, and underprivileged handles, but reject a valid remote
++           thread without mutating either side. */
++        if (NtQueryObject( handle, ObjectBasicInformation, &basic, sizeof(basic), &used ) ||
++            !(basic.GrantedAccess & THREAD_TERMINATE) ||
++            NtQueryObject( handle, ObjectTypeInformation, type, sizeof(type_buffer.buffer), &used ) ||
++            !RtlEqualUnicodeString( &type->TypeName, &thread_type, FALSE ))
++            return syscall_NtTerminateThread( handle, exit_code );
++        return STATUS_NOT_SUPPORTED;
+     }
+-    return syscall_NtTerminateThread( handle, exit_code );
++
++    /* A real handle that aliases the current thread may lack terminate
++       access. Do not destroy FEX state unless the native operation is
++       authorized. The pseudo handle is intrinsically stable and authorized. */
++    if (handle != GetCurrentThread() &&
++        (NtQueryObject( handle, ObjectBasicInformation, &basic, sizeof(basic), &used ) ||
++         !(basic.GrantedAccess & THREAD_TERMINATE)))
++        return syscall_NtTerminateThread( handle, exit_code );
++
++    status = arm64ec_thread_term( GetCurrentThread(), exit_code );
++
++    if (status) return status;
++    /* Normalize to the stable pseudo handle after teardown so a concurrent
++       CloseHandle/reuse cannot leave this live thread without FEX state. */
++    return syscall_NtTerminateThread( GetCurrentThread(), exit_code );
+ }
+ 
+ NTSTATUS SYSCALL_API NtUnmapViewOfSection( HANDLE process, void *addr )

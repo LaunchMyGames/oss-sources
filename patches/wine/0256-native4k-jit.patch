@@ -1,0 +1,162 @@
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -90,6 +90,7 @@
+ #include "ddk/wdm.h"
+ #include "wine/list.h"
+ #include "wine/protonmac_image_map_pool_v1.h"
++#include "wine/protonmac_native4k_jit_v1.h"
+ #include "wine/protonmac_shadow_address_v1.h"
+ #include "wine/protonmac_shadow_copy_v2.h"
+ #include "wine/protonmac_shadow_mutable_v2.h"
+@@ -220,6 +221,7 @@
+ #define VPROT_FREE_PLACEHOLDER 0x0800
+ #define VPROT_JIT              0x1000  /* anonymous Darwin MAP_JIT view */
+ #define VPROT_GUEST_EXEC_DATA  0x2000  /* logical guest execute, host data only */
++#define VPROT_NATIVE4K_DIAGNOSTIC_JIT 0x4000  /* private E3 native 4K diagnostic arena */
+ 
+ C_ASSERT( !(VPROT_JIT & 0xff) );
+ C_ASSERT( !(VPROT_JIT & (VPROT_ARM64EC | VPROT_SYSTEM | VPROT_PLACEHOLDER |
+@@ -229,6 +231,11 @@
+ C_ASSERT( !(VPROT_GUEST_EXEC_DATA & (VPROT_ARM64EC | VPROT_SYSTEM | VPROT_PLACEHOLDER |
+                                       VPROT_FREE_PLACEHOLDER | VPROT_JIT | SEC_FILE | SEC_IMAGE |
+                                       SEC_RESERVE | SEC_COMMIT | SEC_NOCACHE | SEC_WRITECOMBINE)) );
++C_ASSERT( !(VPROT_NATIVE4K_DIAGNOSTIC_JIT & 0xff) );
++C_ASSERT( !(VPROT_NATIVE4K_DIAGNOSTIC_JIT & (VPROT_JIT | VPROT_GUEST_EXEC_DATA | VPROT_ARM64EC |
++                                              VPROT_SYSTEM | VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER |
++                                              SEC_FILE | SEC_IMAGE | SEC_RESERVE | SEC_COMMIT |
++                                              SEC_NOCACHE | SEC_WRITECOMBINE)) );
+ 
+ /* Conversion from VPROT_* to Win32 flags */
+ static const BYTE VIRTUAL_Win32Flags[16] =
+@@ -8781,6 +8788,18 @@
+         return FALSE;
+     return protonmac_wow64_shadow_catalog_ready_locked();
+ }
++
++/* Separate E3 diagnostic admission; never aliases the C7 shadow/EC predicate. */
++static BOOL protonmac_native4k_jit_ready_locked(void)
++{
++    const char *flag = getenv( PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_FLAG_V1 );
++    return current_machine == IMAGE_FILE_MACHINE_ARM64 && is_wow64() &&
++           main_image_info.Machine == IMAGE_FILE_MACHINE_I386 && !arm64ec_view &&
++           peb && !peb->EcCodeBitMap && !protonmac_shadow_enabled &&
++           !getenv( "PROTONMAC_SHADOW_ADDRESS_V1" ) && flag && !strcmp( flag, "1" ) &&
++           host_page_size == PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_HOST_PAGE_BYTES_V1 &&
++           getpagesize() == PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_HOST_PAGE_BYTES_V1;
++}
+ #endif
+ 
+ /* Prepare the one initial-thread dual-view descriptor only after the complete
+@@ -10507,7 +10526,12 @@
+                   base, (void *)size );
+             return STATUS_NOT_SUPPORTED;
+         }
+-        if (protonmac_shadow_enabled)
++        if (vprot & VPROT_NATIVE4K_DIAGNOSTIC_JIT)
++        {
++            hint_value = PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_HINT_V1;
++            hint = (void *)hint_value;
++        }
++        else if (protonmac_shadow_enabled)
+         {
+             if (protonmac_shadow_aperture_base <= PROTONMAC_HOST_ALLOCATION_FLOOR ||
+                 host_size > protonmac_shadow_aperture_base - PROTONMAC_HOST_ALLOCATION_FLOOR)
+@@ -10528,6 +10552,8 @@
+             return status;
+         }
+         if ((UINT_PTR)ptr & host_page_mask ||
++            ((vprot & VPROT_NATIVE4K_DIAGNOSTIC_JIT) &&
++             ((UINT_PTR)ptr < PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_MIN_BASE_V1 || host_size != PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_ARENA_BYTES_V1)) ||
+             !protonmac_shadow_range_end( (uintptr_t)ptr, host_size, &jit_end ) ||
+             (protonmac_shadow_enabled &&
+              ((uintptr_t)ptr < PROTONMAC_HOST_ALLOCATION_FLOOR ||
+@@ -10546,6 +10572,9 @@
+             return STATUS_NO_MEMORY;
+         }
+         TRACE( "got kernel-selected MAP_JIT view %p-%p\n", ptr, (char *)ptr + size );
++        if (vprot & VPROT_NATIVE4K_DIAGNOSTIC_JIT)
++            TRACE( "PM_E3_NATIVE4K_JIT_ARENA_V1 base=%p size=%#lx host_page=%#lx hint=%p\n",
++                   ptr, (unsigned long)host_size, (unsigned long)host_page_size, hint );
+         goto done;
+     }
+ #endif
+@@ -14834,11 +14863,24 @@
+     SIZE_T size = *size_ptr;
+     NTSTATUS status = STATUS_SUCCESS;
+ #if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
+-    BOOL protonmac_native_wow64_jit = FALSE;
++    BOOL protonmac_native_wow64_jit = FALSE, protonmac_native4k_jit = FALSE;
+ #endif
+ 
+     protonmac_refusal_reason[0] = 0;
+     protonmac_refusal_request[0] = 0;
++    /* Validate the original private request, before page rounding can turn a
++       non-exact size into the sole 2 GiB diagnostic reservation. */
++    if (attributes & PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_ATTRIBUTE_V1)
++    {
++#if !defined(__APPLE__) || !defined(__aarch64__) || !defined(MAP_JIT)
++        return STATUS_NOT_SUPPORTED;
++#else
++        if (attributes != PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_ATTRIBUTE_V1 || *ret || align ||
++            size != PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_ARENA_BYTES_V1 ||
++            type != (MEM_RESERVE | MEM_TOP_DOWN) || protect != PAGE_EXECUTE_READWRITE)
++            return STATUS_INVALID_PARAMETER;
++#endif
++    }
+     if (protonmac_shadow_enabled)
+     {
+         /* One line per refused call, not per refusal: the reason slot is
+@@ -14983,6 +15025,15 @@
+     }
+ 
+ #if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
++    if (attributes & PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_ATTRIBUTE_V1)
++    {
++        if (attributes != PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_ATTRIBUTE_V1 || base || align ||
++            size != PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_ARENA_BYTES_V1 ||
++            type != (MEM_RESERVE | MEM_TOP_DOWN) || protect != PAGE_EXECUTE_READWRITE)
++            status = STATUS_INVALID_PARAMETER;
++        else if (protonmac_native4k_jit_ready_locked()) protonmac_native4k_jit = TRUE;
++        else status = STATUS_INVALID_PARAMETER;
++    }
+     if ((attributes & MEM_EXTENDED_PARAMETER_EC_CODE) && !arm64ec_view)
+     {
+         if (attributes != MEM_EXTENDED_PARAMETER_EC_CODE)
+@@ -15011,6 +15062,7 @@
+             if (protect & PAGE_NOCACHE) vprot |= SEC_NOCACHE;
+ #if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
+             if (attributes & MEM_EXTENDED_PARAMETER_EC_CODE) vprot |= VPROT_JIT;
++            if (protonmac_native4k_jit) vprot |= VPROT_JIT | VPROT_NATIVE4K_DIAGNOSTIC_JIT;
+ #endif
+ 
+             if (vprot & VPROT_WRITECOPY) status = STATUS_INVALID_PAGE_PROTECTION;
+diff --git a/include/Makefile.in b/include/Makefile.in
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1166,6 +1166,7 @@
+ 	wine/protonmac_wow64_stack_transaction_v1.h \
+ 	wine/protonmac_wow64_dib_memory_v1.h \
+ 	wine/protonmac_image_map_pool_v1.h \
++	wine/protonmac_native4k_jit_v1.h \
+ 	wine/rbtree.h \
+ 	wine/schrpc.idl \
+ 	wine/server.h \
+diff --git a/include/wine/protonmac_native4k_jit_v1.h b/include/wine/protonmac_native4k_jit_v1.h
+new file mode 100644
+--- /dev/null
++++ b/include/wine/protonmac_native4k_jit_v1.h
+@@ -0,0 +1,13 @@
++/* Private E3 diagnostic interface. Not a product capability or EC_CODE alias. */
++#ifndef PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_V1_H
++#define PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_V1_H
++
++/* get_extended_params consumes ULONG, so this private token is exactly 32-bit. */
++#define PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_ATTRIBUTE_V1 0x40000000U
++#define PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_ARENA_BYTES_V1 0x80000000ULL
++#define PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_HOST_PAGE_BYTES_V1 4096U
++#define PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_MIN_BASE_V1 0x100000000ULL
++#define PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_HINT_V1 0x500000000000ULL
++#define PROTONMAC_NATIVE4K_DIAGNOSTIC_JIT_FLAG_V1 "PROTONMAC_NATIVE_LAYOUT_DIAGNOSTIC_V1"
++
++#endif

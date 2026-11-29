@@ -1,0 +1,274 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] winegstreamer: serve 32-bit callers under the shadow address model
+
+  In a WoW64 process under the shadow address model, a 32-bit unix call
+  reaches a library only through the generic WoW64 bridge
+  (__wine_protonmac_wow64_generic_unix_call_v1).  The bridge requires the
+  library to opt in by exporting __wine_protonmac_wow64_generic_funcs_count.
+  It hands the thunk the host alias of the 32-bit argument block, and the
+  thunk must translate every guest pointer inside that block.
+  winegstreamer did not opt in, so every 32-bit winegstreamer call failed.
+  wm_reader then answered IWMSyncReader::Open with E_OUTOFMEMORY
+  (wg_parser_create failed), and quartz and Media Foundation readers fail
+  the same way.
+
+  Resident Evil 6 Benchmark Tool (229950) plays nativePC/movie/re6logo.wmv
+  and re6title.wmv through WMCreateSyncReader.  After the Capcom and NVIDIA
+  splashes the window stayed black: the process was alive, wined3d kept
+  presenting, and the game waited on a movie that never opened.
+
+  - Opt in: export __wine_protonmac_wow64_generic_funcs_count for
+    __wine_unix_call_wow64_funcs.
+  - The WoW64 thunks translate their PTR32 fields with wg_guest_ptr()
+    (ntdll_protonmac_wow64_host_ptr) instead of ULongToPtr().
+  - wg_sample_data() translates wg_sample.data, the user buffer a 32-bit
+    caller hands to wg_transform/wg_muxer.  That is the one place the unix
+    side dereferences it.
+  - wg_wow64_process is set by a WoW64 wrapper of wg_init_gstreamer, which
+    every reader calls before anything else.  64-bit callers are unchanged.
+
+  Reproducer: Support/Repro/core0233/re6 wmvprobe.exe (i386 WMCreateSyncReader
+  on RE6's own movies).  core0233/core0234: "Open hr=8007000e".  With this
+  patch: 1280x720 RGB24 frames with real content, 522/522 samples for
+  re6logo.wmv and 161/161 for re6title.wmv, at worst 17 ms per
+  GetNextSample.
+
+---
+--- a/dlls/winegstreamer/unix_private.h
++++ b/dlls/winegstreamer/unix_private.h
+@@ -34,6 +34,23 @@
+ 
+ extern NTSTATUS wg_init_gstreamer(void *args);
+ 
++/* ProtonMac (Wine 0292): set by the WoW64 wg_init_gstreamer.  Under the shadow
++ * address model a 32-bit guest pointer is not a host address: every pointer a
++ * WoW64 thunk receives, and the user buffer a wg_sample carries, is used through
++ * its host alias. */
++extern BOOL wg_wow64_process;
++static inline void *wg_guest_ptr(UINT64 ptr)
++{
++#ifdef _WIN64
++    if (wg_wow64_process && ptr && ptr <= UINT32_MAX)
++    {
++        void *host = ntdll_protonmac_wow64_host_ptr((ULONG_PTR)ptr);
++        if (host) return host;
++    }
++#endif
++    return (void *)(UINT_PTR)ptr;
++}
++
+ extern GstStreamType stream_type_from_caps(GstCaps *caps);
+ extern GstElement *create_element(const char *name, const char *plugin_set);
+ GstElement *factory_create_element(GstElementFactory *factory);
+@@ -99,7 +116,7 @@
+ 
+ static inline BYTE *wg_sample_data(struct wg_sample *sample)
+ {
+-    return (BYTE *)(UINT_PTR)sample->data;
++    return wg_guest_ptr(sample->data);
+ }
+ 
+ /* wg_allocator_release_sample can be used to release any sample that was requested. */
+--- a/dlls/winegstreamer/unixlib.c
++++ b/dlls/winegstreamer/unixlib.c
+@@ -255,6 +255,8 @@
+     return ((val + (val >> 4)) & 0x0f0f0f0f) * 0x01010101 >> 24;
+ #endif
+ }
++
++BOOL wg_wow64_process;
+ 
+ NTSTATUS wg_init_gstreamer(void *arg)
+ {
+--- a/dlls/winegstreamer/wg_parser.c
++++ b/dlls/winegstreamer/wg_parser.c
+@@ -1984,7 +1984,7 @@
+     struct wg_parser_connect_params params =
+     {
+         .parser = params32->parser,
+-        .uri = ULongToPtr(params32->uri),
++        .uri = wg_guest_ptr(params32->uri),
+         .file_size = params32->file_size,
+     };
+ 
+@@ -2001,7 +2001,7 @@
+     struct wg_parser_push_data_params params =
+     {
+         .parser = params32->parser,
+-        .data = ULongToPtr(params32->data),
++        .data = wg_guest_ptr(params32->data),
+         .size = params32->size,
+     };
+ 
+@@ -2018,7 +2018,7 @@
+     struct wg_parser_stream_get_current_format_params params =
+     {
+         .stream = params32->stream,
+-        .format = ULongToPtr(params32->format),
++        .format = wg_guest_ptr(params32->format),
+     };
+ 
+     return wg_parser_stream_get_current_format(&params);
+@@ -2034,7 +2034,7 @@
+     struct wg_parser_stream_get_codec_format_params params =
+     {
+         .stream = params32->stream,
+-        .format = ULongToPtr(params32->format),
++        .format = wg_guest_ptr(params32->format),
+     };
+ 
+     return wg_parser_stream_get_codec_format(&params);
+@@ -2050,7 +2050,7 @@
+     struct wg_parser_stream_enable_params params =
+     {
+         .stream = params32->stream,
+-        .format = ULongToPtr(params32->format),
++        .format = wg_guest_ptr(params32->format),
+     };
+ 
+     return wg_parser_stream_enable(&params);
+@@ -2068,7 +2068,7 @@
+     {
+         .parser = params32->parser,
+         .stream = params32->stream,
+-        .buffer = ULongToPtr(params32->buffer),
++        .buffer = wg_guest_ptr(params32->buffer),
+     };
+     return wg_parser_stream_get_buffer(&params);
+ }
+@@ -2085,7 +2085,7 @@
+     struct wg_parser_stream_copy_buffer_params params =
+     {
+         .stream = params32->stream,
+-        .data = ULongToPtr(params32->data),
++        .data = wg_guest_ptr(params32->data),
+         .offset = params32->offset,
+         .size = params32->size,
+     };
+@@ -2105,8 +2105,8 @@
+     {
+         .stream = params32->stream,
+         .tag = params32->tag,
+-        .buffer = ULongToPtr(params32->buffer),
+-        .size = ULongToPtr(params32->size),
++        .buffer = wg_guest_ptr(params32->buffer),
++        .size = wg_guest_ptr(params32->size),
+     };
+ 
+     return wg_parser_stream_get_tag(&params);
+@@ -2127,13 +2127,13 @@
+         {
+             .major = params32->input_type.major,
+             .format_size = params32->input_type.format_size,
+-            .u.format = ULongToPtr(params32->input_type.format),
++            .u.format = wg_guest_ptr(params32->input_type.format),
+         },
+         .output_type =
+         {
+             .major = params32->output_type.major,
+             .format_size = params32->output_type.format_size,
+-            .u.format = ULongToPtr(params32->output_type.format),
++            .u.format = wg_guest_ptr(params32->output_type.format),
+         },
+         .attrs = params32->attrs,
+     };
+@@ -2158,7 +2158,7 @@
+         {
+             .major = params32->media_type.major,
+             .format_size = params32->media_type.format_size,
+-            .u.format = ULongToPtr(params32->media_type.format),
++            .u.format = wg_guest_ptr(params32->media_type.format),
+         },
+     };
+     NTSTATUS status;
+@@ -2183,7 +2183,7 @@
+         {
+             .major = params32->media_type.major,
+             .format_size = params32->media_type.format_size,
+-            .u.format = ULongToPtr(params32->media_type.format),
++            .u.format = wg_guest_ptr(params32->media_type.format),
+         },
+     };
+     return wg_transform_set_output_type(&params);
+@@ -2200,7 +2200,7 @@
+     struct wg_transform_push_data_params params =
+     {
+         .transform = params32->transform,
+-        .sample = ULongToPtr(params32->sample),
++        .sample = wg_guest_ptr(params32->sample),
+     };
+     NTSTATUS ret;
+ 
+@@ -2220,7 +2220,7 @@
+     struct wg_transform_read_data_params params =
+     {
+         .transform = params32->transform,
+-        .sample = ULongToPtr(params32->sample),
++        .sample = wg_guest_ptr(params32->sample),
+     };
+     NTSTATUS ret;
+ 
+@@ -2238,7 +2238,7 @@
+     } *params32 = args;
+     struct wg_muxer_create_params params =
+     {
+-        .format = ULongToPtr(params32->format),
++        .format = wg_guest_ptr(params32->format),
+     };
+     NTSTATUS ret;
+ 
+@@ -2259,7 +2259,7 @@
+     {
+         .muxer = params32->muxer,
+         .stream_id = params32->stream_id,
+-        .format = ULongToPtr(params32->format),
++        .format = wg_guest_ptr(params32->format),
+     };
+     return wg_muxer_add_stream(&params);
+ }
+@@ -2275,7 +2275,7 @@
+     struct wg_muxer_push_sample_params params =
+     {
+         .muxer = params32->muxer,
+-        .sample = ULongToPtr(params32->sample),
++        .sample = wg_guest_ptr(params32->sample),
+         .stream_id = params32->stream_id,
+     };
+     return wg_muxer_push_sample(&params);
+@@ -2293,7 +2293,7 @@
+     struct wg_muxer_read_data_params params =
+     {
+         .muxer = params32->muxer,
+-        .buffer = ULongToPtr(params32->buffer),
++        .buffer = wg_guest_ptr(params32->buffer),
+         .size = params32->size,
+         .offset = params32->offset,
+     };
+@@ -2305,10 +2305,16 @@
+     return ret;
+ }
+ 
++static NTSTATUS wow64_wg_init_gstreamer(void *args)
++{
++    wg_wow64_process = TRUE;
++    return wg_init_gstreamer(args);
++}
++
+ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+ {
+ #define X64(name) [unix_ ## name] = wow64_ ## name
+-    X(wg_init_gstreamer),
++    X64(wg_init_gstreamer),
+ 
+     X(wg_parser_create),
+     X(wg_parser_destroy),
+@@ -2359,4 +2365,9 @@
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_wg_funcs_count);
+ 
++
++/* ProtonMac (Wine 0292): reachable from 32-bit callers through the generic WoW64
++ * unix call; the thunks above translate every guest pointer they dereference. */
++const unsigned int __wine_protonmac_wow64_generic_funcs_count = ARRAYSIZE(__wine_unix_call_wow64_funcs);
++
+ #endif  /* _WIN64 */

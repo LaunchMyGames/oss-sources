@@ -1,0 +1,98 @@
+From 7caeaab8-94ad-40c5-92eb-c8f2c9834916 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] certutil: add fail-closed ProtonMac root install command
+
+diff --git a/programs/certutil/main.c b/programs/certutil/main.c
+--- a/programs/certutil/main.c
++++ b/programs/certutil/main.c
+@@ -21,3 +21,85 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(certutil);
+ 
++#define PROTONMAC_ROOT_MAX_PEM_SIZE (64 * 1024)
++enum protonmac_root_error { PROTONMAC_ROOT_BAD_ARGUMENT = 10, PROTONMAC_ROOT_FILE_ERROR,
++    PROTONMAC_ROOT_PEM_ERROR, PROTONMAC_ROOT_HASH_ERROR, PROTONMAC_ROOT_POLICY_ERROR,
++    PROTONMAC_ROOT_STORE_ERROR, PROTONMAC_ROOT_MISMATCH_ERROR };
++
++static BOOL protonmac_lowerhex(const WCHAR *s, DWORD n)
++{
++    DWORD i;
++    if (lstrlenW(s) != n) return FALSE;
++    for (i = 0; i < n; ++i) if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return FALSE;
++    return TRUE;
++}
++static void protonmac_hex(const BYTE *in, DWORD n, char *out)
++{
++    static const char hex[] = "0123456789abcdef"; DWORD i;
++    for (i = 0; i < n; ++i) { out[2*i] = hex[in[i] >> 4]; out[2*i+1] = hex[in[i] & 15]; } out[2*n] = 0;
++}
++static BOOL protonmac_hex_matches(const WCHAR *wide, const char *narrow)
++{
++    DWORD i;
++    for (i = 0; narrow[i]; ++i) if (wide[i] != narrow[i]) return FALSE;
++    return !wide[i];
++}
++static BOOL protonmac_pem(const char *p, DWORD n)
++{
++    static const char begin[] = "-----BEGIN CERTIFICATE-----", end[] = "-----END CERTIFICATE-----";
++    DWORD a = 0, b, i, begins = 0, ends = 0;
++    while (a < n && (p[a] == ' ' || p[a] == '\t' || p[a] == '\r' || p[a] == '\n')) ++a;
++    if (n - a < sizeof(begin)-1 || memcmp(p+a, begin, sizeof(begin)-1)) return FALSE;
++    for (b = a + sizeof(begin)-1; b + sizeof(end)-1 <= n && memcmp(p+b, end, sizeof(end)-1); ++b) ;
++    if (b + sizeof(end)-1 > n) return FALSE;
++    for (i = 0; i + sizeof(begin)-1 <= n; ++i) if (!memcmp(p+i, begin, sizeof(begin)-1)) ++begins;
++    for (i = 0; i + sizeof(end)-1 <= n; ++i) if (!memcmp(p+i, end, sizeof(end)-1)) ++ends;
++    if (begins != 1 || ends != 1) return FALSE;
++    for (i = a + sizeof(begin)-1; i < b; ++i)
++        if (!((p[i] >= 'A' && p[i] <= 'Z') || (p[i] >= 'a' && p[i] <= 'z') ||
++              (p[i] >= '0' && p[i] <= '9') || p[i] == '+' || p[i] == '/' || p[i] == '=' ||
++              p[i] == ' ' || p[i] == '\t' || p[i] == '\r' || p[i] == '\n')) return FALSE;
++    for (i = b + sizeof(end)-1; i < n; ++i) if (!(p[i] == ' ' || p[i] == '\t' || p[i] == '\r' || p[i] == '\n')) return FALSE;
++    return TRUE;
++}
++static int protonmac_add_root_v1(const WCHAR *path, const WCHAR *sha256_arg, const WCHAR *sha1_arg)
++{
++    HANDLE f = INVALID_HANDLE_VALUE; LARGE_INTEGER size; DWORD got, der_size, n256 = 32, n1 = 20, use_size = 1, bc_size = 0;
++    char *pem = NULL, hex256[65], hex1[41]; BYTE *der = NULL, hash256[32], hash1[20], usage[1];
++    PCCERT_CONTEXT cert = NULL, old = NULL, check = NULL; HCERTSTORE store = NULL; PCERT_EXTENSION ext;
++    CERT_BASIC_CONSTRAINTS2_INFO *bc = NULL; CRYPT_HASH_BLOB blob; int result = PROTONMAC_ROOT_FILE_ERROR;
++    if (!protonmac_lowerhex(sha256_arg, 64) || !protonmac_lowerhex(sha1_arg, 40)) return PROTONMAC_ROOT_BAD_ARGUMENT;
++    f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++    if (f == INVALID_HANDLE_VALUE || !GetFileSizeEx(f, &size) || size.QuadPart < 1 || size.QuadPart > PROTONMAC_ROOT_MAX_PEM_SIZE) goto done;
++    if (!(pem = HeapAlloc(GetProcessHeap(), 0, size.QuadPart + 1)) || !ReadFile(f, pem, size.QuadPart, &got, NULL) || got != size.QuadPart) goto done;
++    pem[got] = 0;
++    if (!protonmac_pem(pem, got) || !CryptStringToBinaryA(pem, got, CRYPT_STRING_BASE64HEADER, NULL, &der_size, NULL, NULL) ||
++        !(der = HeapAlloc(GetProcessHeap(), 0, der_size)) || !CryptStringToBinaryA(pem, got, CRYPT_STRING_BASE64HEADER, der, &der_size, NULL, NULL) ||
++        !(cert = CertCreateCertificateContext(X509_ASN_ENCODING, der, der_size))) { result = PROTONMAC_ROOT_PEM_ERROR; goto done; }
++    if (!CryptHashCertificate2(L"SHA256", 0, NULL, cert->pbCertEncoded, cert->cbCertEncoded, hash256, &n256) || n256 != sizeof(hash256) ||
++        !CryptHashCertificate2(L"SHA1", 0, NULL, cert->pbCertEncoded, cert->cbCertEncoded, hash1, &n1) || n1 != sizeof(hash1))
++        { result = PROTONMAC_ROOT_HASH_ERROR; goto done; }
++    protonmac_hex(hash256, sizeof(hash256), hex256); protonmac_hex(hash1, sizeof(hash1), hex1);
++    if (!protonmac_hex_matches(sha256_arg, hex256) || !protonmac_hex_matches(sha1_arg, hex1)) { result = PROTONMAC_ROOT_HASH_ERROR; goto done; }
++    ext = CertFindExtension(szOID_BASIC_CONSTRAINTS2, cert->pCertInfo->cExtension, cert->pCertInfo->rgExtension);
++    if (!ext || !CryptDecodeObjectEx(X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, ext->Value.pbData, ext->Value.cbData, CRYPT_DECODE_ALLOC_FLAG, NULL, &bc, &bc_size) ||
++        !bc->fCA || !CertCompareCertificateName(X509_ASN_ENCODING, &cert->pCertInfo->Subject, &cert->pCertInfo->Issuer) ||
++        !CertFindExtension(szOID_KEY_USAGE, cert->pCertInfo->cExtension, cert->pCertInfo->rgExtension) ||
++        !CertGetIntendedKeyUsage(X509_ASN_ENCODING, cert->pCertInfo, usage, use_size) || !(usage[0] & CERT_KEY_CERT_SIGN_KEY_USAGE))
++        { result = PROTONMAC_ROOT_POLICY_ERROR; goto done; }
++    store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_OPEN_EXISTING_FLAG, L"ROOT");
++    if (!store) { result = PROTONMAC_ROOT_STORE_ERROR; goto done; }
++    blob.cbData = sizeof(hash1); blob.pbData = hash1;
++    old = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_SHA1_HASH, &blob, NULL);
++    if (old) { if (old->cbCertEncoded != cert->cbCertEncoded || memcmp(old->pbCertEncoded, cert->pbCertEncoded, cert->cbCertEncoded)) { result = PROTONMAC_ROOT_MISMATCH_ERROR; goto done; }
++        printf("{\"contract\":\"protonmac-root-v1\",\"result\":\"existing\",\"sha1\":\"%s\"}\n", hex1); result = 0; goto done; }
++    if (!CertAddCertificateContextToStore(store, cert, CERT_STORE_ADD_NEW, NULL)) { result = PROTONMAC_ROOT_STORE_ERROR; goto done; }
++    check = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_SHA1_HASH, &blob, NULL);
++    if (!check || check->cbCertEncoded != cert->cbCertEncoded || memcmp(check->pbCertEncoded, cert->pbCertEncoded, cert->cbCertEncoded)) { result = PROTONMAC_ROOT_MISMATCH_ERROR; goto done; }
++    printf("{\"contract\":\"protonmac-root-v1\",\"result\":\"installed\",\"sha1\":\"%s\"}\n", hex1); result = 0;
++done:
++    if (check) CertFreeCertificateContext(check); if (old) CertFreeCertificateContext(old); if (store) CertCloseStore(store, 0);
++    if (bc) LocalFree(bc); if (cert) CertFreeCertificateContext(cert); if (der) HeapFree(GetProcessHeap(), 0, der);
++    if (pem) HeapFree(GetProcessHeap(), 0, pem); if (f != INVALID_HANDLE_VALUE) CloseHandle(f); return result;
++}
++
+ static HRESULT decode_hex(const WCHAR *from, const WCHAR *into)
+@@ -93,3 +175,5 @@ int __cdecl wmain(int argc, WCHAR *argv[])
+     if (argc == 4 && !wcscmp(argv[1], L"-decodehex"))
+         hres = decode_hex(argv[2], argv[3]);
++    else if (argc == 5 && !wcscmp(argv[1], L"-protonmac-add-root-v1"))
++        return protonmac_add_root_v1(argv[2], argv[3], argv[4]);
+     else /* not a recognized command */

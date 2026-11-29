@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac <protonmac@local>
+Date: Tue, 1 Sep 2026 12:00:00 +0000
+Subject: [PATCH] wow64: Scope nonalertable wait-single pin release
+
+Copy an optional wait timeout into native high memory before the nonalertable
+NtWaitForSingleObject service runs, then bracket that service with a
+versioned FEX begin/end scope only when mutable execution is actually
+admitted.  Frozen and diagnostic shadow modes keep the existing pointer
+translation path.
+---
+diff --git a/dlls/wow64/sync.c b/dlls/wow64/sync.c
+index 8cc0ddd..be930cf 100644
+--- a/dlls/wow64/sync.c
++++ b/dlls/wow64/sync.c
+@@ -1847,11 +1847,46 @@ NTSTATUS WINAPI wow64_NtWaitForMultipleObjects( UINT *args )
+ /**********************************************************************
+  *           wow64_NtWaitForSingleObject
+  */
+-NTSTATUS WINAPI wow64_NtWaitForSingleObject( UINT *args )
++static NTSTATUS wait_for_single_object_with_protonmac_scope(
++    HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
+-    HANDLE handle = get_handle( &args );
+-    BOOLEAN alertable = get_ulong( &args );
+-    const LARGE_INTEGER *timeout = get_ptr( &args );
++    const LARGE_INTEGER *native_timeout = timeout;
++
++    if (protonmac_shadow_required && protonmac_wow64_mutable_execution &&
++        !alertable)
++    {
++        PMWOW64WaitSingleObjectScopeV1 scope = {
++            sizeof(scope), PM_WOW64_WAIT_SINGLE_OBJECT_ABI_VERSION_V1
++        };
++        LARGE_INTEGER native_timeout_storage;
++        NTSTATUS status;
++
++        if (timeout)
++        {
++            const LARGE_INTEGER *logical_timeout = protonmac_wow64_guest_ptr_optional(
++                timeout, sizeof(*timeout), PROTONMAC_WOW64_GUEST_ACCESS_READ );
++            if (!logical_timeout) return STATUS_ACCESS_VIOLATION;
++            native_timeout_storage = *logical_timeout;
++            native_timeout = &native_timeout_storage;
++        }
++        if (!pBTCpuProtonMacBeginWOW64WaitSingleObjectV1 ||
++            !pBTCpuProtonMacEndWOW64WaitSingleObjectV1)
++            return STATUS_NOT_SUPPORTED;
++        if ((status = pBTCpuProtonMacBeginWOW64WaitSingleObjectV1( &scope )))
++            return status;
++        status = NtWaitForSingleObject( handle, FALSE, native_timeout );
++        {
++            NTSTATUS end_status =
++                pBTCpuProtonMacEndWOW64WaitSingleObjectV1( &scope );
++            if (end_status)
++            {
++                NtTerminateProcess( GetCurrentProcess(), end_status );
++                RtlRaiseStatus( end_status );
++                return end_status;
++            }
++        }
++        return status;
++    }
+ 
+     if (protonmac_shadow_required)
+     {
+@@ -1860,9 +1895,20 @@ NTSTATUS WINAPI wow64_NtWaitForSingleObject( UINT *args )
+         timeout = protonmac_wow64_guest_ptr_optional(
+             timeout, sizeof(*timeout), PROTONMAC_WOW64_GUEST_ACCESS_READ );
+         if (logical_timeout && !timeout) return STATUS_ACCESS_VIOLATION;
++        native_timeout = timeout;
+     }
+ 
+-    return NtWaitForSingleObject( handle, alertable, timeout );
++    return NtWaitForSingleObject( handle, alertable, native_timeout );
++}
++
++NTSTATUS WINAPI wow64_NtWaitForSingleObject( UINT *args )
++{
++    HANDLE handle = get_handle( &args );
++    BOOLEAN alertable = get_ulong( &args );
++    const LARGE_INTEGER *timeout = get_ptr( &args );
++
++    return wait_for_single_object_with_protonmac_scope(
++        handle, alertable, timeout );
+ }
+ 
+ 
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+index 4650d9a..8700cb0 100644
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -166,6 +166,9 @@ C_ASSERT( sizeof(PMWOW64NativeNtdllHandleProofV1) == 32 );
+ C_ASSERT( offsetof(PMWOW64NativeNtdllHandleProofV1, native_ntdll_handle) == 8 );
+ C_ASSERT( offsetof(PMWOW64NativeNtdllHandleProofV1, guest_ntdll_handle) == 16 );
+ C_ASSERT( offsetof(PMWOW64NativeNtdllHandleProofV1, catalog_generation) == 24 );
++C_ASSERT( sizeof(PMWOW64WaitSingleObjectScopeV1) == 48 );
++C_ASSERT( offsetof(PMWOW64WaitSingleObjectScopeV1, flags) == 8 );
++C_ASSERT( offsetof(PMWOW64WaitSingleObjectScopeV1, scope_serial) == 16 );
+ C_ASSERT( sizeof(struct FEXProtonMacWOW64ContextContinueV1) == 48 );
+ C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueV1, ServiceKind) == 16 );
+ C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueV1, LogicalContext) == 20 );
+@@ -234,6 +237,8 @@ NTSTATUS (WINAPI *pBTCpuProtonMacAbortWOW64ThreadCreateV2)( void ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacCompleteWOW64ThreadCreateV2)( HANDLE, const PMWOW64ThreadMemoryDescriptorV2 * ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64ThreadTeardownV2)( HANDLE ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacCompleteWOW64ThreadTeardownV2)( HANDLE, TEB * ) = NULL;
++NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64WaitSingleObjectV1)( PMWOW64WaitSingleObjectScopeV1 * ) = NULL;
++NTSTATUS (WINAPI *pBTCpuProtonMacEndWOW64WaitSingleObjectV1)( const PMWOW64WaitSingleObjectScopeV1 * ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64InternalMutationV1)( PMWOW64InternalMutationV1 * ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacEndWOW64InternalMutationV1)( const PMWOW64InternalMutationV1 *, NTSTATUS, BOOLEAN ) = NULL;
+ NTSTATUS (WINAPI *p__wine_protonmac_get_wow64_thread_staging_v2)( TEB *, PMWOW64ThreadMemoryDescriptorV2 * ) = NULL;
+@@ -1750,6 +1755,8 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     GET_PTR( BTCpuProtonMacCompleteWOW64ThreadCreateV2 );
+     GET_PTR( BTCpuProtonMacBeginWOW64ThreadTeardownV2 );
+     GET_PTR( BTCpuProtonMacCompleteWOW64ThreadTeardownV2 );
++    GET_PTR( BTCpuProtonMacBeginWOW64WaitSingleObjectV1 );
++    GET_PTR( BTCpuProtonMacEndWOW64WaitSingleObjectV1 );
+     GET_PTR( BTCpuProtonMacBeginWOW64InternalMutationV1 );
+     GET_PTR( BTCpuProtonMacEndWOW64InternalMutationV1 );
+     GET_PTR( __wine_get_unix_opcode );
+@@ -1795,6 +1802,8 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+             !pBTCpuProtonMacConfigureShadowMutableExtensionV2 ||
+             !pBTCpuProtonMacConfigureWOW64BootstrapDescriptorV1 ||
+             !pBTCpuProtonMacConfigureBopDescriptorV1 ||
++            !pBTCpuProtonMacBeginWOW64WaitSingleObjectV1 ||
++            !pBTCpuProtonMacEndWOW64WaitSingleObjectV1 ||
+             !pBTCpuProtonMacBeginWOW64InternalMutationV1 ||
+             !pBTCpuProtonMacEndWOW64InternalMutationV1 ||
+             !pBTCpuProtonMacEnterWOW64ApcV1 ||
+diff --git a/dlls/wow64/wow64_private.h b/dlls/wow64/wow64_private.h
+index a38f426..56d19c5 100644
+--- a/dlls/wow64/wow64_private.h
++++ b/dlls/wow64/wow64_private.h
+@@ -26,6 +26,7 @@
+ #include "wine/protonmac_shadow_copy_v2.h"
+ #include "wine/protonmac_shadow_logical_protection_v1.h"
+ #include "wine/protonmac_wow64_bootstrap_v1.h"
++#include "wine/protonmac_wow64_wait_single_v1.h"
+ #include "wine/protonmac_wow64_thread_memory_v2.h"
+ #include "wine/protonmac_wow64_internal_mutation_v1.h"
+ #include "wine/protonmac_wow64_async_io_v1.h"
+@@ -80,6 +81,8 @@ extern NTSTATUS (WINAPI *pBTCpuProtonMacAbortWOW64ThreadCreateV2)( void );
+ extern NTSTATUS (WINAPI *pBTCpuProtonMacCompleteWOW64ThreadCreateV2)( HANDLE, const PMWOW64ThreadMemoryDescriptorV2 * );
+ extern NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64ThreadTeardownV2)( HANDLE );
+ extern NTSTATUS (WINAPI *pBTCpuProtonMacCompleteWOW64ThreadTeardownV2)( HANDLE, TEB * );
++extern NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64WaitSingleObjectV1)( PMWOW64WaitSingleObjectScopeV1 * );
++extern NTSTATUS (WINAPI *pBTCpuProtonMacEndWOW64WaitSingleObjectV1)( const PMWOW64WaitSingleObjectScopeV1 * );
+ extern NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64InternalMutationV1)( PMWOW64InternalMutationV1 * );
+ extern NTSTATUS (WINAPI *pBTCpuProtonMacEndWOW64InternalMutationV1)( const PMWOW64InternalMutationV1 *, NTSTATUS, BOOLEAN );
+ extern NTSTATUS (WINAPI *p__wine_protonmac_get_wow64_thread_staging_v2)( TEB *, PMWOW64ThreadMemoryDescriptorV2 * );
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 48e5867..44640df 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1144,6 +1144,7 @@ SOURCES = \
+ 	wine/protonmac_wow64_apc_v1.h \
+ 	wine/protonmac_wow64_borrowed_continue_v1.h \
+ 	wine/protonmac_wow64_context_continue_v1.h \
++	wine/protonmac_wow64_wait_single_v1.h \
+ 	wine/protonmac_wow64_thread_activation_v1.h \
+ 	wine/protonmac_wow64_thread_memory_v2.h \
+ 	wine/protonmac_wow64_unixcall_v1.h \
+diff --git a/include/wine/protonmac_wow64_wait_single_v1.h b/include/wine/protonmac_wow64_wait_single_v1.h
+new file mode 100644
+index 0000000..4034ae6
+--- /dev/null
++++ b/include/wine/protonmac_wow64_wait_single_v1.h
+@@ -0,0 +1,17 @@
++/* Keep byte-for-byte in sync with FEX Source/Windows/include/wine/protonmac_wow64_wait_single_v1.h. */
++#pragma once
++
++#include <stdint.h>
++
++#define PM_WOW64_WAIT_SINGLE_OBJECT_ABI_VERSION_V1 UINT32_C(1)
++#define PM_WOW64_WAIT_SINGLE_OBJECT_RELEASED_PIN_V1 (UINT32_C(1) << 0)
++
++typedef struct PMWOW64WaitSingleObjectScopeV1
++{
++    uint32_t struct_size;
++    uint32_t abi_version;
++    uint32_t flags;
++    uint32_t reserved0;
++    uint64_t scope_serial;
++    uint64_t reserved[3];
++} PMWOW64WaitSingleObjectScopeV1;
+-- 
+2.47.3

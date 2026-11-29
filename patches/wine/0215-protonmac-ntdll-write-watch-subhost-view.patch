@@ -1,0 +1,49 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: clear write watch on sub-host-page views
+
+  On a 16 KiB host page, virtual_handle_fault clears VPROT_WRITEWATCH over
+  the whole host page.  update_vprot_bits needs a range inside one view
+  (find_view), so for a MEM_WRITE_WATCH allocation smaller than a host page
+  (0x1000 or 0x2000) it returned FALSE and the first write raised
+  STATUS_ACCESS_DENIED (c0000022) instead of being recorded.
+
+  Age of Empires II: DE, once its restore table loads, writes a fresh
+  4 KiB write-watched buffer at AoE2DE_s.exe+0x2bcf7ec
+  (movups [rax],xmm6) and dies on the unhandled c0000022.
+
+  Clamp the cleared range to the part of the host page inside the
+  faulting view.  Known limit: the host page becomes writable as a whole,
+  so a second write-watched view sharing that 16 KiB host page stops
+  faulting and its writes are not recorded (before this change its first
+  write raised c0000022 instead).
+
+  Reproducer: Support/Repro/core0227/illegal-insn/writewatch.exe
+  (3/7 FAIL -> 0/7 on a scratch core0227 runtime).
+
+---
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -14029,8 +14029,21 @@
+                 if (protonmac_is_shadow_view( view ))
+                     ret = protonmac_stage_deferred_fault_locked( data, view, page, fault_page_size,
+                                                                  vprot, PROTONMAC_DEFERRED_FAULT_WRITEWATCH, NULL );
+-                else if (!update_vprot_bits( page, fault_page_size, 0, VPROT_WRITEWATCH ))
+-                    ret = STATUS_ACCESS_DENIED;
++                else
++                {
++                    /* The host page can be larger than the view (a 4 KiB MEM_WRITE_WATCH
++                     * allocation on a 16 KiB host page); update_vprot_bits needs a range
++                     * inside one view, so clear the bits on the part of the host page
++                     * that belongs to the faulting view. */
++                    char *start = page, *end = page + fault_page_size;
++
++                    if (view && start < (char *)view->base) start = view->base;
++                    if (view && end > (char *)view->base + view->size)
++                        end = (char *)view->base + view->size;
++                    if (!view || start >= end ||
++                        !update_vprot_bits( start, end - start, 0, VPROT_WRITEWATCH ))
++                        ret = STATUS_ACCESS_DENIED;
++                }
+             }
+         }
+         /* ignore fault if page is writable now */

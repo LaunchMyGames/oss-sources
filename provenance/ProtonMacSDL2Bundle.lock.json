@@ -1,0 +1,101 @@
+{
+  "architecture": "arm64",
+  "build": {
+    "commonCMakeArguments": [
+      "-G",
+      "Unix Makefiles",
+      "-DCMAKE_MAKE_PROGRAM=/usr/bin/make",
+      "-DCMAKE_BUILD_TYPE=Release",
+      "-DCMAKE_OSX_ARCHITECTURES=arm64",
+      "-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0",
+      "-DCMAKE_C_COMPILER=/usr/bin/clang",
+      "-DCMAKE_OBJC_COMPILER=/usr/bin/clang",
+      "-DCMAKE_C_FLAGS_RELEASE=-O2 -DNDEBUG -ffile-prefix-map=$BUILD_ROOT=/protonmac/sdl2/build",
+      "-DCMAKE_OBJC_FLAGS_RELEASE=-O2 -DNDEBUG -ffile-prefix-map=$BUILD_ROOT=/protonmac/sdl2/build",
+      "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-reproducible",
+      "-DCMAKE_INSTALL_NAME_DIR=@rpath",
+      "-DCMAKE_BUILD_WITH_INSTALL_NAME_DIR=ON",
+      "-DCMAKE_SKIP_BUILD_RPATH=TRUE",
+      "-DCMAKE_IGNORE_PREFIX_PATH=/opt/homebrew;/usr/local",
+      "-DPKG_CONFIG_EXECUTABLE=/usr/bin/false"
+    ],
+    "environment": {
+      "LANG": "C",
+      "LC_ALL": "C",
+      "MACOSX_DEPLOYMENT_TARGET": "14.0",
+      "SOURCE_DATE_EPOCH": "0",
+      "ZERO_AR_DATE": "1"
+    },
+    "independentBuildCount": 2,
+    "sdl2CMakeArguments": [
+      "-DSDL_SHARED=ON",
+      "-DSDL_STATIC=OFF",
+      "-DSDL_TEST=OFF",
+      "-DSDL_RPATH=OFF",
+      "-DSDL_AUDIO=OFF",
+      "-DSDL_VIDEO=OFF",
+      "-DSDL_RENDER=OFF",
+      "-DSDL_POWER=OFF",
+      "-DSDL_LOCALE=OFF",
+      "-DSDL_MISC=OFF",
+      "-DSDL_JOYSTICK=ON",
+      "-DSDL_HAPTIC=ON",
+      "-DSDL_SENSOR=ON",
+      "-DSDL_HIDAPI=ON",
+      "-DSDL_HIDAPI_LIBUSB=OFF"
+    ],
+    "uuidNormalization": "sha256-zero-uuid-and-code-signature-v1"
+  },
+  "deployable": false,
+  "kind": "protonmac-sdl2-bundle-lock",
+  "minimumMacOS": "14.0",
+  "schemaVersion": 1,
+  "sdkVersion": "26.5",
+  "source": {
+    "archiveFilename": "SDL2-2.32.10.tar.gz",
+    "artifactFilename": "libSDL2-2.0.0.dylib",
+    "destinationFilename": "libSDL2-2.0.0.dylib",
+    "ignoredArchiveSymlinkPrefix": "SDL2-2.32.10/android-project-ant/",
+    "license": {
+      "sha256": "97f35b302b361680ec1e891e95d2d52097bb95abff361434916d99dc1305f127",
+      "sourceRelativePath": "LICENSE.txt",
+      "spdx": "Zlib"
+    },
+    "normalizedBuildSha256": "fa225bdbfeda442462d8b23ed282e85ec42a633bf05599c9b75fc2bc10be184a",
+    "normalizedUUID": "12641833-716E-52B4-9B90-244621B03EDD",
+    "postRewriteDependencies": [
+      "/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon",
+      "/System/Library/Frameworks/Cocoa.framework/Versions/A/Cocoa",
+      "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+      "/System/Library/Frameworks/CoreHaptics.framework/Versions/A/CoreHaptics",
+      "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo",
+      "/System/Library/Frameworks/ForceFeedback.framework/Versions/A/ForceFeedback",
+      "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+      "/System/Library/Frameworks/GameController.framework/Versions/A/GameController",
+      "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit",
+      "/usr/lib/libSystem.B.dylib",
+      "/usr/lib/libobjc.A.dylib"
+    ],
+    "postRewriteInstallName": "@loader_path/libSDL2-2.0.0.dylib",
+    "preRewriteDependencies": [
+      "/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon",
+      "/System/Library/Frameworks/Cocoa.framework/Versions/A/Cocoa",
+      "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+      "/System/Library/Frameworks/CoreHaptics.framework/Versions/A/CoreHaptics",
+      "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo",
+      "/System/Library/Frameworks/ForceFeedback.framework/Versions/A/ForceFeedback",
+      "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+      "/System/Library/Frameworks/GameController.framework/Versions/A/GameController",
+      "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit",
+      "/usr/lib/libSystem.B.dylib",
+      "/usr/lib/libobjc.A.dylib"
+    ],
+    "preRewriteInstallName": "@rpath/libSDL2-2.0.0.dylib",
+    "runtimeSha256": "4de54b1f9cab788c8f419af69da2f436db257de1f333e107631541bb6c59a95f",
+    "sha256": "5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165",
+    "sourceDirectory": "SDL2-2.32.10",
+    "url": "https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz",
+    "version": "2.32.10"
+  },
+  "stage": "build-input"
+}

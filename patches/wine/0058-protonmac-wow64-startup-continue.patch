@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000059 Mon Sep 17 00:00:00 2001
+From: ProtonMac <protonmac@local>
+Date: Fri, 28 Aug 2026 23:00:00 +0000
+Subject: [PATCH] wow64: authenticate the one-shot startup Continue
+
+Route only signal_start_thread's exact NtContinue(TRUE) through a bounded
+provider-owned transaction after the exception path reports no active borrow.
+Keep ordinary, APC, and exception Continue behavior separate.
+---
+
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -36,6 +36,7 @@
+ #include "wine/protonmac_wow64_apc_v1.h"
+ #include "wine/protonmac_wow64_exception_v1.h"
+ #include "wine/protonmac_wow64_borrowed_continue_v1.h"
++#include "wine/protonmac_wow64_context_continue_v1.h"
+ #include "wine/protonmac_wow64_thread_activation_v1.h"
+ #include "wow64_private.h"
+ #include "wine/debug.h"
+@@ -142,6 +143,17 @@
+ C_ASSERT( offsetof(PMWOW64NativeNtdllHandleProofV1, native_ntdll_handle) == 8 );
+ C_ASSERT( offsetof(PMWOW64NativeNtdllHandleProofV1, guest_ntdll_handle) == 16 );
+ C_ASSERT( offsetof(PMWOW64NativeNtdllHandleProofV1, catalog_generation) == 24 );
++C_ASSERT( sizeof(struct FEXProtonMacWOW64ContextContinueV1) == 48 );
++C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueV1, ServiceKind) == 16 );
++C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueV1, LogicalContext) == 20 );
++C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueV1, ContinueArgs) == 24 );
++C_ASSERT( sizeof(struct FEXProtonMacWOW64ContextContinueResultV1) == 64 );
++C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueResultV1, Disposition) == 12 );
++C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueResultV1, Generation) == 16 );
++C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueResultV1, SourceEpoch) == 24 );
++C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueResultV1, ResultEpoch) == 32 );
++C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueResultV1, CommitCount) == 40 );
++C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueResultV1, Reserved2) == 48 );
+ 
+ /* cpu backend dll functions */
+ /* the function prototypes most likely differ from Windows */
+@@ -173,6 +185,9 @@
+ static NTSTATUS (WINAPI *pBTCpuProtonMacContinueWOW64ExceptionV1)(
+     const struct FEXProtonMacWOW64ExceptionContinueV1 *,
+     struct FEXProtonMacWOW64ExceptionContinueResultV1 *);
++static NTSTATUS (WINAPI *pBTCpuProtonMacContinueWOW64ContextV1)(
++    const struct FEXProtonMacWOW64ContextContinueV1 *,
++    struct FEXProtonMacWOW64ContextContinueResultV1 *);
+ static void     (WINAPI *pBTCpuThreadInit)(void);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacActivateWOW64ThreadV1)(PMWOW64ThreadActivationV1 *);
+ static void     (WINAPI *pBTCpuSimulate)(void) __attribute__((used));
+@@ -904,7 +919,7 @@
+ /**********************************************************************
+  *           wow64_NtContinueEx
+  */
+-NTSTATUS WINAPI wow64_NtContinueEx( UINT *args )
++static NTSTATUS wow64_NtContinueCommon( UINT *args, BOOL is_ntcontinue )
+ {
+     void *context = get_ptr( &args );
+     KCONTINUE_ARGUMENT *cont_args = get_ptr( &args );
+@@ -912,7 +927,7 @@
+     struct user_apc_frame *apc_head = NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST];
+     struct user_apc_frame *frame = apc_head;
+     NTSTATUS status;
+-    BOOL alertable, exception_continue = FALSE;
++    BOOL alertable, exception_continue = FALSE, startup_continue = FALSE;
+ 
+     while (frame && frame->wow_context != context) frame = frame->prev_frame;
+     if (protonmac_wow64_mutable_execution && frame)
+@@ -956,14 +971,54 @@
+            exception transaction. Never dereference a logical low pointer. */
+         if ((UINT_PTR)cont_args > 0xff) return STATUS_NOT_SUPPORTED;
+         status = pBTCpuProtonMacContinueWOW64ExceptionV1( &input, &result );
++        /* Initial i386 loader startup is deliberately not an exception
++           borrow.  Only its one-shot, attested context may consume this
++           exact NO_CALLBACK_ACTIVE result; every other error remains final. */
++        if (status == STATUS_NO_CALLBACK_ACTIVE)
++        {
++            struct FEXProtonMacWOW64ContextContinueV1 startup =
++                { sizeof(startup), FEX_PROTONMAC_WOW64_CONTEXT_CONTINUE_ABI_V1,
++                  FEX_PROTONMAC_WOW64_CONTEXT_CONTINUE_MACHINE_I386_V1,
++                  FEX_PROTONMAC_WOW64_CONTEXT_CONTINUE_FLAGS_REQUIRED_V1,
++                  is_ntcontinue ? FEX_PROTONMAC_WOW64_CONTEXT_CONTINUE_NTCONTINUE_V1 : 0,
++                  PtrToUlong( context ), (UINT_PTR)cont_args, { 0, 0 } };
++            struct FEXProtonMacWOW64ContextContinueResultV1 startup_result =
++                { sizeof(startup_result),
++                  FEX_PROTONMAC_WOW64_CONTEXT_CONTINUE_ABI_V1,
++                  0, 0, 0, 0, 0, 0, { 0, 0 } };
++            if (!is_ntcontinue || (UINT_PTR)cont_args != 1)
++                return STATUS_NO_CALLBACK_ACTIVE;
++            status = pBTCpuProtonMacContinueWOW64ContextV1
++                ? pBTCpuProtonMacContinueWOW64ContextV1(
++                    &startup, &startup_result ) : STATUS_NOT_SUPPORTED;
++            if (status) return status;
++            if (startup_result.StructSize != sizeof(startup_result) ||
++                startup_result.ABIVersion !=
++                    FEX_PROTONMAC_WOW64_CONTEXT_CONTINUE_ABI_V1 ||
++                startup_result.ReturnValue ||
++                startup_result.Disposition !=
++                    FEX_PROTONMAC_WOW64_CONTEXT_CONTINUE_CONSUMED_V1 ||
++                startup_result.Generation == 0 ||
++                (startup_result.Generation & 1) ||
++                !startup_result.SourceEpoch ||
++                startup_result.ResultEpoch != startup_result.SourceEpoch + 1 ||
++                startup_result.CommitCount != 1 ||
++                startup_result.Reserved2[0] || startup_result.Reserved2[1])
++                return STATUS_INVALID_DEVICE_STATE;
++            status = STATUS_SUCCESS;
++            startup_continue = TRUE;
++        }
+         if (status) return status;
+-        if (result.StructSize != sizeof(result) ||
++        if (!startup_continue && (result.StructSize != sizeof(result) ||
+             result.ABIVersion != FEX_PROTONMAC_WOW64_EXCEPTION_ABI_V1 ||
+             result.Reserved || !result.Generation || (result.Generation & 1) ||
+-            !result.ContextEpoch)
++            !result.ContextEpoch))
+             return STATUS_INVALID_DEVICE_STATE;
+-        status = result.ReturnValue;
+-        exception_continue = TRUE;
++        if (!startup_continue)
++        {
++            status = result.ReturnValue;
++            exception_continue = TRUE;
++        }
+     }
+     else
+     {
+@@ -981,6 +1036,11 @@
+ 
+     if (alertable) NtTestAlert();
+     return status;
++}
++
++NTSTATUS WINAPI wow64_NtContinueEx( UINT *args )
++{
++    return wow64_NtContinueCommon( args, FALSE );
+ }
+ 
+ 
+@@ -989,7 +1049,7 @@
+  */
+ NTSTATUS WINAPI wow64_NtContinue( UINT *args )
+ {
+-    return wow64_NtContinueEx( args );
++    return wow64_NtContinueCommon( args, TRUE );
+ }
+ 
+ 
+@@ -1643,6 +1703,7 @@
+     GET_PTR( BTCpuProtonMacContinueWOW64ApcV1 );
+     GET_PTR( BTCpuProtonMacEnterWOW64ExceptionV1 );
+     GET_PTR( BTCpuProtonMacContinueWOW64ExceptionV1 );
++    GET_PTR( BTCpuProtonMacContinueWOW64ContextV1 );
+     GET_PTR( BTCpuSimulate );
+     GET_PTR( BTCpuFlushInstructionCache2 );
+     GET_PTR( BTCpuFlushInstructionCacheHeavy );
+@@ -1712,6 +1773,7 @@
+             !pBTCpuProtonMacContinueWOW64ApcV1 ||
+             !pBTCpuProtonMacEnterWOW64ExceptionV1 ||
+             !pBTCpuProtonMacContinueWOW64ExceptionV1 ||
++            !pBTCpuProtonMacContinueWOW64ContextV1 ||
+             !p__wine_protonmac_register_wow64_internal_mutation_v1 ||
+             !p__wine_protonmac_handle_wow64_deferred_fault_v1 ||
+             !p__wine_protonmac_get_wow64_thread_staging_v2 ||
+diff --git a/include/Makefile.in b/include/Makefile.in
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1143,6 +1143,7 @@
+ 	wine/protonmac_wow64_internal_mutation_v1.h \
+ 	wine/protonmac_wow64_apc_v1.h \
+ 	wine/protonmac_wow64_borrowed_continue_v1.h \
++	wine/protonmac_wow64_context_continue_v1.h \
+ 	wine/protonmac_wow64_thread_activation_v1.h \
+ 	wine/protonmac_wow64_thread_memory_v2.h \
+ 	wine/protonmac_wow64_unixcall_v1.h \
+diff --git a/include/wine/protonmac_wow64_context_continue_v1.h b/include/wine/protonmac_wow64_context_continue_v1.h
+new file mode 100644
+--- /dev/null
++++ b/include/wine/protonmac_wow64_context_continue_v1.h
+@@ -0,0 +1,35 @@
++/* Keep byte-for-byte in sync with FEX Source/Windows/include/wine/protonmac_wow64_context_continue_v1.h. */
++#pragma once
++
++#include <stdint.h>
++
++#define FEX_PROTONMAC_WOW64_CONTEXT_CONTINUE_ABI_V1 UINT32_C(1)
++#define FEX_PROTONMAC_WOW64_CONTEXT_CONTINUE_MACHINE_I386_V1 UINT32_C(0x014c)
++#define FEX_PROTONMAC_WOW64_CONTEXT_CONTINUE_FLAGS_REQUIRED_V1 UINT32_C(1)
++#define FEX_PROTONMAC_WOW64_CONTEXT_CONTINUE_NTCONTINUE_V1 UINT32_C(1)
++#define FEX_PROTONMAC_WOW64_CONTEXT_CONTINUE_CONSUMED_V1 UINT32_C(1)
++
++struct FEXProtonMacWOW64ContextContinueV1
++{
++    uint32_t StructSize;
++    uint32_t ABIVersion;
++    uint32_t Machine;
++    uint32_t Flags;
++    uint32_t ServiceKind;
++    uint32_t LogicalContext;
++    uint64_t ContinueArgs;
++    uint64_t Reserved[2];
++};
++
++struct FEXProtonMacWOW64ContextContinueResultV1
++{
++    uint32_t StructSize;
++    uint32_t ABIVersion;
++    uint32_t ReturnValue;
++    uint32_t Disposition;
++    uint64_t Generation;
++    uint64_t SourceEpoch;
++    uint64_t ResultEpoch;
++    uint64_t CommitCount;
++    uint64_t Reserved2[2];
++};

@@ -1,0 +1,43 @@
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index a47c10d..49f21c5 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1658,7 +1658,25 @@ static ULONG_PTR find_wow64_guest_export( HMODULE module, SIZE_T image_size,
+         fatal_error( "PE32 ntdll guest export %s exceeds 32-bit address space\n", name );
+     return guest_base + rva;
+ }
+ 
++static ULONG_PTR find_optional_wow64_guest_export( HMODULE module, SIZE_T image_size,
++                                                   const IMAGE_EXPORT_DIRECTORY *exports,
++                                                   ULONG_PTR guest_base, const char *name )
++{
++    ULONG_PTR host = find_named_export( module, exports, name );
++    ULONG_PTR rva;
++
++    if (!host) return 0;
++    if (host < (ULONG_PTR)module)
++        fatal_error( "PE32 ntdll export %s precedes high staging\n", name );
++    rva = host - (ULONG_PTR)module;
++    if (rva >= image_size)
++        fatal_error( "PE32 ntdll export %s is outside high staging\n", name );
++    if (guest_base >= limit_4g || rva >= limit_4g - guest_base)
++        fatal_error( "PE32 ntdll guest export %s exceeds 32-bit address space\n", name );
++    return guest_base + rva;
++}
++
+ static void load_ntdll_wow64_functions( HMODULE module, SIZE_T image_size, ULONG_PTR guest_base )
+ {
+     const IMAGE_EXPORT_DIRECTORY *exports;
+@@ -1681,7 +1699,10 @@ static void load_ntdll_wow64_functions( HMODULE module, SIZE_T image_size, ULONG
+     GET_FUNC( LdrSystemDllInitBlock );
+     GET_FUNC( RtlUserThreadStart );
+-    GET_FUNC( RtlpFreezeTimeBias );
+-    GET_FUNC( RtlpQueryProcessDebugInformationRemote );
++    pLdrSystemDllInitBlock->pRtlpFreezeTimeBias = find_optional_wow64_guest_export(
++        module, image_size, exports, guest_base, "RtlpFreezeTimeBias" );
++    pLdrSystemDllInitBlock->pRtlpQueryProcessDebugInformationRemote =
++        find_optional_wow64_guest_export( module, image_size, exports, guest_base,
++                                          "RtlpQueryProcessDebugInformationRemote" );
+ #undef GET_FUNC
+ 
+     p__wine_ctrl_routine = (void *)find_wow64_guest_export(

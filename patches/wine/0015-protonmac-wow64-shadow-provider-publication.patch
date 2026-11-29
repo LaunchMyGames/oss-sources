@@ -1,0 +1,572 @@
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -247,6 +247,7 @@
+ static uintptr_t protonmac_shadow_aperture_base;
+ static uintptr_t protonmac_shadow_kuser_host;
+ static PMShadowProviderV1 protonmac_shadow_provider;
++static PMShadowProviderV1 protonmac_wow64_shadow_provider;
+ static ULONG_PTR protonmac_wow64_params_guest;
+ static SIZE_T protonmac_wow64_params_size;
+ static UINT64 protonmac_wow64_bootstrap_generation;
+@@ -259,12 +260,24 @@
+     ULONG_PTR guest_base;
+     SIZE_T size;
+     UINT64 generation;
++    BYTE *page_vprot;
+ };
+ 
+ static struct protonmac_wow64_shadow_image
+     protonmac_wow64_shadow_images[PROTONMAC_WOW64_BOOTSTRAP_IMAGE_LIMIT];
+ static unsigned int protonmac_wow64_shadow_image_count;
+ static BOOL protonmac_wow64_shadow_images_finalized;
++static BOOL protonmac_wow64_shadow_catalog_poisoned;
++
++static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_translate_guest(
++    void *opaque, uint64_t guest_address, uint64_t requested_size,
++    uint32_t required_access, PMShadowSpanV1 *span );
++static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_reverse_host(
++    void *opaque, uintptr_t host_address, uint64_t requested_size,
++    uint32_t fault_access, PMShadowFaultV1 *fault );
++static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_validate_native_pointer(
++    void *opaque, uintptr_t pointer, uint64_t size, uint32_t boundary );
++static uint64_t PM_SHADOW_CALL_V1 protonmac_wow64_shadow_generation( void *opaque );
+ 
+ /* TEB allocation blocks */
+ static void *teb_block;
+@@ -969,6 +982,36 @@
+     protonmac_shadow_provider.validate_native_pointer = protonmac_shadow_validate_native_pointer;
+     protonmac_shadow_provider.invalidate = protonmac_shadow_invalidate;
+     protonmac_shadow_provider.generation = protonmac_shadow_generation;
++
++    /* This distinct static table describes the bounded WoW64 bootstrap
++       catalog.  FEX may stage its scalar prefix early only while its WoW64
++       implemented-capability mask is zero.  The callbacks remain closed at
++       generation zero until Wine finalizes the complete catalog, after which
++       it is frozen.  Guest activation still requires a distinct MUTABLE
++       provider and the later complete quiescence/epoch ABI. */
++    protonmac_wow64_shadow_provider.struct_size = sizeof(protonmac_wow64_shadow_provider);
++    protonmac_wow64_shadow_provider.abi_version = PM_SHADOW_ABI_VERSION_V1;
++    protonmac_wow64_shadow_provider.flags = PM_SHADOW_PROVIDER_SPARSE_SLOT_APERTURE_V1 |
++                                            PM_SHADOW_PROVIDER_RESERVED_HOST_RANGE_V1 |
++                                            PM_SHADOW_PROVIDER_HOST_CALLBACKS_ONLY_V1 |
++                                            PM_SHADOW_PROVIDER_FROZEN_BOOTSTRAP_V1;
++    protonmac_wow64_shadow_provider.guest_page_shift = 12;
++    protonmac_wow64_shadow_provider.host_slot_shift = 14;
++    protonmac_wow64_shadow_provider.identity_floor = PM_SHADOW_IDENTITY_FLOOR_V1;
++    protonmac_wow64_shadow_provider.shadow_aperture_base = protonmac_shadow_aperture_base;
++    protonmac_wow64_shadow_provider.shadow_aperture_size = PM_SHADOW_APERTURE_SIZE_V1;
++    protonmac_wow64_shadow_provider.opaque = &protonmac_wow64_shadow_provider;
++    protonmac_wow64_shadow_provider.begin_update = protonmac_shadow_begin_update;
++    protonmac_wow64_shadow_provider.end_update = protonmac_shadow_end_update;
++    protonmac_wow64_shadow_provider.map = protonmac_shadow_map;
++    protonmac_wow64_shadow_provider.protect = protonmac_shadow_protect;
++    protonmac_wow64_shadow_provider.unmap = protonmac_shadow_unmap;
++    protonmac_wow64_shadow_provider.translate_guest = protonmac_wow64_shadow_translate_guest;
++    protonmac_wow64_shadow_provider.reverse_host = protonmac_wow64_shadow_reverse_host;
++    protonmac_wow64_shadow_provider.validate_native_pointer =
++        protonmac_wow64_shadow_validate_native_pointer;
++    protonmac_wow64_shadow_provider.invalidate = protonmac_shadow_invalidate;
++    protonmac_wow64_shadow_provider.generation = protonmac_wow64_shadow_generation;
+     TRACE( "reserved ProtonMac shadow aperture %p-%p, KUSER host alias %p\n",
+            (void *)protonmac_shadow_aperture_base,
+            (void *)(protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1),
+@@ -987,13 +1030,15 @@
+     return &protonmac_shadow_provider;
+ }
+ 
+-/* The mutable WoW64 provider must not be published until FEX can quiesce every
+- * translated access across map/protect/unmap epochs.  V1 has no read-lease
+- * callback, so the first safe Wine slice only prepares bootstrap pages before
+- * the CPU backend starts and deliberately fails the later provider handoff. */
++/* The static table may be handed to the PE CPU DLL after KUSER publication.
++ * This is scalar staging, not catalog publication: generation stays zero and
++ * all readers fail closed until PE32 images are finalized.  The FEX stager
++ * must keep its implemented capability mask at zero and stop before guest
++ * translation; a frozen bootstrap table can never authorize activation. */
+ const void *protonmac_get_wow64_shadow_address_provider_v1(void)
+ {
+-    return NULL;
++    if (!protonmac_shadow_enabled || !protonmac_shadow_published) return NULL;
++    return &protonmac_wow64_shadow_provider;
+ }
+ 
+ static BOOL protonmac_wow64_ranges_overlap( ULONG_PTR first, SIZE_T first_size,
+@@ -1020,6 +1065,22 @@
+     return NULL;
+ }
+ 
++static struct protonmac_wow64_shadow_image *protonmac_wow64_find_guest_image_locked(
++    ULONG_PTR guest_address )
++{
++    unsigned int i;
++
++    for (i = 0; i < protonmac_wow64_shadow_image_count; ++i)
++    {
++        struct protonmac_wow64_shadow_image *image = &protonmac_wow64_shadow_images[i];
++
++        if (guest_address >= image->guest_base &&
++            guest_address - image->guest_base < image->size)
++            return image;
++    }
++    return NULL;
++}
++
+ static BOOL protonmac_wow64_guest_range_conflicts_locked( ULONG_PTR guest_base, SIZE_T size )
+ {
+     unsigned int i;
+@@ -1056,17 +1117,62 @@
+     return STATUS_SUCCESS;
+ }
+ 
++static NTSTATUS protonmac_wow64_poison_shadow_catalog_locked(void)
++{
++    NTSTATUS status = STATUS_SUCCESS;
++    unsigned int i;
++
++    for (i = 0; i < protonmac_wow64_shadow_image_count; ++i)
++    {
++        struct protonmac_wow64_shadow_image *image = &protonmac_wow64_shadow_images[i];
++
++        if (protonmac_wow64_release_guest_slots_locked( image->guest_base, image->size ))
++            status = STATUS_ACCESS_DENIED;
++        free( image->page_vprot );
++    }
++    if (protonmac_wow64_params_size &&
++        protonmac_wow64_release_guest_slots_locked( protonmac_wow64_params_guest,
++                                                    protonmac_wow64_params_size ))
++        status = STATUS_ACCESS_DENIED;
++
++    memset( protonmac_wow64_shadow_images, 0, sizeof(protonmac_wow64_shadow_images) );
++    protonmac_wow64_shadow_image_count = 0;
++    protonmac_wow64_params_guest = 0;
++    protonmac_wow64_params_size = 0;
++    protonmac_wow64_shadow_images_finalized = FALSE;
++    protonmac_wow64_shadow_catalog_poisoned = TRUE;
++    protonmac_wow64_bootstrap_generation = 0;
++    return status;
++}
++
+ static void protonmac_wow64_unregister_host_image_locked( const void *host_base )
+ {
+     struct protonmac_wow64_shadow_image *image;
++    NTSTATUS status;
+     unsigned int index;
+ 
+     if (!(image = protonmac_wow64_find_host_image_locked( host_base ))) return;
++    if (protonmac_wow64_shadow_images_finalized)
++    {
++        /* Frozen mappings cannot be edited.  Revoke every slot, remove every
++           descriptor and permanently close readers instead of leaving one
++           stale host view represented by an otherwise valid generation. */
++        status = protonmac_wow64_poison_shadow_catalog_locked();
++        if (status)
++        {
++            ERR( "failed to revoke a poisoned ProtonMac WoW64 shadow catalog\n" );
++            exit(1);
++        }
++        TRACE_(module)( "poisoned ProtonMac WoW64 shadow catalog during teardown\n" );
++        return;
++    }
+     if (protonmac_wow64_release_guest_slots_locked( image->guest_base, image->size ))
+     {
+         ERR( "failed to revoke ProtonMac WoW64 bootstrap image slots\n" );
+         exit(1);
+     }
++    free( image->page_vprot );
++    image->page_vprot = NULL;
+     index = image - protonmac_wow64_shadow_images;
+     --protonmac_wow64_shadow_image_count;
+     if (index != protonmac_wow64_shadow_image_count)
+@@ -1085,7 +1191,8 @@
+ 
+     if (!protonmac_shadow_enabled || !host_base) return 0;
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+-    if ((image = protonmac_wow64_find_host_image_locked( host_base )))
++    if (!protonmac_wow64_shadow_catalog_poisoned &&
++        (image = protonmac_wow64_find_host_image_locked( host_base )))
+         guest_base = image->guest_base;
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     return guest_base;
+@@ -1126,6 +1233,11 @@
+         return STATUS_NO_MEMORY;
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (protonmac_wow64_shadow_images_finalized || protonmac_wow64_shadow_catalog_poisoned)
++    {
++        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++        return STATUS_INVALID_DEVICE_STATE;
++    }
+     if (protonmac_wow64_params_size ||
+         protonmac_wow64_guest_range_conflicts_locked( base, size ))
+     {
+@@ -1165,6 +1277,11 @@
+     end = guest_base + size;
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (protonmac_wow64_shadow_images_finalized || protonmac_wow64_shadow_catalog_poisoned)
++    {
++        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++        return STATUS_INVALID_DEVICE_STATE;
++    }
+     if (!protonmac_wow64_params_size || guest_base < protonmac_wow64_params_guest ||
+         end > protonmac_wow64_params_guest + protonmac_wow64_params_size)
+     {
+@@ -3176,6 +3293,21 @@
+         view->size > PM_SHADOW_IDENTITY_FLOOR_V1 - base)
+         return STATUS_CONFLICTING_ADDRESSES;
+     *guest_base = base;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS protonmac_wow64_snapshot_image_vprot_locked(
++    struct protonmac_wow64_shadow_image *image )
++{
++    const SIZE_T page_count = image->size / PM_SHADOW_GUEST_PAGE_SIZE_V1;
++    SIZE_T i;
++
++    if (!page_count || image->size % PM_SHADOW_GUEST_PAGE_SIZE_V1 || image->page_vprot)
++        return STATUS_INVALID_DEVICE_STATE;
++    if (!(image->page_vprot = malloc( page_count ))) return STATUS_NO_MEMORY;
++    for (i = 0; i < page_count; ++i)
++        image->page_vprot[i] = get_page_vprot(
++            (const char *)image->host_base + i * PM_SHADOW_GUEST_PAGE_SIZE_V1 );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -3185,7 +3317,7 @@
+ 
+     for (offset = 0; offset < image->size; offset += PM_SHADOW_GUEST_PAGE_SIZE_V1)
+     {
+-        const BYTE vprot = get_page_vprot( (const char *)image->host_base + offset );
++        const BYTE vprot = image->page_vprot[offset / PM_SHADOW_GUEST_PAGE_SIZE_V1];
+         void *dst = (void *)(protonmac_shadow_aperture_base +
+                              (((image->guest_base + offset) >> 12) << 14));
+ 
+@@ -3208,7 +3340,7 @@
+ 
+     for (offset = 0; offset < image->size; offset += PM_SHADOW_GUEST_PAGE_SIZE_V1)
+     {
+-        const BYTE vprot = get_page_vprot( (const char *)image->host_base + offset );
++        const BYTE vprot = image->page_vprot[offset / PM_SHADOW_GUEST_PAGE_SIZE_V1];
+         const uintptr_t host = protonmac_shadow_aperture_base +
+                                (((image->guest_base + offset) >> 12) << 14);
+         int prot = PROT_NONE;
+@@ -3222,19 +3354,6 @@
+             return STATUS_ACCESS_DENIED;
+     }
+     return STATUS_SUCCESS;
+-}
+-
+-static NTSTATUS protonmac_wow64_revoke_all_images_locked(void)
+-{
+-    unsigned int i;
+-    NTSTATUS status = STATUS_SUCCESS;
+-
+-    for (i = 0; i < protonmac_wow64_shadow_image_count; ++i)
+-        if (protonmac_wow64_release_guest_slots_locked(
+-                protonmac_wow64_shadow_images[i].guest_base,
+-                protonmac_wow64_shadow_images[i].size ))
+-            status = STATUS_ACCESS_DENIED;
+-    return status;
+ }
+ 
+ static NTSTATUS protonmac_wow64_register_shadow_image_locked( struct file_view *view,
+@@ -3247,7 +3366,8 @@
+     NTSTATUS status;
+ 
+     if ((status = protonmac_wow64_image_guest_base( view, image_info, guest_base ))) return status;
+-    if (protonmac_wow64_shadow_images_finalized) return STATUS_INVALID_DEVICE_STATE;
++    if (protonmac_wow64_shadow_images_finalized || protonmac_wow64_shadow_catalog_poisoned)
++        return STATUS_INVALID_DEVICE_STATE;
+     if (protonmac_wow64_shadow_image_count == PROTONMAC_WOW64_BOOTSTRAP_IMAGE_LIMIT)
+         return STATUS_NO_MEMORY;
+     if (protonmac_wow64_guest_range_conflicts_locked( *guest_base, view->size ))
+@@ -3285,7 +3405,9 @@
+ 
+     if (!protonmac_shadow_enabled) return STATUS_NOT_SUPPORTED;
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+-    if (!protonmac_wow64_shadow_image_count)
++    if (protonmac_wow64_shadow_catalog_poisoned)
++        status = STATUS_INVALID_DEVICE_STATE;
++    else if (!protonmac_wow64_params_size || !protonmac_wow64_shadow_image_count)
+         status = STATUS_NOT_MAPPED_VIEW;
+     else if (!protonmac_wow64_shadow_images_finalized)
+     {
+@@ -3304,6 +3426,9 @@
+             }
+         }
+         for (i = 0; !status && i < protonmac_wow64_shadow_image_count; ++i)
++            status = protonmac_wow64_snapshot_image_vprot_locked(
++                &protonmac_wow64_shadow_images[i] );
++        for (i = 0; !status && i < protonmac_wow64_shadow_image_count; ++i)
+             protonmac_wow64_copy_image_locked( &protonmac_wow64_shadow_images[i] );
+         for (i = 0; !status && i < protonmac_wow64_shadow_image_count; ++i)
+             status = protonmac_wow64_protect_image_locked( &protonmac_wow64_shadow_images[i] );
+@@ -3321,19 +3446,264 @@
+         }
+         else
+         {
+-            cleanup_status = protonmac_wow64_revoke_all_images_locked();
++            cleanup_status = protonmac_wow64_poison_shadow_catalog_locked();
+             if (cleanup_status)
+             {
+                 ERR( "failed to revoke ProtonMac PE32 shadow images after finalize failure\n" );
+                 exit(1);
++            }
++        }
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return status;
++}
++
++static BOOL protonmac_wow64_shadow_catalog_ready_locked(void)
++{
++    unsigned int i;
++
++    if (!protonmac_shadow_enabled || !protonmac_shadow_published ||
++        protonmac_wow64_shadow_catalog_poisoned ||
++        !protonmac_wow64_shadow_images_finalized || !protonmac_wow64_params_size ||
++        !protonmac_wow64_shadow_image_count || !protonmac_wow64_bootstrap_generation)
++        return FALSE;
++    if (protonmac_wow64_bootstrap_generation & 1) return FALSE;
++    for (i = 0; i < protonmac_wow64_shadow_image_count; ++i)
++        if (!protonmac_wow64_shadow_images[i].page_vprot) return FALSE;
++    return TRUE;
++}
++
++static uint32_t protonmac_wow64_shadow_vprot( BYTE vprot )
++{
++    uint32_t protection = PM_SHADOW_PROTECTION_NONE_V1;
++
++    if (!(vprot & VPROT_COMMITTED) || (vprot & VPROT_GUARD)) return protection;
++    if (vprot & VPROT_READ) protection |= PM_SHADOW_PROTECTION_READ_V1;
++    if (vprot & (VPROT_WRITE | VPROT_WRITECOPY)) protection |= PM_SHADOW_PROTECTION_WRITE_V1;
++    if (vprot & VPROT_EXEC) protection |= PM_SHADOW_PROTECTION_EXECUTE_V1;
++    return protection;
++}
++
++static PMShadowStatusV1 protonmac_wow64_shadow_lookup_guest_locked(
++    uint64_t guest_address, uintptr_t *host_address, uint64_t *available,
++    uint32_t *protection )
++{
++    struct protonmac_wow64_shadow_image *image;
++    uint64_t mapping_end, page_end;
++    BYTE vprot;
++
++    if (guest_address >= PM_SHADOW_IDENTITY_FLOOR_V1)
++        return PM_SHADOW_STATUS_UNMAPPED_V1;
++    page_end = (guest_address | (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1)) + 1;
++    if (guest_address >= PROTONMAC_KUSER_SHARED_DATA &&
++        guest_address < PROTONMAC_KUSER_SHARED_DATA + PM_SHADOW_GUEST_PAGE_SIZE_V1)
++    {
++        mapping_end = PROTONMAC_KUSER_SHARED_DATA + PM_SHADOW_GUEST_PAGE_SIZE_V1;
++        *protection = PM_SHADOW_PROTECTION_READ_V1;
++    }
++    else if (guest_address >= protonmac_wow64_params_guest &&
++             guest_address - protonmac_wow64_params_guest < protonmac_wow64_params_size)
++    {
++        mapping_end = protonmac_wow64_params_guest + protonmac_wow64_params_size;
++        *protection = PM_SHADOW_PROTECTION_READ_V1 | PM_SHADOW_PROTECTION_WRITE_V1;
++    }
++    else if ((image = protonmac_wow64_find_guest_image_locked( guest_address )))
++    {
++        const SIZE_T page = (guest_address - image->guest_base) /
++                            PM_SHADOW_GUEST_PAGE_SIZE_V1;
++
++        if (!image->page_vprot) return PM_SHADOW_STATUS_STALE_GENERATION_V1;
++        vprot = image->page_vprot[page];
++        if (!(vprot & VPROT_COMMITTED)) return PM_SHADOW_STATUS_UNMAPPED_V1;
++        *protection = protonmac_wow64_shadow_vprot( vprot );
++        mapping_end = image->guest_base + image->size;
++    }
++    else return PM_SHADOW_STATUS_UNMAPPED_V1;
++
++    *host_address = protonmac_shadow_aperture_base +
++                    ((guest_address >> 12) << 14) +
++                    (guest_address & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1));
++    *available = min( mapping_end, page_end ) - guest_address;
++    return PM_SHADOW_STATUS_OK_V1;
++}
++
++static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_translate_guest(
++    void *opaque, uint64_t guest_address, uint64_t requested_size,
++    uint32_t required_access, PMShadowSpanV1 *span )
++{
++    const uint32_t known_access = PM_SHADOW_PROTECTION_READ_V1 |
++        PM_SHADOW_PROTECTION_WRITE_V1 | PM_SHADOW_PROTECTION_EXECUTE_V1;
++    PMShadowSpanV1 result;
++    PMShadowStatusV1 status = PM_SHADOW_STATUS_OK_V1;
++    uintptr_t host_address, end;
++    uint64_t available;
++    uint32_t protection;
++    sigset_t sigset;
++
++    if (opaque != &protonmac_wow64_shadow_provider || !span ||
++        (required_access & ~known_access) ||
++        !protonmac_shadow_range_end( guest_address, requested_size, &end ))
++        return PM_SHADOW_STATUS_INVALID_ARGUMENT_V1;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (!protonmac_wow64_shadow_catalog_ready_locked())
++        status = PM_SHADOW_STATUS_STALE_GENERATION_V1;
++    else if (guest_address >= PM_SHADOW_IDENTITY_FLOOR_V1)
++    {
++        if (protonmac_shadow_overlaps_aperture( guest_address, end ))
++            status = PM_SHADOW_STATUS_CONFLICT_V1;
++        else
++        {
++            result.guest_address = guest_address;
++            result.host_address = guest_address;
++            result.length = requested_size;
++            result.generation = protonmac_wow64_bootstrap_generation;
++            result.protection = PM_SHADOW_PROTECTION_UNKNOWN_V1;
++            result.disposition = PM_SHADOW_DISPOSITION_IDENTITY_V1;
++        }
++    }
++    else if (!(status = protonmac_wow64_shadow_lookup_guest_locked(
++                   guest_address, &host_address, &available, &protection )))
++    {
++        if (!protection || (required_access & ~protection))
++            status = PM_SHADOW_STATUS_ACCESS_DENIED_V1;
++        else
++        {
++            result.guest_address = guest_address;
++            result.host_address = host_address;
++            result.length = min( requested_size, available );
++            result.generation = protonmac_wow64_bootstrap_generation;
++            result.protection = protection;
++            result.disposition = PM_SHADOW_DISPOSITION_TRANSLATED_V1;
++        }
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    if (!status) *span = result;
++    return status;
++}
++
++static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_reverse_host(
++    void *opaque, uintptr_t host_address, uint64_t requested_size,
++    uint32_t fault_access, PMShadowFaultV1 *fault )
++{
++    const uint32_t known_access = PM_SHADOW_PROTECTION_READ_V1 |
++        PM_SHADOW_PROTECTION_WRITE_V1 | PM_SHADOW_PROTECTION_EXECUTE_V1;
++    PMShadowFaultV1 result;
++    PMShadowStatusV1 status = PM_SHADOW_STATUS_OK_V1;
++    uintptr_t end, expected_host;
++    uint64_t guest_address, available;
++    uint32_t protection;
++    sigset_t sigset;
++
++    if (opaque != &protonmac_wow64_shadow_provider || !fault ||
++        (fault_access & ~known_access) ||
++        !protonmac_shadow_range_end( host_address, requested_size, &end ))
++        return PM_SHADOW_STATUS_INVALID_ARGUMENT_V1;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (!protonmac_wow64_shadow_catalog_ready_locked())
++        status = PM_SHADOW_STATUS_STALE_GENERATION_V1;
++    else if (host_address >= protonmac_shadow_aperture_base &&
++             host_address < protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1)
++    {
++        const uint64_t offset = host_address - protonmac_shadow_aperture_base;
++        const uint64_t slot_offset = offset & (PM_SHADOW_HOST_SLOT_SIZE_V1 - 1);
++
++        if (slot_offset >= PM_SHADOW_GUEST_PAGE_SIZE_V1 ||
++            requested_size > PM_SHADOW_GUEST_PAGE_SIZE_V1 - slot_offset)
++            status = PM_SHADOW_STATUS_UNMAPPED_V1;
++        else
++        {
++            guest_address = ((offset >> 14) << 12) + slot_offset;
++            status = protonmac_wow64_shadow_lookup_guest_locked(
++                guest_address, &expected_host, &available, &protection );
++            if (!status && (expected_host != host_address || requested_size > available))
++                status = PM_SHADOW_STATUS_UNMAPPED_V1;
++            if (!status)
++            {
++                result.host_address = host_address;
++                result.guest_address = guest_address;
++                result.generation = protonmac_wow64_bootstrap_generation;
++                result.access = fault_access;
++                result.disposition = PM_SHADOW_DISPOSITION_TRANSLATED_V1;
+             }
+         }
+     }
++    else if (protonmac_shadow_overlaps_aperture( host_address, end ))
++        status = PM_SHADOW_STATUS_UNMAPPED_V1;
++    else if (host_address < PM_SHADOW_IDENTITY_FLOOR_V1)
++        status = PM_SHADOW_STATUS_NATIVE_LOW_POINTER_V1;
++    else
++    {
++        result.host_address = host_address;
++        result.guest_address = host_address;
++        result.generation = protonmac_wow64_bootstrap_generation;
++        result.access = fault_access;
++        result.disposition = PM_SHADOW_DISPOSITION_IDENTITY_V1;
++    }
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    if (!status) *fault = result;
+     return status;
+ }
+ 
++static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_validate_native_pointer(
++    void *opaque, uintptr_t pointer, uint64_t size, uint32_t boundary )
++{
++    PMShadowStatusV1 status = PM_SHADOW_STATUS_OK_V1;
++    uintptr_t end, expected_host;
++    uint64_t guest_address, available;
++    uint32_t protection;
++    sigset_t sigset;
+ 
++    if (opaque != &protonmac_wow64_shadow_provider ||
++        boundary < PM_SHADOW_BOUNDARY_X64_TO_ARM64EC_V1 ||
++        boundary > PM_SHADOW_BOUNDARY_X86_TO_ARM64_V1 ||
++        !protonmac_shadow_range_end( pointer, size, &end ))
++        return PM_SHADOW_STATUS_INVALID_ARGUMENT_V1;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (!protonmac_wow64_shadow_catalog_ready_locked())
++        status = PM_SHADOW_STATUS_STALE_GENERATION_V1;
++    else if (pointer >= protonmac_shadow_aperture_base &&
++             pointer < protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1)
++    {
++        const uint64_t offset = pointer - protonmac_shadow_aperture_base;
++        const uint64_t slot_offset = offset & (PM_SHADOW_HOST_SLOT_SIZE_V1 - 1);
++
++        if (slot_offset >= PM_SHADOW_GUEST_PAGE_SIZE_V1 ||
++            size > PM_SHADOW_GUEST_PAGE_SIZE_V1 - slot_offset)
++            status = PM_SHADOW_STATUS_CONFLICT_V1;
++        else
++        {
++            guest_address = ((offset >> 14) << 12) + slot_offset;
++            status = protonmac_wow64_shadow_lookup_guest_locked(
++                guest_address, &expected_host, &available, &protection );
++            if (!status && (expected_host != pointer || size > available))
++                status = PM_SHADOW_STATUS_CONFLICT_V1;
++        }
++    }
++    else if (protonmac_shadow_overlaps_aperture( pointer, end ))
++        status = PM_SHADOW_STATUS_CONFLICT_V1;
++    else if (pointer < PM_SHADOW_IDENTITY_FLOOR_V1)
++        status = PM_SHADOW_STATUS_NATIVE_LOW_POINTER_V1;
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return status;
++}
++
++static uint64_t PM_SHADOW_CALL_V1 protonmac_wow64_shadow_generation( void *opaque )
++{
++    uint64_t generation = 0;
++    sigset_t sigset;
++
++    if (opaque != &protonmac_wow64_shadow_provider) return 0;
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (protonmac_wow64_shadow_catalog_ready_locked())
++        generation = protonmac_wow64_bootstrap_generation;
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return generation;
++}
++
++
+ /***********************************************************************
+  *           normalize_vprot
+  *
+

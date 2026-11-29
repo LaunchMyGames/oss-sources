@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] d3d12: link fragment input widths to vertex outputs
+
+Pass the vertex output layout to the DXIL converter when creating a graphics
+pipeline. Probe for the linked interface before sending the extended request.
+
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 65ef6b2..79301d5 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -210,7 +210,9 @@ public:
+       const struct DXIL2MSL_LINKAGE *pPrevLinkage, uint32_t NumPrevLinkage, struct DXIL2MSL_RESULT *pMeta,
+       WMT::Reference<WMT::Function> &Function, MTLD3D12DXILStageBindings &Bindings,
+       const struct DXIL2MSL_INPUT_ELEMENT *pInputElements = nullptr, uint32_t NumInputElements = 0,
+-      bool DisableDepthOutput = false, uint32_t PixelOutputOptions = 0
++      bool DisableDepthOutput = false, uint32_t PixelOutputOptions = 0,
++      const struct DXIL2MSL_VARYINGS *pVertexInput = nullptr,
++      struct DXIL2MSL_VARYINGS *pVertexOutput = nullptr
+   );
+ };
+ 
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index edfb16a..8619cc1 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -251,7 +251,8 @@ MTLD3D12PipelineState::CompileDXIL(
+     WMT::Device Device, D3D12_SHADER_BYTECODE Bytecode, ID3D12RootSignature *pRootSignature,
+     const DXIL2MSL_LINKAGE *pPrevLinkage, uint32_t NumPrevLinkage, DXIL2MSL_RESULT *pMeta,
+     WMT::Reference<WMT::Function> &Function, MTLD3D12DXILStageBindings &Bindings,
+-    const DXIL2MSL_INPUT_ELEMENT *pInputElements, uint32_t NumInputElements, bool DisableDepthOutput, uint32_t PixelOutputOptions
++    const DXIL2MSL_INPUT_ELEMENT *pInputElements, uint32_t NumInputElements, bool DisableDepthOutput, uint32_t PixelOutputOptions,
++    const DXIL2MSL_VARYINGS *pVertexInput, DXIL2MSL_VARYINGS *pVertexOutput
+ ) {
+   DXIL2MSL_ARGS args{};
+   args.dxbc = Bytecode.pShaderBytecode;
+@@ -266,13 +267,23 @@ MTLD3D12PipelineState::CompileDXIL(
+ 
+   auto result = std::make_unique<DXIL2MSL_RESULT>();
+   int status;
+-  if (PixelOutputOptions) {
++  bool linked_compiled = false;
++  if (pVertexInput || pVertexOutput) {
++    static const auto linked = reinterpret_cast<decltype(&DXILCompileLinked)>(
++        GetProcAddress(GetModuleHandleA("winemetal.dll"), "DXILCompileLinked"));
++    status = linked ? linked(&args, PixelOutputOptions, pVertexInput, pVertexOutput, result.get())
++                    : WMT_DXIL_LINK_UNAVAILABLE;
++    linked_compiled = status != WMT_DXIL_LINK_UNAVAILABLE;
++    if (!linked_compiled && pVertexOutput)
++      memset(pVertexOutput, 0, sizeof(*pVertexOutput));
++  }
++  if (!linked_compiled && PixelOutputOptions) {
+     // Look up the optional entry lazily so a mixed runtime remains usable for ordinary shaders.
+     static const auto with_options = reinterpret_cast<decltype(&DXILCompileWithOptions)>(
+         GetProcAddress(GetModuleHandleA("winemetal.dll"), "DXILCompileWithOptions"));
+     if (!with_options) return E_NOTIMPL;
+     status = with_options(&args, PixelOutputOptions, result.get());
+-  } else {
++  } else if (!linked_compiled) {
+     status = DXILCompile(&args, result.get());
+   }
+   if (status) {
+@@ -911,8 +922,11 @@ public:
+     IsDXIL = 1;
+ 
+     auto vs_meta = std::make_unique<DXIL2MSL_RESULT>();
++    DXIL2MSL_VARYINGS linked_varyings{};
++    const bool linked_vs_ps = pDesc->PS.pShaderBytecode && pDesc->PS.BytecodeLength;
+     if (FAILED(hr = CompileDXIL(metal, pDesc->VS, pDesc->pRootSignature, nullptr, 0, vs_meta.get(), vs_func,
+-                                DXILBindings[0], elements.data(), elements.size())))
++                                DXILBindings[0], elements.data(), elements.size(), false, 0,
++                                nullptr, linked_vs_ps ? &linked_varyings : nullptr)))
+       return hr;
+ 
+     WMTRenderPipelineInfo info;
+@@ -925,9 +939,18 @@ public:
+       /* as for DXBC (CompilePixelShaderSM50): no depth attachment, so the converter drops SV_Depth* */
+       bool disable_depth_output =
+           info.depth_pixel_format == WMTPixelFormatInvalid && PixelShaderWritesDepth(pDesc->PS);
++      uint32_t options = PixelOutputOptions(pDesc, dual_source_blending) |
++                         PixelAttachmentWidthOptions(pDesc, dual_source_blending);
++      const DXIL2MSL_VARYINGS *ps_vertex_input = nullptr;
++      for (uint8_t location : linked_varyings.locations) {
++        if (location) {
++          ps_vertex_input = &linked_varyings;
++          break;
++        }
++      }
+       if (FAILED(hr = CompileDXIL(metal, pDesc->PS, pDesc->pRootSignature, vs_meta->linkage, vs_meta->num_linkage,
+-                                  nullptr, ps_func, DXILBindings[1], nullptr, 0, disable_depth_output,
+-                                  PixelOutputOptions(pDesc, dual_source_blending) | PixelAttachmentWidthOptions(pDesc, dual_source_blending))))
++                                  nullptr, ps_func, DXILBindings[1], nullptr, 0, disable_depth_output, options,
++                                  ps_vertex_input, nullptr)))
+         return hr;
+     }
+ 
+diff --git a/src/winemetal/dxil2msl.h b/src/winemetal/dxil2msl.h
+index ba9d60c..29e0714 100644
+--- a/src/winemetal/dxil2msl.h
++++ b/src/winemetal/dxil2msl.h
+@@ -111,15 +111,27 @@ struct DXIL2MSL_ARGS {
+   uint32_t keep_spirv;
+ };
+ 
++/* Per-raster-user-location linkage sidecar for the optional linked VS/PS path.
++ * Zero means that the location is unknown to the converter. */
++struct DXIL2MSL_VARYINGS {
++  uint8_t locations[32];
++};
++
+ /* Returns 0 on success; on failure result->error explains why. These two symbols are the whole
+  * converter interface: DXMT's winemetal.so dlopens a converter dylib and resolves them by name. */
+ int dxil2msl_compile(const struct DXIL2MSL_ARGS *args, struct DXIL2MSL_RESULT *result);
++int dxil2msl_compile_linked(const struct DXIL2MSL_ARGS *args, uint32_t pipeline_options,
++                            const struct DXIL2MSL_VARYINGS *vertex_input,
++                            struct DXIL2MSL_VARYINGS *vertex_output, struct DXIL2MSL_RESULT *result);
+ void dxil2msl_free(struct DXIL2MSL_RESULT *result);
+ /* Optional (a host resolves it with dlsym and skips it when absent): the Windows executable's name, for the
+  * per-executable shader list <cache dir>/lists/<name>.txt. Call before the first dxil2msl_compile. */
+ void dxil2msl_set_process_name(const char *name);
+ typedef void (*PFN_dxil2msl_set_process_name)(const char *);
+ typedef int (*PFN_dxil2msl_compile)(const struct DXIL2MSL_ARGS *, struct DXIL2MSL_RESULT *);
++typedef int (*PFN_dxil2msl_compile_linked)(const struct DXIL2MSL_ARGS *, uint32_t,
++                                           const struct DXIL2MSL_VARYINGS *, struct DXIL2MSL_VARYINGS *,
++                                           struct DXIL2MSL_RESULT *);
+ typedef void (*PFN_dxil2msl_free)(struct DXIL2MSL_RESULT *);
+ 
+ /* Root parameter -> repacked location, shared by the translator and DXMT's command list.
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 2d718a4..44dd524 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -3951,6 +3951,7 @@ thunk_placement_sparse_unsupported32(void *obj) {
+ 
+ static pthread_once_t dxil_once = PTHREAD_ONCE_INIT;
+ static PFN_dxil2msl_compile dxil_compile_fn;
++static PFN_dxil2msl_compile_linked dxil_compile_linked_fn;
+ static PFN_dxil2msl_free dxil_free_fn;
+ typedef int (*DXILCompileOptionsFn)(const struct DXIL2MSL_ARGS *, uint32_t, struct DXIL2MSL_RESULT *);
+ static DXILCompileOptionsFn dxil_compile_options_fn;
+@@ -3980,6 +3981,7 @@ dxil_load(void) {
+   if (set_name && wmt_record_process_name()[0])
+     set_name(wmt_record_process_name());
+   dxil_compile_fn = (PFN_dxil2msl_compile)dlsym(lib, "dxil2msl_compile");
++  dxil_compile_linked_fn = (PFN_dxil2msl_compile_linked)dlsym(lib, "dxil2msl_compile_linked");
+   dxil_compile_options_fn = (DXILCompileOptionsFn)dlsym(lib, "dxil2msl_compile_with_options");
+   dxil_free_fn = (PFN_dxil2msl_free)dlsym(lib, "dxil2msl_free");
+   if (!dxil_compile_fn || !dxil_free_fn) {
+@@ -3995,6 +3997,10 @@ thunk_DXILCompile(void *obj) {
+   struct DXIL2MSL_RESULT *result = params->result;
+   pthread_once(&dxil_once, dxil_load);
+   if (!params->args) { /* availability probe */
++    if (params->ret == WMT_DXIL_LINK_REQUEST) {
++      params->ret = dxil_compile_fn && dxil_compile_linked_fn ? WMT_DXIL_LINK_SUPPORTED : -1;
++      return STATUS_SUCCESS;
++    }
+     if (params->ret == WMT_DXIL_OPTIONS_REQUEST) {
+       params->ret = dxil_compile_fn && dxil_compile_options_fn ? WMT_DXIL_OPTIONS_SUPPORTED : -1;
+       return STATUS_SUCCESS;
+@@ -4010,7 +4016,19 @@ thunk_DXILCompile(void *obj) {
+     params->ret = -1;
+     return STATUS_SUCCESS;
+   }
+-  if (params->ret == WMT_DXIL_OPTIONS_REQUEST) {
++  if (params->ret == WMT_DXIL_LINK_REQUEST) {
++    const struct unixcall_dxil_compile_linked *request = obj;
++    if (!dxil_compile_linked_fn) {
++      snprintf(result->error, sizeof(result->error), "DXIL converter lacks linked compilation");
++      params->ret = WMT_DXIL_LINK_UNAVAILABLE;
++      return STATUS_SUCCESS;
++    }
++    params->ret = dxil_compile_linked_fn(params->args, request->pipeline_options, request->vertex_input,
++                                         request->vertex_output, result);
++    /* -3 is reserved for the PE bridge's absence; a converter failure must remain an ordinary failure. */
++    if (params->ret == WMT_DXIL_LINK_UNAVAILABLE)
++      params->ret = -1;
++  } else if (params->ret == WMT_DXIL_OPTIONS_REQUEST) {
+     const struct unixcall_dxil_compile_options *request = obj;
+     if (!dxil_compile_options_fn) {
+       snprintf(result->error, sizeof(result->error), "DXIL converter lacks pipeline options");
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 1b4ca91..16e2214 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2348,6 +2348,7 @@ WINEMETAL_API void MTLTexture_getBytes(
+  */
+ struct DXIL2MSL_ARGS;
+ struct DXIL2MSL_RESULT;
++struct DXIL2MSL_VARYINGS;
+ /* ProtonMac: called once by winemetal.dll at load with the executable's file name;
+  * the unix side forwards it to optional DXIL converter and telemetry hooks. */
+ WINEMETAL_API void WMTSetProcessName(const char *name);
+@@ -2386,6 +2387,10 @@ enum {
+ };
+ WINEMETAL_API int DXILCompileWithOptions(const struct DXIL2MSL_ARGS *args, uint32_t pipeline_options,
+                                          struct DXIL2MSL_RESULT *result);
++enum { WMT_DXIL_LINK_UNAVAILABLE = -3 };
++WINEMETAL_API int DXILCompileLinked(const struct DXIL2MSL_ARGS *args, uint32_t pipeline_options,
++                                    const struct DXIL2MSL_VARYINGS *vertex_input,
++                                    struct DXIL2MSL_VARYINGS *vertex_output, struct DXIL2MSL_RESULT *result);
+ WINEMETAL_API void DXILFree(struct DXIL2MSL_RESULT *result);
+ 
+ #endif
+diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
+index 1b329cf..bece3ce 100644
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1664,6 +1664,18 @@ DXILCompileWithOptions(const struct DXIL2MSL_ARGS *args, uint32_t options, struc
+   return params.base.ret;
+ }
+ 
++WINEMETAL_API int
++DXILCompileLinked(const struct DXIL2MSL_ARGS *args, uint32_t options, const struct DXIL2MSL_VARYINGS *vertex_input,
++                  struct DXIL2MSL_VARYINGS *vertex_output, struct DXIL2MSL_RESULT *result) {
++  struct unixcall_dxil_compile probe = {NULL, NULL, WMT_DXIL_LINK_REQUEST};
++  if (UNIX_CALL(146, &probe) || probe.ret != WMT_DXIL_LINK_SUPPORTED)
++    return WMT_DXIL_LINK_UNAVAILABLE;
++  struct unixcall_dxil_compile_linked params = {{args, result, WMT_DXIL_LINK_REQUEST}, options, vertex_input, vertex_output};
++  if (UNIX_CALL(146, &params))
++    return -1;
++  return params.base.ret;
++}
++
+ WINEMETAL_API void
+ DXILFree(struct DXIL2MSL_RESULT *result) {
+   struct unixcall_dxil_compile params;
+diff --git a/src/winemetal/winemetal_thunks.h b/src/winemetal/winemetal_thunks.h
+index 02fe00e..3c22694 100644
+--- a/src/winemetal/winemetal_thunks.h
++++ b/src/winemetal/winemetal_thunks.h
+@@ -14,11 +14,18 @@ struct unixcall_dxil_compile {
+ 
+ // A v1 host returns zero from a successful null-argument probe. The nonzero
+ // reply identifies hosts that can read the extended request on the same call.
+-enum { WMT_DXIL_OPTIONS_REQUEST = -2, WMT_DXIL_OPTIONS_SUPPORTED = 1 };
++enum { WMT_DXIL_OPTIONS_REQUEST = -2, WMT_DXIL_OPTIONS_SUPPORTED = 1,
++       WMT_DXIL_LINK_REQUEST = -4, WMT_DXIL_LINK_SUPPORTED = 2 };
+ struct unixcall_dxil_compile_options {
+   struct unixcall_dxil_compile base;
+   uint32_t pipeline_options;
+ };
++struct unixcall_dxil_compile_linked {
++  struct unixcall_dxil_compile base;
++  uint32_t pipeline_options;
++  const void *vertex_input;
++  void *vertex_output;
++};
+ 
+ 
+ struct unixcall_generic_obj_ret {

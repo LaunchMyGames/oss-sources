@@ -1,0 +1,3012 @@
+--- a/include/wine/protonmac_wow64_opengl_lifecycle_v1.h
++++ b/include/wine/protonmac_wow64_opengl_lifecycle_v1.h
+@@ -1,116 +1,138 @@
+ /* ProtonMac bounded WoW64 OpenGL lifecycle bridge ABI, version 1.
+  * IDs 0..2 retain lifecycle semantics; ID3 enumerates formats; ID7 sets a format.
+  * No context/render dispatch or logical pointer forwarding is authorized. */
+ #ifndef __WINE_PROTONMAC_WOW64_OPENGL_LIFECYCLE_V1_H
+ #define __WINE_PROTONMAC_WOW64_OPENGL_LIFECYCLE_V1_H
+ #include <stdint.h>
+ #include "winnt.h"
+ #include "wine/unixlib.h"
+-#define PM_WOW64_OPENGL_ABI_VERSION_V1 UINT32_C(0x00010003)
++#define PM_WOW64_OPENGL_ABI_VERSION_V1 UINT32_C(0x00010004)
+ #define PM_WOW64_OPENGL_QUERY_ID_V1 UINT32_C(0xffffffff)
+-#define PM_WOW64_OPENGL_MAX_ID_V1 UINT32_C(8)
+-#define PM_WOW64_OPENGL_SUPPORTED_MASK_V1 UINT64_C(0x1af)
+-#define PM_WOW64_OPENGL_MAX_ARGUMENT_BYTES_V1 UINT32_C(320)
++#define PM_WOW64_OPENGL_MAX_ID_V1 UINT32_C(9)
++#define PM_WOW64_OPENGL_SUPPORTED_MASK_V1 UINT64_C(0x3af)
++#define PM_WOW64_OPENGL_MAX_ARGUMENT_BYTES_V1 UINT32_C(2560)
+ #define PM_WOW64_OPENGL_PIXEL_FORMAT_SIZE_V1 UINT32_C(140)
+ #define PM_WOW64_OPENGL_PIXEL_FORMAT_MAX_COUNT_V1 UINT32_C(65536)
+ #define PM_WOW64_OPENGL_COPY_CHUNK_BYTES_V1 UINT32_C(65536)
+ /* A query returns only scalar capability metadata. No callable native pointer. */
+ typedef struct PMWOW64OpenGLProviderV1 {
+     uint32_t struct_size;
+     uint32_t abi_version;
+     uint64_t guest_handle;
+     uint64_t instance_id;
+     uint64_t supported_code_mask;
+     uint32_t max_id;
+     uint32_t max_argument_bytes;
+     uint64_t reserved[3];
+ } PMWOW64OpenGLProviderV1;
+ /* Value is an opaque guest callback token for ID0; logical current guest TEB
+  * for ID1; zero for ID2. It is never dereferenced as a native pointer by ntdll.
+  * Native ntdll supplies its authenticated current native TEB to the internal
+  * Unix-library adapter for ID1 after checking the guest identity. */
+ typedef struct PMWOW64OpenGLValueV1 { uint64_t value; } PMWOW64OpenGLValueV1;
+ /* Code3 owns no guest memory. FEX supplies an owned native array; ntdll
+  * authenticates the guest TEB and substitutes native TEB only for its adapter.
+  * Provider may change only the two count outputs. */
+ typedef struct PMWOW64OpenGLPixelFormatsV1 {
+     uint32_t struct_size;
+     uint32_t abi_version;
+     uint64_t teb;
+     uint32_t hdc;
+     uint32_t max_formats;
+     uint64_t formats;
+     uint64_t formats_capacity_bytes;
+     uint32_t num_formats;
+     uint32_t num_onscreen_formats;
+     uint64_t reserved[2];
+ } PMWOW64OpenGLPixelFormatsV1;
+ /* Code7 contains an optional native-owned, inline PIXELFORMATDESCRIPTOR.
+  * Provider may change only result, which must be exactly FALSE or TRUE. */
+ typedef struct PMWOW64OpenGLSetPixelFormatV1 {
+     uint32_t struct_size;
+     uint32_t abi_version;
+     uint64_t teb;
+     uint32_t hdc;
+     int32_t format;
+     uint32_t has_descriptor;
+     uint32_t result;
+     uint8_t descriptor[40];
+     uint64_t reserved;
+ } PMWOW64OpenGLSetPixelFormatV1;
+ /* Compact native code8 maps only generated guest Unix ID3082. Code5 deletes.
+  * Guest client-object addresses are scalar identities, never native pointers.
+  * Nonzero opaque tokens identify provider-owned persistent client mirrors. */
+ #define PM_WOW64_OPENGL_GUEST_CREATE_CONTEXT_ID_V1 UINT32_C(3082)
+ #define PM_WOW64_OPENGL_CREATE_CONTEXT_CODE_V1 UINT32_C(8)
+ #define PM_WOW64_OPENGL_DELETE_CONTEXT_CODE_V1 UINT32_C(5)
+ #define PM_WOW64_OPENGL_MAX_ATTRIB_DWORDS_V1 UINT32_C(64)
+ #define PM_WOW64_OPENGL_MAX_CONTEXTS_V1 UINT32_C(1024)
+ #define PM_WOW64_OPENGL_CLIENT_TOKEN_OFFSET_V1 UINT32_C(8)
+ #define PM_WOW64_OPENGL_CLIENT_FUNCS_OFFSET_V1 UINT32_C(16)
+ #define PM_WOW64_OPENGL_CLIENT_PREFIX_BYTES_V1 UINT32_C(24)
+ typedef struct PMWOW64OpenGLCreateContextV1 {
+     uint32_t struct_size, abi_version;
+     uint64_t teb;
+     uint32_t hdc, client, share_client, attrib_count;
+     uint64_t share_token, token;
+     uint32_t result, reserved;
+     int32_t attribs[64];
+     uint64_t reserved_tail;
+ } PMWOW64OpenGLCreateContextV1;
+ typedef struct PMWOW64OpenGLDeleteContextV1 {
+     uint32_t struct_size, abi_version;
+     uint64_t teb;
+     uint32_t client, result;
+     uint64_t token;
+     uint64_t reserved[2];
+ } PMWOW64OpenGLDeleteContextV1;
++/* Generated guest3090 maps to compact native9; raw guest9 remains SwapBuffers. */
++#define PM_WOW64_OPENGL_GUEST_MAKE_CURRENT_ID_V1 UINT32_C(3090)
++#define PM_WOW64_OPENGL_MAKE_CURRENT_CODE_V1 UINT32_C(9)
++#define PM_WOW64_OPENGL_EXTENSION_COUNT_V1 UINT32_C(824)
++#define PM_WOW64_OPENGL_CLIENT_METADATA_OFFSET_V1 UINT32_C(28)
++#define PM_WOW64_OPENGL_CLIENT_BYTES_V1 UINT32_C(2520)
++typedef struct PMWOW64OpenGLClientMetadataV1 {
++    uint32_t last_error;
++    int32_t profile_mask, major_version, minor_version;
++    uint8_t extensions[824];
++    uint32_t extension_count;
++    uint16_t extension_array[824];
++} PMWOW64OpenGLClientMetadataV1;
++typedef struct PMWOW64OpenGLMakeCurrentV1 {
++    uint32_t struct_size, abi_version;
++    uint64_t teb;
++    uint32_t draw_hdc, read_hdc, client, result;
++    uint64_t token;
++    uint64_t reserved[3];
++    PMWOW64OpenGLClientMetadataV1 metadata;
++    uint32_t reserved_tail;
++} PMWOW64OpenGLMakeCurrentV1;
+ /* Native-only request envelope. */
+ typedef struct PMWOW64OpenGLCallV1 {
+     uint32_t struct_size;
+     uint32_t abi_version;
+     uint64_t guest_handle;
+     uint64_t instance_id;
+     uint32_t code;
+     uint32_t reserved;
+     void *args;
+ } PMWOW64OpenGLCallV1;
+ NTSTATUS WINAPI __wine_protonmac_wow64_opengl_lifecycle_v1(
+     uint64_t guest_handle, uint64_t instance_id, unsigned int code, void *args );
+ #ifdef WINE_UNIX_LIB
+ /* Internal descriptor must be obtained only from the exact sibling opengl32.so
+  * of this native ntdll.so, and never escapes the authenticated native loader. */
+ typedef NTSTATUS (*PMWOW64OpenGLNativeEntryV1)(unsigned int,
+     void *, unsigned int);
+ typedef struct PMWOW64OpenGLNativeProviderV1 {
+     uint32_t struct_size;
+     uint32_t abi_version;
+     uint64_t supported_code_mask;
+     uint32_t max_id;
+     uint32_t max_argument_bytes;
+     const void *guest_table;
+     PMWOW64OpenGLNativeEntryV1 entry;
+     uint64_t reserved;
+ } PMWOW64OpenGLNativeProviderV1;
+ #endif
+ #endif
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1,611 +1,614 @@
+ /*
+  * Win32 virtual memory functions
+  *
+  * Copyright 1997, 2002, 2020 Alexandre Julliard
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+  * License as published by the Free Software Foundation; either
+  * version 2.1 of the License, or (at your option) any later version.
+  *
+  * This library is distributed in the hope that it will be useful,
+  * but WITHOUT ANY WARRANTY; without even the implied warranty of
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  * Lesser General Public License for more details.
+  *
+  * You should have received a copy of the GNU Lesser General Public
+  * License along with this library; if not, write to the Free Software
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+ #if 0
+ #pragma makedep unix
+ #endif
+ 
+ #include "config.h"
+ 
+ #include <assert.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <limits.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <stdlib.h>
+ #include <time.h>
+ #include <signal.h>
+ #include <sys/types.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+ #include <sys/mman.h>
+ #include <sys/ioctl.h>
+ #ifdef HAVE_SYS_SYSINFO_H
+ # include <sys/sysinfo.h>
+ #endif
+ #ifdef HAVE_SYS_SYSCALL_H
+ # include <sys/syscall.h>
+ #endif
+ #ifdef HAVE_SYS_SYSCTL_H
+ # include <sys/sysctl.h>
+ #endif
+ #ifdef HAVE_SYS_PARAM_H
+ # include <sys/param.h>
+ #endif
+ #ifdef HAVE_SYS_QUEUE_H
+ # include <sys/queue.h>
+ #endif
+ #ifdef HAVE_SYS_USER_H
+ # include <sys/user.h>
+ #endif
+ #ifdef HAVE_LIBPROCSTAT_H
+ # include <libprocstat.h>
+ #endif
+ #include <unistd.h>
+ #include <dlfcn.h>
+ #ifdef HAVE_VALGRIND_VALGRIND_H
+ # include <valgrind/valgrind.h>
+ #endif
+ #if defined(__APPLE__)
+ #define host_page_size mac_host_page_size
+ # include <mach/mach_init.h>
+ # include <mach/mach_vm.h>
+ # include <mach/task.h>
+ # include <mach/thread_state.h>
+ # include <mach/vm_map.h>
+ #undef host_page_size
+ #endif
+ 
+ #if defined(HAVE_LINUX_USERFAULTFD_H) && defined(HAVE_LINUX_FS_H) && !defined(__ANDROID__)
+ # include <linux/userfaultfd.h>
+ # include <linux/fs.h>
+ #if defined(UFFD_FEATURE_WP_ASYNC) && defined(PM_SCAN_WP_MATCHING)
+ #define USE_UFFD_WRITEWATCH
+ #endif
+ #endif
+ 
+ #include "ntstatus.h"
+ #include "windef.h"
+ #include "winnt.h"
+ #include "winternl.h"
+ #include "ddk/wdm.h"
+ #include "wine/list.h"
+ #include "wine/protonmac_shadow_address_v1.h"
+ #include "wine/protonmac_shadow_copy_v2.h"
+ #include "wine/protonmac_shadow_mutable_v2.h"
+ #include "wine/protonmac_shadow_logical_protection_v1.h"
+ #include "wine/protonmac_wow64_bootstrap_v1.h"
+ #include "wine/protonmac_wow64_dispatch_v1.h"
+ #include "wine/protonmac_wow64_stack_transaction_v1.h"
+ #include "wine/protonmac_wow64_thread_memory_v2.h"
+ #include "wine/protonmac_wow64_gdi_shared_v1.h"
+ #include "wine/protonmac_wow64_dc_attr_v1.h"
+ #include "wine/protonmac_wow64_opengl_lifecycle_v1.h"
+ #include "wine/protonmac_wow64_macdrv_lifecycle_v1.h"
+ 
+ C_ASSERT( sizeof(PMWOW64OpenGLProviderV1) == 64 );
+ C_ASSERT( sizeof(PMWOW64OpenGLCallV1) == 40 );
+ C_ASSERT( sizeof(PMWOW64OpenGLValueV1) == 8 );
+ C_ASSERT( sizeof(PMWOW64OpenGLPixelFormatsV1) == 64 );
+ C_ASSERT( sizeof(PMWOW64OpenGLSetPixelFormatV1) == 80 );
+ C_ASSERT( sizeof(PMWOW64OpenGLCreateContextV1) == 320 );
+ C_ASSERT( sizeof(PMWOW64OpenGLDeleteContextV1) == 48 );
++C_ASSERT( sizeof(PMWOW64OpenGLMakeCurrentV1) == 2560 );
++C_ASSERT( sizeof(PMWOW64OpenGLClientMetadataV1) == 2492 );
++C_ASSERT( offsetof(PMWOW64OpenGLMakeCurrentV1, metadata) == 64 );
+ C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, teb) == 8 );
+ C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, hdc) == 16 );
+ C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, format) == 20 );
+ C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, has_descriptor) == 24 );
+ C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, result) == 28 );
+ C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, descriptor) == 32 );
+ C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, reserved) == 72 );
+ C_ASSERT( sizeof(PMWOW64OpenGLNativeProviderV1) == 48 );
+ C_ASSERT( sizeof(PMWOW64MacdrvProviderV1) == 64 );
+ C_ASSERT( sizeof(PMWOW64MacdrvCallV1) == 40 );
+ C_ASSERT( sizeof(PMWOW64MacdrvInitV1) == PM_WOW64_MACDRV_MAX_ARGUMENT_BYTES_V1 );
+ C_ASSERT( sizeof(PMWOW64MacdrvQuitV1) == 16 );
+ C_ASSERT( sizeof(PMWOW64MacdrvNativeProviderV1) == 48 );
+ C_ASSERT( sizeof(PMWOW64GdiSharedMemoryV1) == 40 );
+ #include "wine/rbtree.h"
+ #include "unix_private.h"
+ #include "wine/debug.h"
+ 
+ static BOOL protonmac_wow64_native_destination_is_writable_locked(
+     uintptr_t destination, SIZE_T size );
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(virtual);
+ WINE_DECLARE_DEBUG_CHANNEL(module);
+ WINE_DECLARE_DEBUG_CHANNEL(virtual_ranges);
+ 
+ struct preload_info
+ {
+     void  *addr;
+     size_t size;
+ };
+ 
+ struct reserved_area
+ {
+     struct list entry;
+     void       *base;
+     size_t      size;
+ };
+ 
+ static struct list reserved_areas = LIST_INIT(reserved_areas);
+ 
+ struct builtin_module
+ {
+     struct list  entry;
+     unsigned int refcount;
+     void        *handle;
+     void        *module;
+     char        *unix_path;
+     void        *unix_handle;
+     const void  *opengl_table;
+     const void  *macdrv_table;
+     PMWOW64OpenGLNativeEntryV1 opengl_entry;
+     PMWOW64MacdrvNativeEntryV1 macdrv_entry;
+     UINT64       opengl_instance;
+     UINT64       macdrv_instance;
+ };
+ 
+ static struct list builtin_modules = LIST_INIT( builtin_modules );
+ 
+ struct protonmac_arm64ec_relocation_scope
+ {
+     pthread_t owner;
+     UINT64 token;
+     UINT64 view_generation;
+     size_t page_count;
+     size_t host_size;
+     BOOL poisoned;
+     BYTE saved_vprot[];
+ };
+ 
+ struct file_view
+ {
+     struct wine_rb_entry entry;  /* entry in global view tree */
+     void         *base;          /* logical base address */
+     void         *host_base;     /* backing base; equal to base outside the shadow aperture */
+     size_t        size;          /* size in bytes */
+     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
+     UINT64        generation;    /* structural identity for one-shot loader capabilities */
+     pthread_t     relocation_owner;
+     BOOL          relocation_pending;
+     struct protonmac_arm64ec_relocation_scope *relocation_scope;
+ };
+ 
+ /* per-page protection flags */
+ #define VPROT_READ       0x01
+ #define VPROT_WRITE      0x02
+ #define VPROT_EXEC       0x04
+ #define VPROT_WRITECOPY  0x08
+ #define VPROT_GUARD      0x10
+ #define VPROT_COMMITTED  0x20
+ #define VPROT_WRITEWATCH 0x40
+ #define VPROT_PROTONMAC_SMC_TRAP 0x80
+ /* per-mapping protection flags */
+ #define VPROT_ARM64EC          0x0100  /* view may contain ARM64EC code */
+ #define VPROT_SYSTEM           0x0200  /* system view (underlying mmap not under our control) */
+ #define VPROT_PLACEHOLDER      0x0400
+ #define VPROT_FREE_PLACEHOLDER 0x0800
+ #define VPROT_JIT              0x1000  /* anonymous Darwin MAP_JIT view */
+ #define VPROT_GUEST_EXEC_DATA  0x2000  /* logical guest execute, host data only */
+ 
+ C_ASSERT( !(VPROT_JIT & 0xff) );
+ C_ASSERT( !(VPROT_JIT & (VPROT_ARM64EC | VPROT_SYSTEM | VPROT_PLACEHOLDER |
+                           VPROT_FREE_PLACEHOLDER | SEC_FILE | SEC_IMAGE | SEC_RESERVE |
+                           SEC_COMMIT | SEC_NOCACHE | SEC_WRITECOMBINE)) );
+ C_ASSERT( !(VPROT_GUEST_EXEC_DATA & 0xff) );
+ C_ASSERT( !(VPROT_GUEST_EXEC_DATA & (VPROT_ARM64EC | VPROT_SYSTEM | VPROT_PLACEHOLDER |
+                                       VPROT_FREE_PLACEHOLDER | VPROT_JIT | SEC_FILE | SEC_IMAGE |
+                                       SEC_RESERVE | SEC_COMMIT | SEC_NOCACHE | SEC_WRITECOMBINE)) );
+ 
+ /* Conversion from VPROT_* to Win32 flags */
+ static const BYTE VIRTUAL_Win32Flags[16] =
+ {
+     PAGE_NOACCESS,              /* 0 */
+     PAGE_READONLY,              /* READ */
+     PAGE_READWRITE,             /* WRITE */
+     PAGE_READWRITE,             /* READ | WRITE */
+     PAGE_EXECUTE,               /* EXEC */
+     PAGE_EXECUTE_READ,          /* READ | EXEC */
+     PAGE_EXECUTE_READWRITE,     /* WRITE | EXEC */
+     PAGE_EXECUTE_READWRITE,     /* READ | WRITE | EXEC */
+     PAGE_WRITECOPY,             /* WRITECOPY */
+     PAGE_WRITECOPY,             /* READ | WRITECOPY */
+     PAGE_WRITECOPY,             /* WRITE | WRITECOPY */
+     PAGE_WRITECOPY,             /* READ | WRITE | WRITECOPY */
+     PAGE_EXECUTE_WRITECOPY,     /* EXEC | WRITECOPY */
+     PAGE_EXECUTE_WRITECOPY,     /* READ | EXEC | WRITECOPY */
+     PAGE_EXECUTE_WRITECOPY,     /* WRITE | EXEC | WRITECOPY */
+     PAGE_EXECUTE_WRITECOPY      /* READ | WRITE | EXEC | WRITECOPY */
+ };
+ 
+ static struct wine_rb_tree views_tree;
+ static pthread_mutex_t virtual_mutex;
+ pthread_key_t thread_data_key = 0;
+ static UINT64 protonmac_view_generation;
+ static UINT64 protonmac_relocation_token;
+ static UINT64 protonmac_deferred_fault_cookie;
+ 
+ static const UINT page_shift = 12;
+ static const UINT_PTR page_mask = 0xfff;
+ static const UINT_PTR granularity_mask = 0xffff;
+ 
+ #ifdef __aarch64__
+ static UINT_PTR host_page_size;
+ static UINT_PTR host_page_mask;
+ #else
+ static const UINT_PTR host_page_size = 0x1000;
+ static const UINT_PTR host_page_mask = 0xfff;
+ #endif
+ 
+ /* Note: these are Windows limits, you cannot change them. */
+ #if defined(__i386__) || defined(__x86_64__)
+ static void *address_space_start = (void *)0x110000; /* keep DOS area clear */
+ #else
+ static void *address_space_start = (void *)0x10000;
+ #endif
+ #ifdef _WIN64
+ static void *address_space_limit = (void *)0x7fffffff0000;  /* top of the total available address space */
+ static void *user_space_limit    = (void *)0x7fffffff0000;  /* top of the user address space */
+ static void *working_set_limit   = (void *)0x7fffffff0000;  /* top of the current working set */
+ #else
+ static void *address_space_limit = (void *)0xc0000000;
+ static void *user_space_limit    = (void *)0x7fff0000;
+ static void *working_set_limit   = (void *)0x7fff0000;
+ #endif
+ 
+ static void *host_addr_space_limit;  /* top of the host virtual address space */
+ 
+ static struct file_view *arm64ec_view;
+ #if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
+ static BOOL darwin_jit_consumed;
+ #endif
+ 
+ ULONG_PTR user_space_wow_limit = 0;
+ struct _KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
+ 
+ #define PROTONMAC_SHADOW_ENV "PROTONMAC_SHADOW_ADDRESS_V1"
+ #define PROTONMAC_FIXED_IDENTITY_IMAGE_ENV "PROTONMAC_FIXED_IDENTITY_IMAGE_V1"
+ #define PROTONMAC_PE_SHARED_SUBPAGE_PRIVATE_ENV "PROTONMAC_PE_SHARED_SUBPAGE_PRIVATE_V1"
+ #define PROTONMAC_KUSER_SHARED_DATA UINT64_C(0x000000007ffe0000)
+ #define PROTONMAC_SHADOW_GENERATION UINT64_C(2)
+ #define PROTONMAC_HOST_ALLOCATION_FLOOR UINT64_C(0x0000000400000000)
+ #define PROTONMAC_SHADOW_APERTURE_HINT UINT64_C(0x0000010000000000)
+ 
+ static BOOL protonmac_shadow_enabled;
+ static BOOL protonmac_fixed_identity_image_enabled;
+ static BOOL protonmac_pe_shared_subpage_private_enabled;
+ static BOOL protonmac_shadow_published;
+ static uintptr_t protonmac_shadow_aperture_base;
+ static uintptr_t protonmac_shadow_kuser_host;
+ static PMShadowProviderV1 protonmac_shadow_provider;
+ static PMShadowProviderV1 protonmac_wow64_shadow_provider;
+ static PMShadowCopyExtensionV2 protonmac_wow64_shadow_copy_extension;
+ static PMShadowProviderV1 protonmac_wow64_mutable_shadow_provider;
+ static PMShadowMutableExtensionV2 protonmac_wow64_mutable_shadow_extension;
+ static PMShadowLogicalProtectionDescriptorV1 protonmac_wow64_logical_protection;
+ static BYTE protonmac_wow64_logical_protection_table[
+     PM_SHADOW_LOGICAL_PROTECTION_TABLE_SIZE_V1]
+     __attribute__((aligned(PM_SHADOW_GUEST_PAGE_SIZE_V1)));
+ static PMWOW64BootstrapDescriptorV1 protonmac_wow64_bootstrap_descriptor;
+ static PMWOW64BopDescriptorV1 protonmac_wow64_bop_descriptor;
+ /* Read-only cache for the pre-existing low NtQueryVirtualMemory shim.  The
+  * guest-keyed object catalog remains the ownership and provider authority. */
+ static ULONG_PTR protonmac_wow64_params_guest;
+ static SIZE_T protonmac_wow64_params_size;
+ static UINT64 protonmac_wow64_bootstrap_generation;
+ static UINT32 protonmac_wow64_dispatcher_publication_count;
+ static UINT32 protonmac_wow64_initial_stack_transaction_count;
+ 
+ #define PROTONMAC_WOW64_BOOTSTRAP_IMAGE_LIMIT 32
+ #define PROTONMAC_WOW64_BOOTSTRAP_OBJECT_LIMIT 16
+ #define PROTONMAC_WOW64_BOOTSTRAP_OBJECT_COUNT 8
+ #define PROTONMAC_WOW64_BOOTSTRAP_BLOCK_SIZE 0x4000
+ 
+ enum protonmac_wow64_shadow_object_kind
+ {
+     PROTONMAC_WOW64_SHADOW_OBJECT_PARAMS = 1,
+     PROTONMAC_WOW64_SHADOW_OBJECT_STACK32,
+     PROTONMAC_WOW64_SHADOW_OBJECT_PEB32_BLOCK,
+     PROTONMAC_WOW64_SHADOW_OBJECT_TEB32_BLOCK,
+     PROTONMAC_WOW64_SHADOW_OBJECT_APISET,
+     PROTONMAC_WOW64_SHADOW_OBJECT_BOP,
+     PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED,
+     PROTONMAC_WOW64_SHADOW_OBJECT_DC_ATTR
+ };
+ 
+ /* The existing image descriptors remain specialised because their PE
+  * protection metadata is installed by the image loader.  This second,
+  * guest-keyed catalog is the substrate for non-image bootstrap objects.
+  * Every host_view is ordinary high Wine storage; guest_base is only a
+  * logical address in the sparse aperture. */
+ struct protonmac_wow64_shadow_object
+ {
+     enum protonmac_wow64_shadow_object_kind kind;
+     ULONG_PTR guest_base;
+     SIZE_T size;
+     SIZE_T reserve_size;
+     void *host_base;
+     struct file_view *host_view;
+     TEB *owner_teb;
+     BYTE *page_vprot;
+     BOOL owns_host_view;
+     BOOL host_sealed;
+ };
+ 
+ /* Bootstrap objects live forever in the fixed array.  Secondary-thread
+  * objects are deliberately separate: their links are published only after
+  * aperture bytes and the mutable logical map have committed in the caller's
+  * owned odd epoch. */
+ struct protonmac_wow64_dynamic_shadow_object
+ {
+     struct protonmac_wow64_dynamic_shadow_object *next;
+     struct protonmac_wow64_shadow_object object;
+ };
+ 
+ struct protonmac_wow64_shadow_image
+ {
+     void *host_base;
+     ULONG_PTR guest_base;
+     SIZE_T size;
+     UINT64 generation;
+     BYTE *page_vprot;
+ };
+ 
+ /* Finalized bootstrap entries are immutable evidence. Late images are linked
+  * only after their high staging bytes, host granules, and logical 4KiB state
+  * commit inside the already-owned mutable odd epoch. */
+ struct protonmac_wow64_dynamic_shadow_image
+ {
+     struct protonmac_wow64_dynamic_shadow_image *next;
+     struct protonmac_wow64_shadow_image image;
+ };
+ 
+ static struct protonmac_wow64_shadow_image
+     protonmac_wow64_shadow_images[PROTONMAC_WOW64_BOOTSTRAP_IMAGE_LIMIT];
+ static unsigned int protonmac_wow64_shadow_image_count;
+ /* Bootstrap descriptors remain immutable evidence after finalization.  Their
+  * production occupancy is separate so ordinary FreeLibrary/reload can retire
+  * and reuse a logical range without rewriting the frozen input catalog. */
+ static BOOL protonmac_wow64_bootstrap_image_live[
+     PROTONMAC_WOW64_BOOTSTRAP_IMAGE_LIMIT];
+ static struct protonmac_wow64_dynamic_shadow_image *protonmac_wow64_dynamic_shadow_images;
+ static struct protonmac_wow64_shadow_object
+     protonmac_wow64_shadow_objects[PROTONMAC_WOW64_BOOTSTRAP_OBJECT_LIMIT];
+ static unsigned int protonmac_wow64_shadow_object_count;
+ static struct protonmac_wow64_dynamic_shadow_object *protonmac_wow64_dynamic_shadow_objects;
+ static BOOL protonmac_wow64_shadow_images_finalized;
+ static BOOL protonmac_wow64_shadow_catalog_poisoned;
+ /* A process-lifetime native-only table, indexed by low guest 4KiB page.
+  * The finalized bootstrap catalog seeds it; no private/proof aperture exists. */
+ #define PROTONMAC_WOW64_LOGICAL_PAGE_COUNT PM_SHADOW_LOGICAL_PROTECTION_ENTRY_COUNT_V1
+ 
+ /* GUARD is mutation input only, never required access or span output.
+  * DECOMMIT and RESET are map operations rather than persistent map state. */
+ #define PROTONMAC_WOW64_MUTABLE_PERSISTENT_MAP_FLAGS \
+     (PM_SHADOW_MAP_RESERVE_V1 | PM_SHADOW_MAP_COMMIT_V1 | \
+      PM_SHADOW_MAP_KUSER_SHARED_DATA_V1 | PM_SHADOW_MAP_COPY_ON_WRITE_V1 | \
+      PM_SHADOW_MAP_SHARED_V1 | PM_SHADOW_MAP_WRITE_WATCH_V1)
+ 
+ /* The public logical table deliberately contains committed-page state only.
+  * Reservation, section/COW and retained write-watch state are separate exact
+  * per-4KiB provider metadata so an uncommitted neighbour cannot affect the
+  * 16KiB host-protection union. */
+ static BYTE protonmac_wow64_mutable_map_state[
+     PROTONMAC_WOW64_LOGICAL_PAGE_COUNT];
+ 
+ struct protonmac_wow64_mutable_lease
+ {
+     struct protonmac_wow64_mutable_lease *next;
+     uint64_t token, generation;
+     pthread_t owner;
+ };
+ 
+ /* When both locks are needed, the order is virtual_mutex then epoch_mutex.
+  * Lease-held reads need only epoch_mutex: table contents cannot change until
+  * that lease drains.  Bootstrap seeding happens under virtual_mutex before
+  * mutable_ready is release-published, so no callback can observe it early. */
+ static pthread_mutex_t protonmac_wow64_mutable_epoch_mutex = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t protonmac_wow64_mutable_epoch_cond = PTHREAD_COND_INITIALIZER;
+ static struct protonmac_wow64_mutable_lease *protonmac_wow64_mutable_leases;
+ static uint64_t protonmac_wow64_mutable_generation = PROTONMAC_SHADOW_GENERATION;
+ static uint64_t protonmac_wow64_mutable_next_read_token = 1;
+ static uint64_t protonmac_wow64_mutable_next_update_token = 1;
+ static uint64_t protonmac_wow64_mutable_update_token;
+ static uint64_t protonmac_wow64_mutable_update_generation;
+ static pthread_t protonmac_wow64_mutable_update_owner;
+ static BOOL protonmac_wow64_mutable_update_owner_valid;
+ static BOOL protonmac_wow64_mutable_update_active;
+ static BOOL protonmac_wow64_mutable_update_pending;
+ static BOOL protonmac_wow64_mutable_ready;
+ static BOOL protonmac_wow64_mutable_poisoned;
+ static struct file_view *find_view( const void *addr, size_t size );
+ static struct file_view *find_view_range( const void *addr, size_t size );
+ static NTSTATUS delete_view( struct file_view *view );
+ static NTSTATUS protonmac_wow64_release_guest_slots_locked( ULONG_PTR guest_base, SIZE_T size );
+ static NTSTATUS protonmac_wow64_prepare_guest_slots_locked( ULONG_PTR guest_base,
+                                                              SIZE_T size );
+ static BOOL protonmac_wow64_guest_range_conflicts_locked( ULONG_PTR guest_base,
+                                                            SIZE_T size );
+ 
+ static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_translate_guest(
+     void *opaque, uint64_t guest_address, uint64_t requested_size,
+     uint32_t required_access, PMShadowSpanV1 *span );
+ static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_reverse_host(
+     void *opaque, uintptr_t host_address, uint64_t requested_size,
+     uint32_t fault_access, PMShadowFaultV1 *fault );
+ static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_validate_native_pointer(
+     void *opaque, uintptr_t pointer, uint64_t size, uint32_t boundary );
+ static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_copy_guest_to_native(
+     void *opaque, uint64_t expected_generation, uint64_t guest_address,
+     uintptr_t native_destination, uint64_t size, uint64_t *bytes_copied );
+ static uint64_t PM_SHADOW_CALL_V1 protonmac_wow64_shadow_generation( void *opaque );
+ static BOOL protonmac_wow64_shadow_catalog_ready_locked(void);
+ 
+ static BYTE protonmac_wow64_mutable_logical_from_vprot( BYTE vprot )
+ {
+     BYTE logical;
+ 
+     /* Access, guard and active write-watch are committed-page facts.  Wine's
+      * reservation-level write-watch survives separately in map_state. */
+     if (!(vprot & VPROT_COMMITTED)) return 0;
+     logical = PM_SHADOW_LOGICAL_MAPPED_V1;
+     if (vprot & (VPROT_READ | VPROT_WRITECOPY))
+         logical |= PM_SHADOW_LOGICAL_READ_V1;
+     if (vprot & (VPROT_WRITE | VPROT_WRITECOPY))
+         logical |= PM_SHADOW_LOGICAL_WRITE_V1;
+     if (vprot & VPROT_EXEC) logical |= PM_SHADOW_LOGICAL_EXECUTE_V1;
+     if (vprot & VPROT_GUARD) logical |= PM_SHADOW_LOGICAL_GUARD_V1;
+     if (vprot & VPROT_WRITEWATCH)
+         logical |= PM_SHADOW_LOGICAL_WRITE_WATCH_V1;
+     if (vprot & VPROT_PROTONMAC_SMC_TRAP)
+         logical |= PM_SHADOW_LOGICAL_SMC_WRITE_TRAP_V1;
+     return logical;
+ }
+ 
+ static void protonmac_wow64_seed_logical_protection_locked(void)
+ {
+     unsigned int i;
+ 
+     memset( protonmac_wow64_logical_protection_table, 0,
+             sizeof(protonmac_wow64_logical_protection_table) );
+     memset( protonmac_wow64_mutable_map_state, 0,
+             sizeof(protonmac_wow64_mutable_map_state) );
+     for (i = 0; i < protonmac_wow64_shadow_image_count; ++i)
+     {
+         const struct protonmac_wow64_shadow_image *image =
+             &protonmac_wow64_shadow_images[i];
+         SIZE_T offset;
+ 
+         for (offset = 0; offset < image->size; offset += PM_SHADOW_GUEST_PAGE_SIZE_V1)
+         {
+             const BYTE vprot = image->page_vprot[offset >> 12];
+ 
+             protonmac_wow64_logical_protection_table[
+                 (image->guest_base + offset) >> 12] =
+                 protonmac_wow64_mutable_logical_from_vprot( vprot );
+             protonmac_wow64_mutable_map_state[(image->guest_base + offset) >> 12] =
+                 PM_SHADOW_MAP_RESERVE_V1 |
+                 (vprot & VPROT_COMMITTED ? PM_SHADOW_MAP_COMMIT_V1 : 0) |
+                 (vprot & VPROT_WRITECOPY ? PM_SHADOW_MAP_COPY_ON_WRITE_V1 : 0) |
+                 (vprot & VPROT_WRITEWATCH ? PM_SHADOW_MAP_WRITE_WATCH_V1 : 0);
+         }
+     }
+     for (i = 0; i < protonmac_wow64_shadow_object_count; ++i)
+     {
+         const struct protonmac_wow64_shadow_object *object =
+             &protonmac_wow64_shadow_objects[i];
+         SIZE_T offset;
+ 
+         for (offset = 0; offset < object->reserve_size;
+              offset += PM_SHADOW_GUEST_PAGE_SIZE_V1)
+             protonmac_wow64_mutable_map_state[
+                 (object->guest_base + offset) >> 12] = PM_SHADOW_MAP_RESERVE_V1;
+         for (offset = 0; offset < object->size; offset += PM_SHADOW_GUEST_PAGE_SIZE_V1)
+         {
+             const BYTE vprot = object->page_vprot[offset >> 12];
+ 
+             protonmac_wow64_logical_protection_table[
+                 (object->guest_base + offset) >> 12] =
+                 protonmac_wow64_mutable_logical_from_vprot( vprot );
+             protonmac_wow64_mutable_map_state[(object->guest_base + offset) >> 12] |=
+                 (vprot & VPROT_COMMITTED ? PM_SHADOW_MAP_COMMIT_V1 : 0) |
+                 (vprot & VPROT_WRITECOPY ? PM_SHADOW_MAP_COPY_ON_WRITE_V1 : 0) |
+                 (vprot & VPROT_WRITEWATCH ? PM_SHADOW_MAP_WRITE_WATCH_V1 : 0);
+         }
+     }
+     /* KUSER is permanent provider state and wins if a malformed catalog ever
+      * overlaps it; catalog validation should reject that overlap separately. */
+     protonmac_wow64_logical_protection_table[
+         PROTONMAC_KUSER_SHARED_DATA >> 12] =
+         PM_SHADOW_LOGICAL_MAPPED_V1 | PM_SHADOW_LOGICAL_READ_V1;
+     protonmac_wow64_mutable_map_state[PROTONMAC_KUSER_SHARED_DATA >> 12] =
+         PM_SHADOW_MAP_RESERVE_V1 | PM_SHADOW_MAP_COMMIT_V1 |
+         PM_SHADOW_MAP_KUSER_SHARED_DATA_V1;
+ }
+ static NTSTATUS protonmac_wow64_prepare_bootstrap_descriptor_locked( TEB *teb );
+ static NTSTATUS protonmac_wow64_prepare_bop_descriptor_locked(void);
+ 
+ /* TEB allocation blocks */
+ static void *teb_block;
+ static void **next_free_teb;
+ static int teb_block_pos;
+ static struct list teb_list = LIST_INIT( teb_list );
+ 
+ #define ROUND_ADDR(addr,mask) ((void *)((UINT_PTR)(addr) & ~(UINT_PTR)(mask)))
+ #define ROUND_SIZE(addr,size,mask) (((SIZE_T)(size) + ((UINT_PTR)(addr) & (mask)) + (mask)) & ~(UINT_PTR)(mask))
+ 
+ #define VIRTUAL_DEBUG_DUMP_VIEW(view) do { if (TRACE_ON(virtual)) dump_view(view); } while (0)
+ #define VIRTUAL_DEBUG_DUMP_RANGES() do { if (TRACE_ON(virtual_ranges)) dump_free_ranges(); } while (0)
+ 
+ #ifndef MAP_NORESERVE
+ #define MAP_NORESERVE 0
+ #endif
+ 
+ #ifdef _WIN64  /* on 64-bit the page protection bytes use a 2-level table */
+ static const size_t pages_vprot_shift = 20;
+ static const size_t pages_vprot_mask = (1 << 20) - 1;
+ static size_t pages_vprot_size;
+ static BYTE **pages_vprot;
+ #else  /* on 32-bit we use a simple array with one byte per page */
+ static BYTE *pages_vprot;
+ #endif
+ 
+ static int use_kernel_writewatch;
+ #ifdef USE_UFFD_WRITEWATCH
+ static int uffd_fd, pagemap_fd;
+ #endif
+ 
+ static struct file_view *view_block_start, *view_block_end, *next_free_view;
+ static const size_t view_block_size = 0x100000;
+ static void *preload_reserve_start;
+ static void *preload_reserve_end;
+ static BOOL force_exec_prot;  /* whether to force PROT_EXEC on all PROT_READ mmaps */
+ static BOOL enable_write_exceptions;  /* raise exception on writes to executable memory */
+ 
+ /* Private ProtonMac actions for VmPageDirtyStateInformation.  These values
+  * are consumed only by the native ARM64 WoW64 translator while it owns the
+  * mutable provider's odd epoch.  They deliberately reuse the existing Wine
+  * executable-write/write-watch machinery instead of changing architectural
+  * Windows R/W/X protection bits. */
+ #define PROTONMAC_VM_DIRTY_ARM_EXEC_WRITE_V1     0x504d0001u
+ #define PROTONMAC_VM_DIRTY_CLEAR_FIRST_WRITE_V1 0x504d0002u
+ 
+ struct range_entry
+ {
+     void *base;
+     void *end;
+ };
+ 
+ static struct range_entry *free_ranges;
+ static struct range_entry *free_ranges_end;
+ 
+ 
+ static inline BOOL is_beyond_limit( const void *addr, size_t size, const void *limit )
+ {
+     return (addr >= limit || (const char *)addr + size > (const char *)limit);
+ }
+ 
+ static inline BOOL is_vprot_exec_write( BYTE vprot )
+ {
+     return (vprot & VPROT_EXEC) && (vprot & (VPROT_WRITE | VPROT_WRITECOPY));
+ }
+@@ -3830,1287 +3833,1322 @@
+         return STATUS_NOT_FOUND;
+     *guest_base = 0;
+     if (rollback_required) *rollback_required = FALSE;
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     if ((image = protonmac_wow64_find_host_image_locked( host_base )))
+     {
+         if (rollback_required && *protonmac_wow64_find_dynamic_host_image_link_locked(
+                 host_base )) *rollback_required = TRUE;
+         if (protonmac_wow64_shadow_catalog_poisoned) status = STATUS_INVALID_DEVICE_STATE;
+         else if (mapped_size && image->size != mapped_size) status = STATUS_CONFLICTING_ADDRESSES;
+         else if (!image->guest_base || image->guest_base & 0xffff ||
+                  image->guest_base >= PM_SHADOW_IDENTITY_FLOOR_V1 ||
+                  image->size > PM_SHADOW_IDENTITY_FLOOR_V1 - image->guest_base)
+             status = STATUS_INVALID_DEVICE_STATE;
+         else { *guest_base = image->guest_base; status = STATUS_SUCCESS; }
+     }
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     return status;
+ }
+ 
+ NTSTATUS virtual_protonmac_rollback_wow64_image_catalog_map( const void *host_base )
+ {
+     sigset_t sigset;
+     NTSTATUS status;
+ 
+     if (!host_base || !protonmac_shadow_enabled) return STATUS_NOT_FOUND;
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     status = protonmac_wow64_rollback_dynamic_image_locked( host_base );
+     if (status) protonmac_wow64_mutable_poison_locked();
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     return status;
+ }
+ 
+ BOOL virtual_protonmac_defer_wow64_apiset(void)
+ {
+     return protonmac_shadow_enabled;
+ }
+ 
+ NTSTATUS virtual_protonmac_alloc_low_shadow( SIZE_T *size_ptr, ULONG protect,
+                                              ULONG_PTR limit_high, ULONG_PTR *guest_base )
+ {
+     struct protonmac_wow64_shadow_object object =
+         { PROTONMAC_WOW64_SHADOW_OBJECT_PARAMS };
+     SIZE_T size, reserve_size, page_count, governed_count;
+     ULONG_PTR base;
+     NTSTATUS status;
+     sigset_t sigset;
+ 
+     if (!protonmac_shadow_enabled) return STATUS_NOT_SUPPORTED;
+     if (!size_ptr || !guest_base || !*size_ptr || protect != PAGE_READWRITE)
+         return STATUS_INVALID_PARAMETER;
+     if (*size_ptr > ~(SIZE_T)0 - page_mask) return STATUS_INVALID_PARAMETER;
+     size = ROUND_SIZE( 0, *size_ptr, page_mask );
+     if (!size || size > PROTONMAC_KUSER_SHARED_DATA - 0x10000)
+         return STATUS_NO_MEMORY;
+     reserve_size = ROUND_SIZE( 0, size, granularity_mask );
+     page_count = size / PM_SHADOW_GUEST_PAGE_SIZE_V1;
+     governed_count = protonmac_shadow_governed_size( size ) / PM_SHADOW_GUEST_PAGE_SIZE_V1;
+     if (!(object.page_vprot = malloc( governed_count ))) return STATUS_NO_MEMORY;
+     memset( object.page_vprot, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED, page_count );
+     memset( object.page_vprot + page_count, 0, governed_count - page_count );
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     if (protonmac_wow64_shadow_images_finalized || protonmac_wow64_shadow_catalog_poisoned)
+     {
+         status = STATUS_INVALID_DEVICE_STATE;
+         goto done;
+     }
+     if (protonmac_wow64_find_object_kind_locked( PROTONMAC_WOW64_SHADOW_OBJECT_PARAMS ))
+     {
+         status = STATUS_CONFLICTING_ADDRESSES;
+         goto done;
+     }
+     if ((status = protonmac_wow64_find_free_guest_range_locked( reserve_size, limit_high,
+                                                                  &base )))
+         goto done;
+     if ((status = protonmac_wow64_prepare_guest_slots_locked( base, size ))) goto done;
+ 
+     object.guest_base = base;
+     object.size = size;
+     object.reserve_size = reserve_size;
+     if ((status = protonmac_wow64_insert_object_locked( &object )))
+     {
+         if (protonmac_wow64_release_guest_slots_locked( base, size ))
+             status = STATUS_ACCESS_DENIED;
+         goto done;
+     }
+     object.page_vprot = NULL; /* ownership moved into the catalog */
+     protonmac_wow64_params_guest = base;
+     protonmac_wow64_params_size = size;
+     status = STATUS_SUCCESS;
+ 
+ done:
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     free( object.page_vprot );
+     if (status) return status;
+ 
+     *size_ptr = size;
+     *guest_base = base;
+     return STATUS_SUCCESS;
+ }
+ 
+ NTSTATUS virtual_protonmac_copy_to_low_shadow( ULONG_PTR guest_base, const void *src, SIZE_T size )
+ {
+     struct protonmac_wow64_shadow_object *object;
+     const BYTE *source = src;
+     ULONG_PTR current, end;
+     sigset_t sigset;
+ 
+     if (!protonmac_shadow_enabled) return STATUS_NOT_SUPPORTED;
+     if (!src || !size || guest_base > ~(ULONG_PTR)0 - size)
+         return STATUS_INVALID_PARAMETER;
+     end = guest_base + size;
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     if (protonmac_wow64_shadow_images_finalized || protonmac_wow64_shadow_catalog_poisoned)
+     {
+         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+         return STATUS_INVALID_DEVICE_STATE;
+     }
+     object = protonmac_wow64_find_guest_object_locked( guest_base );
+     if (!object || object->kind != PROTONMAC_WOW64_SHADOW_OBJECT_PARAMS ||
+         end > object->guest_base + object->size)
+     {
+         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+         return STATUS_NOT_MAPPED_VIEW;
+     }
+ 
+     current = guest_base;
+     while (current < end)
+     {
+         const SIZE_T page_offset = current & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1);
+         const SIZE_T chunk = min( end - current,
+                                   PM_SHADOW_GUEST_PAGE_SIZE_V1 - page_offset );
+         const uintptr_t host = protonmac_shadow_host_address( current );
+ 
+         memcpy( (void *)host, source, chunk );
+         current += chunk;
+         source += chunk;
+     }
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     return STATUS_SUCCESS;
+ }
+ 
+ __attribute__((visibility("default")))
+ const struct _KUSER_SHARED_DATA *protonmac_get_kuser_shared_data_v1(void)
+ {
+     return user_shared_data;
+ }
+ 
+ static void reserve_area( void *addr, void *end )
+ {
+ #ifdef __APPLE__
+ 
+ #ifdef __i386__
+     static const mach_vm_address_t max_address = VM_MAX_ADDRESS;
+ #else
+     static const mach_vm_address_t max_address = MACH_VM_MAX_ADDRESS;
+ #endif
+     mach_vm_address_t address = (mach_vm_address_t)addr;
+     mach_vm_address_t end_address = (mach_vm_address_t)end;
+ 
+     if (!end_address || max_address < end_address)
+         end_address = max_address;
+ 
+     while (address < end_address)
+     {
+         mach_vm_address_t hole_address = address;
+         kern_return_t ret;
+         mach_vm_size_t size;
+         vm_region_basic_info_data_64_t info;
+         mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+         mach_port_t dummy_object_name = MACH_PORT_NULL;
+ 
+         /* find the mapped region at or above the current address. */
+         ret = mach_vm_region(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
+                              (vm_region_info_t)&info, &count, &dummy_object_name);
+         if (ret != KERN_SUCCESS)
+         {
+             address = max_address;
+             size = 0;
+         }
+ 
+         if (end_address < address)
+             address = end_address;
+         if (hole_address < address)
+         {
+             /* found a hole, attempt to reserve it. */
+             size_t hole_size = address - hole_address;
+             mach_vm_address_t alloc_address = hole_address;
+ 
+             ret = mach_vm_map( mach_task_self(), &alloc_address, hole_size, 0, VM_FLAGS_FIXED,
+                                MEMORY_OBJECT_NULL, 0, 0, PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY );
+             if (!ret) mmap_add_reserved_area( (void*)hole_address, hole_size );
+             else if (ret == KERN_NO_SPACE)
+             {
+                 /* something filled (part of) the hole before we could.
+                    go back and look again. */
+                 address = hole_address;
+                 continue;
+             }
+         }
+         address += size;
+     }
+ #else
+     size_t size = (char *)end - (char *)addr;
+ 
+     if (!size) return;
+ 
+     if (anon_mmap_tryfixed( addr, size, PROT_NONE, MAP_NORESERVE ) != MAP_FAILED)
+     {
+         mmap_add_reserved_area( addr, size );
+         return;
+     }
+     size = (size / 2) & ~granularity_mask;
+     if (size)
+     {
+         reserve_area( addr, (char *)addr + size );
+         reserve_area( (char *)addr + size, end );
+     }
+ #endif /* __APPLE__ */
+ }
+ 
+ 
+ static void mmap_init( const struct preload_info *preload_info )
+ {
+ #ifndef _WIN64
+ #ifndef __APPLE__
+     char stack;
+     char * const stack_ptr = &stack;
+ #endif
+     char *user_space_limit = (char *)0x7ffe0000;
+     int i;
+ 
+     if (preload_info)
+     {
+         /* check for a reserved area starting at the user space limit */
+         /* to avoid wasting time trying to allocate it again */
+         for (i = 0; preload_info[i].size; i++)
+         {
+             if ((char *)preload_info[i].addr > user_space_limit) break;
+             if ((char *)preload_info[i].addr + preload_info[i].size > user_space_limit)
+             {
+                 user_space_limit = (char *)preload_info[i].addr + preload_info[i].size;
+                 break;
+             }
+         }
+     }
+     else reserve_area( (void *)0x00010000, (void *)0x40000000 );
+ 
+ 
+ #ifndef __APPLE__
+     if (stack_ptr >= user_space_limit)
+     {
+         char *end = 0;
+         char *base = stack_ptr - ((unsigned int)stack_ptr & granularity_mask) - (granularity_mask + 1);
+         if (base > user_space_limit) reserve_area( user_space_limit, base );
+         base = stack_ptr - ((unsigned int)stack_ptr & granularity_mask) + (granularity_mask + 1);
+ #if defined(linux) || defined(__FreeBSD__) || defined (__FreeBSD_kernel__) || defined(__DragonFly__)
+         /* Heuristic: assume the stack is near the end of the address */
+         /* space, this avoids a lot of futile allocation attempts */
+         end = (char *)(((unsigned long)base + 0x0fffffff) & 0xf0000000);
+ #endif
+         reserve_area( base, end );
+     }
+     else
+ #endif
+         reserve_area( user_space_limit, 0 );
+ 
+ #else
+ 
+     if (preload_info) return;
+     /* if we don't have a preloader, try to reserve the space now */
+     reserve_area( (void *)0x000000010000, (void *)0x000068000000 );
+     reserve_area( (void *)0x00007f000000, (void *)0x00007fff0000 );
+     reserve_area( (void *)0x7ffffe000000, (void *)0x7fffffff0000 );
+ 
+ #endif
+ }
+ 
+ 
+ /***********************************************************************
+  *           get_wow_user_space_limit
+  */
+ static ULONG_PTR get_wow_user_space_limit(void)
+ {
+ #ifdef _WIN64
+     return user_space_wow_limit & ~granularity_mask;
+ #endif
+     return (ULONG_PTR)user_space_limit;
+ }
+ 
+ 
+ /***********************************************************************
+  *           add_builtin_module
+  */
+ static void add_builtin_module( void *module, void *handle )
+ {
+     struct builtin_module *builtin;
+ 
+     if (!(builtin = malloc( sizeof(*builtin) ))) return;
+     builtin->handle      = handle;
+     builtin->module      = module;
+     builtin->refcount    = 1;
+     builtin->unix_path   = NULL;
+     builtin->unix_handle = NULL;
+     builtin->opengl_table = NULL;
+     builtin->macdrv_table = NULL;
+     builtin->opengl_entry = NULL;
+     builtin->macdrv_entry = NULL;
+     builtin->opengl_instance = 0;
+     builtin->macdrv_instance = 0;
+     list_add_tail( &builtin_modules, &builtin->entry );
+ }
+ 
+ 
+ /***********************************************************************
+  *           get_builtin_module
+  */
+ static struct builtin_module *get_builtin_module( void *module )
+ {
+     struct builtin_module *builtin;
+ 
+     LIST_FOR_EACH_ENTRY( builtin, &builtin_modules, struct builtin_module, entry )
+         if (builtin->module == module) return builtin;
+ 
+     return NULL;
+ }
+ 
+ 
+ /***********************************************************************
+  *           release_builtin_module
+  */
+ static void release_builtin_module( void *module )
+ {
+     struct builtin_module *builtin = get_builtin_module( module );
+ 
+     if (!builtin) return;
+     if (--builtin->refcount) return;
+     list_remove( &builtin->entry );
+     builtin->opengl_table = NULL;
+     builtin->macdrv_table = NULL;
+     builtin->opengl_entry = NULL;
+     builtin->macdrv_entry = NULL;
+     builtin->opengl_instance = 0;
+     builtin->macdrv_instance = 0;
+     if (builtin->handle) dlclose( builtin->handle );
+     if (builtin->unix_handle) dlclose( builtin->unix_handle );
+     free( builtin->unix_path );
+     free( builtin );
+ }
+ 
+ 
+ /***********************************************************************
+  *           get_builtin_so_handle
+  */
+ void *get_builtin_so_handle( void *module )
+ {
+     sigset_t sigset;
+     void *ret = NULL;
+     struct builtin_module *builtin;
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     if ((builtin = get_builtin_module( module )))
+     {
+         ret = builtin->handle;
+         if (ret) builtin->refcount++;
+     }
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     return ret;
+ }
+ 
+ 
+ /***********************************************************************
+  *           get_unixlib_funcs
+  */
+ static NTSTATUS get_unixlib_funcs( void *so_handle, BOOL wow, const void **funcs, NTSTATUS (**entry)(void) )
+ {
+     *funcs = dlsym( so_handle, wow ? "__wine_unix_call_wow64_funcs" : "__wine_unix_call_funcs" );
+     if (!*funcs) *entry = dlsym( so_handle, "__wine_unix_lib_init" );
+     return *funcs || *entry ? STATUS_SUCCESS : STATUS_ENTRYPOINT_NOT_FOUND;
+ }
+ 
+ 
+ /***********************************************************************
+  *           load_builtin_unixlib
+  */
+ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs )
+ {
+     NTSTATUS (*entry)(void) = NULL;
+     sigset_t sigset;
+     NTSTATUS status = STATUS_DLL_NOT_FOUND;
+     struct builtin_module *builtin;
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     if (wow && protonmac_shadow_enabled && (ULONG_PTR)module <= UINT32_MAX)
+     {
+         struct protonmac_wow64_shadow_image *image =
+             protonmac_wow64_find_guest_image_locked( (ULONG_PTR)module );
+         struct file_view *view;
+ 
+         /* The builtin registry retains the native staging image. Accept only
+          * its exact live logical image base, never an interior pointer or an
+          * arbitrary address translated through the guest aperture. */
+         if (!image || image->guest_base != (ULONG_PTR)module ||
+             !(view = find_view( image->host_base, image->size )) ||
+             view->base != image->host_base || view->size != image->size ||
+             !(view->protect & SEC_IMAGE))
+             goto done;
+         TRACE_(module)( "ProtonMac WoW64 unixlib image %p -> %p\n", module, image->host_base );
+         module = image->host_base;
+     }
+     if ((builtin = get_builtin_module( module )))
+     {
+         if (builtin->unix_path && !builtin->unix_handle)
+         {
+             builtin->unix_handle = dlopen( builtin->unix_path, RTLD_NOW );
+             if (!builtin->unix_handle)
+                 WARN_(module)( "failed to load %s: %s\n", debugstr_a(builtin->unix_path), dlerror() );
+         }
+         if (builtin->unix_handle) status = get_unixlib_funcs( builtin->unix_handle, wow, funcs, &entry );
+         if (!status && wow && !builtin->opengl_instance)
+         {
+             const PMWOW64OpenGLNativeProviderV1 *provider;
+             Dl_info image;
+             char actual[PATH_MAX], expected[PATH_MAX], ntdll[PATH_MAX], *slash;
+             int length;
+             if (dladdr( (void *)load_builtin_unixlib, &image ) && image.dli_fname &&
+                 realpath( image.dli_fname, ntdll ) && (slash = strrchr( ntdll, '/' )) &&
+                 (length = snprintf( expected, sizeof(expected), "%.*s/opengl32.so", (int)(slash - ntdll), ntdll )) > 0 &&
+                 (size_t)length < sizeof(expected) &&
+                 builtin->unix_path && realpath( builtin->unix_path, actual ) &&
+                 !strcmp( actual, expected ) &&
+                 (provider = dlsym( builtin->unix_handle, "__wine_protonmac_wow64_opengl_lifecycle_provider_v1" )) &&
+                 provider->struct_size == sizeof(*provider) &&
+                 provider->abi_version == PM_WOW64_OPENGL_ABI_VERSION_V1 &&
+                 provider->supported_code_mask == PM_WOW64_OPENGL_SUPPORTED_MASK_V1 &&
+                 provider->max_id == PM_WOW64_OPENGL_MAX_ID_V1 &&
+                 provider->max_argument_bytes == PM_WOW64_OPENGL_MAX_ARGUMENT_BYTES_V1 &&
+                 provider->guest_table == *funcs && provider->entry && !provider->reserved)
+             {
+                 static UINT64 next_opengl_instance = 1;
+                 if (next_opengl_instance == UINT64_MAX) goto no_opengl_provider;
+                 if (!dladdr( provider->entry, &image ) || !image.dli_fname ||
+                     !realpath( image.dli_fname, actual ) || strcmp( actual, expected ))
+                     goto no_opengl_provider;
+                 builtin->opengl_table = *funcs;
+                 builtin->opengl_entry = provider->entry;
+                 builtin->opengl_instance = next_opengl_instance++;
+             }
+ no_opengl_provider:;
+         }
+         if (!status && wow && !builtin->macdrv_instance)
+         {
+             const PMWOW64MacdrvNativeProviderV1 *provider;
+             Dl_info image;
+             char actual[PATH_MAX], expected[PATH_MAX], ntdll[PATH_MAX], *slash;
+             int length;
+             if (dladdr( (void *)load_builtin_unixlib, &image ) && image.dli_fname &&
+                 realpath( image.dli_fname, ntdll ) && (slash = strrchr( ntdll, '/' )) &&
+                 (length = snprintf( expected, sizeof(expected), "%.*s/winemac.so", (int)(slash - ntdll), ntdll )) > 0 &&
+                 (size_t)length < sizeof(expected) &&
+                 builtin->unix_path && realpath( builtin->unix_path, actual ) &&
+                 !strcmp( actual, expected ) &&
+                 (provider = dlsym( builtin->unix_handle, "__wine_protonmac_wow64_macdrv_lifecycle_provider_v1" )) &&
+                 provider->struct_size == sizeof(*provider) &&
+                 provider->abi_version == PM_WOW64_MACDRV_ABI_VERSION_V1 &&
+                 provider->supported_code_mask == PM_WOW64_MACDRV_SUPPORTED_MASK_V1 &&
+                 provider->max_id == PM_WOW64_MACDRV_MAX_ID_V1 &&
+                 provider->max_argument_bytes == PM_WOW64_MACDRV_MAX_ARGUMENT_BYTES_V1 &&
+                 provider->guest_table == *funcs && provider->entry && !provider->reserved)
+             {
+                 static UINT64 next_macdrv_instance = 1;
+                 if (next_macdrv_instance == UINT64_MAX) goto no_macdrv_provider;
+                 if (!dladdr( provider->entry, &image ) || !image.dli_fname ||
+                     !realpath( image.dli_fname, actual ) || strcmp( actual, expected ))
+                     goto no_macdrv_provider;
+                 builtin->macdrv_table = *funcs;
+                 builtin->macdrv_entry = provider->entry;
+                 builtin->macdrv_instance = next_macdrv_instance++;
+             }
+ no_macdrv_provider:;
+         }
+     }
+ done:
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     if (!status && entry) status = entry();
+     return status;
+ }
+ 
+ NTSTATUS virtual_protonmac_wow64_opengl_lifecycle( PMWOW64OpenGLCallV1 *params )
+ {
+     struct builtin_module *builtin;
+     PMWOW64OpenGLNativeEntryV1 entry = NULL;
+     void *loan = NULL;
+     PMWOW64OpenGLValueV1 *value = params->args, native_value;
+     PMWOW64OpenGLPixelFormatsV1 *request = params->args, native_request, request_copy;
+     PMWOW64OpenGLSetPixelFormatV1 *set_request = params->args, native_set_request, set_request_copy;
+     PMWOW64OpenGLCreateContextV1 *create_request = params->args, native_create_request, create_copy;
+     PMWOW64OpenGLDeleteContextV1 *delete_request = params->args, native_delete_request, delete_copy;
++    PMWOW64OpenGLMakeCurrentV1 *make_request = params->args, native_make_request, make_copy;
+     sigset_t sigset;
+     ULONG guest_teb;
+     uintptr_t request_end, formats_end;
+     unsigned int size;
+     NTSTATUS status = STATUS_INVALID_PARAMETER;
+ 
+     if (params->code == PM_WOW64_OPENGL_QUERY_ID_V1)
+     {
+         PMWOW64OpenGLProviderV1 *provider = params->args;
+         if (!params->guest_handle || params->instance_id || provider->struct_size != sizeof(*provider) ||
+             provider->abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 || provider->guest_handle ||
+             provider->instance_id || provider->supported_code_mask || provider->max_id ||
+             provider->max_argument_bytes || provider->reserved[0] || provider->reserved[1] || provider->reserved[2])
+             return STATUS_INVALID_PARAMETER;
+         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+         LIST_FOR_EACH_ENTRY( builtin, &builtin_modules, struct builtin_module, entry )
+             if (builtin->opengl_instance && builtin->opengl_table && builtin->opengl_entry &&
+                 params->guest_handle == (UINT_PTR)builtin->opengl_table)
+             {
+                 provider->guest_handle = (UINT_PTR)builtin->opengl_table;
+                 provider->instance_id = builtin->opengl_instance;
+                 provider->supported_code_mask = PM_WOW64_OPENGL_SUPPORTED_MASK_V1;
+                 provider->max_id = PM_WOW64_OPENGL_MAX_ID_V1;
+                 provider->max_argument_bytes = PM_WOW64_OPENGL_MAX_ARGUMENT_BYTES_V1;
+                 status = STATUS_SUCCESS; break;
+             }
+         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+         return status;
+     }
+-    if (params->code > PM_WOW64_OPENGL_MAX_ID_V1 || (params->code > 3 && params->code != 5 && params->code != 7 && params->code != 8) || !value ||
++    if (params->code > PM_WOW64_OPENGL_MAX_ID_V1 || (params->code > 3 && params->code != 5 && params->code != 7 && params->code != 8 && params->code != 9) || !value ||
+         (uintptr_t)value <= UINT32_MAX || !params->guest_handle || !params->instance_id)
+         return STATUS_INVALID_PARAMETER;
+     size = params->code == 3 ? sizeof(native_request) :
+            params->code == 7 ? sizeof(native_set_request) :
+            params->code == 8 ? sizeof(native_create_request) :
++           params->code == 9 ? sizeof(native_make_request) :
+            params->code == 5 ? sizeof(native_delete_request) : sizeof(native_value);
+-    if ((params->code == 3 || params->code == 5 || params->code == 7 || params->code == 8) &&
++    if ((params->code == 3 || params->code == 5 || params->code == 7 || params->code == 8 || params->code == 9) &&
+         (!protonmac_shadow_range_end( (uintptr_t)value, size, &request_end ) ||
+          protonmac_shadow_overlaps_aperture( (uintptr_t)value, request_end )))
+         return STATUS_INVALID_PARAMETER;
+     if (!NT_SUCCESS( virtual_protonmac_get_wow64_thread_guest_teb( NtCurrentTeb(), &guest_teb )))
+         return STATUS_INVALID_PARAMETER;
+     if (params->code <= 2)
+     {
+         if ((params->code == 0 && (!value->value || value->value > UINT32_MAX)) ||
+             (params->code == 2 && value->value) ||
+             (params->code == 1 && value->value != guest_teb))
+             return STATUS_INVALID_PARAMETER;
+         native_value = *value;
+         if (params->code == 1) native_value.value = (UINT_PTR)NtCurrentTeb();
+     }
+     else if (params->code == 3)
+     {
+         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+         if ((uintptr_t)request < PROTONMAC_HOST_ALLOCATION_FLOOR ||
+             !protonmac_wow64_native_destination_is_writable_locked(
+                 (uintptr_t)request, sizeof(*request)))
+             goto invalid_pixel_request;
+         request_copy = *request;
+         if (request_copy.struct_size != sizeof(request_copy) ||
+             request_copy.abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 ||
+             request_copy.teb != guest_teb || request_copy.reserved[0] ||
+             request_copy.reserved[1] || request_copy.num_formats ||
+             request_copy.num_onscreen_formats ||
+             request_copy.max_formats > PM_WOW64_OPENGL_PIXEL_FORMAT_MAX_COUNT_V1 ||
+             request_copy.formats_capacity_bytes != (UINT64)request_copy.max_formats *
+                                                    PM_WOW64_OPENGL_PIXEL_FORMAT_SIZE_V1 ||
+             (!!request_copy.formats != !!request_copy.max_formats) ||
+             (request_copy.formats && request_copy.formats <= UINT32_MAX))
+             goto invalid_pixel_request;
+         if (request_copy.formats &&
+             (!protonmac_shadow_range_end( (uintptr_t)request_copy.formats,
+                                           request_copy.formats_capacity_bytes, &formats_end ) ||
+              (uintptr_t)request_copy.formats < PROTONMAC_HOST_ALLOCATION_FLOOR ||
+              protonmac_shadow_overlaps_aperture( (uintptr_t)request_copy.formats,
+                                                  formats_end ) ||
+              !protonmac_wow64_native_destination_is_writable_locked(
+                  (uintptr_t)request_copy.formats, request_copy.formats_capacity_bytes )))
+             goto invalid_pixel_request;
+         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+         native_request = request_copy;
+         native_request.teb = (UINT_PTR)NtCurrentTeb();
+         goto find_opengl_provider;
+ 
+ invalid_pixel_request:
+         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+         return STATUS_INVALID_PARAMETER;
+     }
+     else if (params->code == 7)
+     {
+         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+         if ((uintptr_t)set_request < PROTONMAC_HOST_ALLOCATION_FLOOR ||
+             !protonmac_wow64_native_destination_is_writable_locked(
+                 (uintptr_t)set_request, sizeof(*set_request)))
+             goto invalid_set_pixel_request;
+         set_request_copy = *set_request;
+         if (set_request_copy.struct_size != sizeof(set_request_copy) ||
+             set_request_copy.abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 ||
+             set_request_copy.teb != guest_teb || set_request_copy.reserved ||
+             set_request_copy.result || set_request_copy.has_descriptor > 1 ||
+             (!set_request_copy.has_descriptor && memcmp( set_request_copy.descriptor,
+                                                           (BYTE[40]){0},
+                                                           sizeof(set_request_copy.descriptor) )))
+             goto invalid_set_pixel_request;
+         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+         native_set_request = set_request_copy;
+         native_set_request.teb = (UINT_PTR)NtCurrentTeb();
+         goto find_opengl_provider;
+ 
+ invalid_set_pixel_request:
+         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+         return STATUS_INVALID_PARAMETER;
+     }
+     else if (params->code == 8)
+     {
+         unsigned int i;
+         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+         if ((uintptr_t)create_request < PROTONMAC_HOST_ALLOCATION_FLOOR ||
+             !protonmac_wow64_native_destination_is_writable_locked(
+                 (uintptr_t)create_request, sizeof(*create_request)))
+             goto invalid_create;
+         create_copy = *create_request;
+         if (create_copy.struct_size != sizeof(create_copy) ||
+             create_copy.abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 ||
+             create_copy.teb != guest_teb || !create_copy.client || create_copy.token ||
+             create_copy.result || create_copy.reserved || create_copy.reserved_tail ||
+             (!!create_copy.share_client != !!create_copy.share_token) ||
+             create_copy.share_client == create_copy.client ||
+             create_copy.attrib_count > PM_WOW64_OPENGL_MAX_ATTRIB_DWORDS_V1 - 1 ||
+             (create_copy.attrib_count && !(create_copy.attrib_count & 1)))
+             goto invalid_create;
+         if (create_copy.attrib_count && create_copy.attribs[create_copy.attrib_count - 1])
+             goto invalid_create;
+         for (i = 0; i + 1 < create_copy.attrib_count; i += 2)
+             if (!create_copy.attribs[i]) goto invalid_create;
+         for (i = create_copy.attrib_count; i < ARRAY_SIZE(create_copy.attribs); ++i)
+             if (create_copy.attribs[i]) goto invalid_create;
+         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+         native_create_request = create_copy;
+         native_create_request.teb = (UINT_PTR)NtCurrentTeb();
+         goto find_opengl_provider;
+ invalid_create:
+         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+         return STATUS_INVALID_PARAMETER;
+     }
++    else if (params->code == 9)
++    {
++        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++        if ((uintptr_t)make_request < PROTONMAC_HOST_ALLOCATION_FLOOR || !protonmac_wow64_native_destination_is_writable_locked((uintptr_t)make_request, sizeof(*make_request))) goto invalid_make;
++        make_copy = *make_request;
++        if (make_copy.struct_size != sizeof(make_copy) || make_copy.abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 || make_copy.teb != guest_teb || make_copy.result || make_copy.reserved[0] || make_copy.reserved[1] || make_copy.reserved[2] || make_copy.reserved_tail || (!!make_copy.client != !!make_copy.token) || memcmp(&make_copy.metadata, &(PMWOW64OpenGLClientMetadataV1){0}, sizeof(make_copy.metadata))) goto invalid_make;
++        server_leave_uninterrupted_section( &virtual_mutex, &sigset ); native_make_request = make_copy; native_make_request.teb = (UINT_PTR)NtCurrentTeb(); goto find_opengl_provider;
++invalid_make: server_leave_uninterrupted_section( &virtual_mutex, &sigset ); return STATUS_INVALID_PARAMETER;
++    }
+     else
+     {
+         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+         if ((uintptr_t)delete_request < PROTONMAC_HOST_ALLOCATION_FLOOR ||
+             !protonmac_wow64_native_destination_is_writable_locked(
+                 (uintptr_t)delete_request, sizeof(*delete_request)))
+             goto invalid_delete;
+         delete_copy = *delete_request;
+         if (delete_copy.struct_size != sizeof(delete_copy) ||
+             delete_copy.abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 ||
+             delete_copy.teb != guest_teb || !delete_copy.client || !delete_copy.token ||
+             delete_copy.result || delete_copy.reserved[0] || delete_copy.reserved[1])
+             goto invalid_delete;
+         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+         native_delete_request = delete_copy;
+         native_delete_request.teb = (UINT_PTR)NtCurrentTeb();
+         goto find_opengl_provider;
+ invalid_delete:
+         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+         return STATUS_INVALID_PARAMETER;
+     }
+ 
+ find_opengl_provider:
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     LIST_FOR_EACH_ENTRY( builtin, &builtin_modules, struct builtin_module, entry )
+         if (params->guest_handle == (UINT_PTR)builtin->opengl_table &&
+             params->instance_id == builtin->opengl_instance && builtin->opengl_entry &&
+             builtin->unix_path)
+         {
+             loan = dlopen( builtin->unix_path, RTLD_NOW | RTLD_NOLOAD );
+             if (loan) entry = builtin->opengl_entry;
+             break;
+         }
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     if (!entry) return STATUS_INVALID_PARAMETER;
+     status = params->code == 3 ? entry( params->code, &native_request, size ) :
+              params->code == 7 ? entry( params->code, &native_set_request, size ) :
+              params->code == 8 ? entry( params->code, &native_create_request, size ) :
++             params->code == 9 ? entry( params->code, &native_make_request, size ) :
+              params->code == 5 ? entry( params->code, &native_delete_request, size ) :
+                                  entry( params->code, &native_value, size );
+     dlclose( loan );
+     if (params->code == 3 && !status)
+     {
+         if (native_request.struct_size != request_copy.struct_size ||
+             native_request.abi_version != request_copy.abi_version ||
+             native_request.teb != (UINT_PTR)NtCurrentTeb() ||
+             native_request.hdc != request_copy.hdc ||
+             native_request.max_formats != request_copy.max_formats ||
+             native_request.formats != request_copy.formats ||
+             native_request.formats_capacity_bytes != request_copy.formats_capacity_bytes ||
+             native_request.reserved[0] || native_request.reserved[1] ||
+             native_request.num_formats > PM_WOW64_OPENGL_PIXEL_FORMAT_MAX_COUNT_V1 ||
+             native_request.num_onscreen_formats > native_request.num_formats)
+             return STATUS_INVALID_PARAMETER;
+         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+         if (!protonmac_wow64_native_destination_is_writable_locked(
+                 (uintptr_t)request, sizeof(*request)) ||
+             request->struct_size != request_copy.struct_size ||
+             request->abi_version != request_copy.abi_version ||
+             request->teb != request_copy.teb || request->hdc != request_copy.hdc ||
+             request->max_formats != request_copy.max_formats ||
+             request->formats != request_copy.formats ||
+             request->formats_capacity_bytes != request_copy.formats_capacity_bytes ||
+             request->reserved[0] || request->reserved[1] || request->num_formats ||
+             request->num_onscreen_formats)
+             status = STATUS_INVALID_PARAMETER;
+         else
+         {
+             request->num_formats = native_request.num_formats;
+             request->num_onscreen_formats = native_request.num_onscreen_formats;
+         }
+         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     }
+     if (params->code == 7 && !status)
+     {
+         if (native_set_request.struct_size != set_request_copy.struct_size ||
+             native_set_request.abi_version != set_request_copy.abi_version ||
+             native_set_request.teb != (UINT_PTR)NtCurrentTeb() ||
+             native_set_request.hdc != set_request_copy.hdc ||
+             native_set_request.format != set_request_copy.format ||
+             native_set_request.has_descriptor != set_request_copy.has_descriptor ||
+             native_set_request.reserved || native_set_request.result > 1 ||
+             memcmp( native_set_request.descriptor, set_request_copy.descriptor,
+                     sizeof(native_set_request.descriptor) ))
+             return STATUS_INVALID_PARAMETER;
+         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+         if (!protonmac_wow64_native_destination_is_writable_locked(
+                 (uintptr_t)set_request, sizeof(*set_request)) ||
+             set_request->struct_size != set_request_copy.struct_size ||
+             set_request->abi_version != set_request_copy.abi_version ||
+             set_request->teb != set_request_copy.teb ||
+             set_request->hdc != set_request_copy.hdc ||
+             set_request->format != set_request_copy.format ||
+             set_request->has_descriptor != set_request_copy.has_descriptor ||
+             set_request->reserved || set_request->result ||
+             memcmp( set_request->descriptor, set_request_copy.descriptor,
+                     sizeof(set_request->descriptor) ))
+             status = STATUS_INVALID_PARAMETER;
+         else
+             set_request->result = native_set_request.result;
+         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     }
+     if (params->code == 8 && !status)
+     {
+         UINT64 token = native_create_request.token;
+         UINT result = native_create_request.result;
+         if (native_create_request.teb != (UINT_PTR)NtCurrentTeb() ||
+             (!!result != !!token) || (result && result != create_copy.client))
+             return STATUS_INVALID_PARAMETER;
+         native_create_request.teb = create_copy.teb;
+         native_create_request.token = 0;
+         native_create_request.result = 0;
+         if (memcmp( &native_create_request, &create_copy, sizeof(create_copy) ))
+             return STATUS_INVALID_PARAMETER;
+         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+         if (!protonmac_wow64_native_destination_is_writable_locked(
+                 (uintptr_t)create_request, sizeof(*create_request)) ||
+             memcmp( create_request, &create_copy, sizeof(create_copy) ))
+             status = STATUS_INVALID_PARAMETER;
+         else
+         {
+             create_request->token = token;
+             create_request->result = result;
+         }
+         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     }
+     if (params->code == 5 && !status)
+     {
+         UINT result = native_delete_request.result;
+         if (native_delete_request.teb != (UINT_PTR)NtCurrentTeb() || result > 1)
+             return STATUS_INVALID_PARAMETER;
+         native_delete_request.teb = delete_copy.teb;
+         native_delete_request.result = 0;
+         if (memcmp( &native_delete_request, &delete_copy, sizeof(delete_copy) ))
+             return STATUS_INVALID_PARAMETER;
+         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+         if (!protonmac_wow64_native_destination_is_writable_locked(
+                 (uintptr_t)delete_request, sizeof(*delete_request)) ||
+             memcmp( delete_request, &delete_copy, sizeof(delete_copy) ))
+             status = STATUS_INVALID_PARAMETER;
+         else
+             delete_request->result = result;
++        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    }
++    if (params->code == 9 && !status)
++    {
++        UINT result = native_make_request.result;
++        PMWOW64OpenGLClientMetadataV1 metadata = native_make_request.metadata;
++        unsigned int i;
++        if (native_make_request.teb != (UINT_PTR)NtCurrentTeb() || result > 1 ||
++            native_make_request.struct_size != make_copy.struct_size ||
++            native_make_request.abi_version != make_copy.abi_version ||
++            native_make_request.draw_hdc != make_copy.draw_hdc || native_make_request.read_hdc != make_copy.read_hdc ||
++            native_make_request.client != make_copy.client || native_make_request.token != make_copy.token ||
++            native_make_request.reserved[0] || native_make_request.reserved[1] || native_make_request.reserved[2] || native_make_request.reserved_tail)
++            return STATUS_INVALID_PARAMETER;
++        if ((!result || !make_copy.client) && memcmp(&native_make_request.metadata, &(PMWOW64OpenGLClientMetadataV1){0}, sizeof(native_make_request.metadata))) return STATUS_INVALID_PARAMETER;
++        if (result && make_copy.client && (native_make_request.metadata.major_version < 1 || native_make_request.metadata.minor_version < 0 || native_make_request.metadata.extension_count > PM_WOW64_OPENGL_EXTENSION_COUNT_V1)) return STATUS_INVALID_PARAMETER;
++        for (i = 0; result && make_copy.client && i < PM_WOW64_OPENGL_EXTENSION_COUNT_V1; ++i)
++            if (native_make_request.metadata.extensions[i] > 1 || native_make_request.metadata.extension_array[i] >= PM_WOW64_OPENGL_EXTENSION_COUNT_V1) return STATUS_INVALID_PARAMETER;
++        native_make_request.teb = make_copy.teb; native_make_request.result = 0; memset(&native_make_request.metadata, 0, sizeof(native_make_request.metadata));
++        if (memcmp(&native_make_request, &make_copy, sizeof(make_copy))) return STATUS_INVALID_PARAMETER;
++        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++        if (!protonmac_wow64_native_destination_is_writable_locked((uintptr_t)make_request, sizeof(*make_request)) || memcmp(make_request, &make_copy, sizeof(make_copy))) status = STATUS_INVALID_PARAMETER;
++        else if (result) { if (make_copy.client) make_request->metadata = metadata; make_request->result = result; }
+         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     }
+     return status;
+ }
+ 
+ NTSTATUS virtual_protonmac_wow64_macdrv_lifecycle( PMWOW64MacdrvCallV1 *params )
+ {
+     struct builtin_module *builtin;
+     PMWOW64MacdrvNativeEntryV1 entry = NULL;
+     void *loan = NULL;
+     PMWOW64MacdrvInitV1 *header = params->args;
+     unsigned int size;
+     sigset_t sigset;
+     ULONG guest_teb;
+     NTSTATUS status = STATUS_INVALID_HANDLE;
+ 
+     if (params->code == PM_WOW64_MACDRV_QUERY_ID_V1)
+     {
+         PMWOW64MacdrvProviderV1 *provider = params->args;
+         if (!params->guest_handle || params->instance_id || provider->struct_size != sizeof(*provider) ||
+             provider->abi_version != PM_WOW64_MACDRV_ABI_VERSION_V1 || provider->guest_handle ||
+             provider->instance_id || provider->supported_code_mask || provider->max_id ||
+             provider->max_argument_bytes || provider->reserved[0] || provider->reserved[1] || provider->reserved[2])
+             return STATUS_INVALID_PARAMETER;
+         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+         LIST_FOR_EACH_ENTRY( builtin, &builtin_modules, struct builtin_module, entry )
+             if (builtin->macdrv_instance && builtin->macdrv_table && builtin->macdrv_entry &&
+                 params->guest_handle == (UINT_PTR)builtin->macdrv_table)
+             {
+                 provider->guest_handle = (UINT_PTR)builtin->macdrv_table;
+                 provider->instance_id = builtin->macdrv_instance;
+                 provider->supported_code_mask = PM_WOW64_MACDRV_SUPPORTED_MASK_V1;
+                 provider->max_id = PM_WOW64_MACDRV_MAX_ID_V1;
+                 provider->max_argument_bytes = PM_WOW64_MACDRV_MAX_ARGUMENT_BYTES_V1;
+                 status = STATUS_SUCCESS; break;
+             }
+         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+         return status;
+     }
+     if (params->code > PM_WOW64_MACDRV_MAX_ID_V1 || !header ||
+         (uintptr_t)header <= UINT32_MAX || !params->guest_handle || !params->instance_id)
+         return STATUS_INVALID_PARAMETER;
+     size = params->code ? sizeof(PMWOW64MacdrvQuitV1) : sizeof(PMWOW64MacdrvInitV1);
+     if (header->struct_size != size || header->abi_version != PM_WOW64_MACDRV_ABI_VERSION_V1)
+         return STATUS_INVALID_PARAMETER;
+     if (!NT_SUCCESS( virtual_protonmac_get_wow64_thread_guest_teb( NtCurrentTeb(), &guest_teb )))
+         return STATUS_INVALID_PARAMETER;
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     LIST_FOR_EACH_ENTRY( builtin, &builtin_modules, struct builtin_module, entry )
+         if (params->guest_handle == (UINT_PTR)builtin->macdrv_table &&
+             params->instance_id == builtin->macdrv_instance && builtin->macdrv_entry &&
+             builtin->unix_path)
+         {
+             loan = dlopen( builtin->unix_path, RTLD_NOW | RTLD_NOLOAD );
+             if (loan) entry = builtin->macdrv_entry;
+             break;
+         }
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     if (!entry) return STATUS_INVALID_HANDLE;
+     status = entry( params->code, params->args, size );
+     dlclose( loan );
+     return status;
+ }
+ 
+ 
+ /***********************************************************************
+  *           set_builtin_unixlib_name
+  */
+ NTSTATUS set_builtin_unixlib_name( void *module, const char *name )
+ {
+     sigset_t sigset;
+     NTSTATUS status = STATUS_SUCCESS;
+     struct builtin_module *builtin;
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     if ((builtin = get_builtin_module( module )))
+     {
+         if (!builtin->unix_path) builtin->unix_path = strdup( name );
+         else status = STATUS_IMAGE_ALREADY_LOADED;
+     }
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     return status;
+ }
+ 
+ 
+ /***********************************************************************
+  *           free_ranges_lower_bound
+  *
+  * Returns the first range whose end is not less than addr, or end if there's none.
+  */
+ static struct range_entry *free_ranges_lower_bound( void *addr )
+ {
+     struct range_entry *begin = free_ranges;
+     struct range_entry *end = free_ranges_end;
+     struct range_entry *mid;
+ 
+     while (begin < end)
+     {
+         mid = begin + (end - begin) / 2;
+         if (mid->end < addr)
+             begin = mid + 1;
+         else
+             end = mid;
+     }
+ 
+     return begin;
+ }
+ 
+ static void dump_free_ranges(void)
+ {
+     struct range_entry *r;
+     for (r = free_ranges; r != free_ranges_end; ++r)
+         TRACE_(virtual_ranges)("%p - %p.\n", r->base, r->end);
+ }
+ 
+ /***********************************************************************
+  *           free_ranges_insert_view
+  *
+  * Updates the free_ranges after a new view has been created.
+  */
+ static void free_ranges_insert_view( struct file_view *view )
+ {
+     void *view_base = ROUND_ADDR( view->base, granularity_mask );
+     void *view_end = ROUND_ADDR( (char *)view->base + view->size + granularity_mask, granularity_mask );
+     struct range_entry *range = free_ranges_lower_bound( view_base );
+     struct range_entry *next = range + 1;
+ 
+     /* free_ranges initial value is such that the view is either inside range or before another one. */
+     assert( range != free_ranges_end );
+     assert( range->end > view_base || next != free_ranges_end );
+ 
+     /* Free ranges addresses are aligned at granularity_mask while the views may be not. */
+ 
+     if (range->base > view_base)
+         view_base = range->base;
+     if (range->end < view_end)
+         view_end = range->end;
+     if (range->end == view_base && next->base >= view_end)
+         view_end = view_base;
+ 
+     TRACE_(virtual_ranges)( "%p - %p, aligned %p - %p.\n",
+                             view->base, (char *)view->base + view->size, view_base, view_end );
+ 
+     if (view_end <= view_base)
+     {
+         VIRTUAL_DEBUG_DUMP_RANGES();
+         return;
+     }
+ 
+     /* this should never happen */
+     if (range->base > view_base || range->end < view_end)
+         ERR( "range %p - %p is already partially mapped\n", view_base, view_end );
+     assert( range->base <= view_base && range->end >= view_end );
+ 
+     /* need to split the range in two */
+     if (range->base < view_base && range->end > view_end)
+     {
+         memmove( next + 1, next, (free_ranges_end - next) * sizeof(struct range_entry) );
+         free_ranges_end += 1;
+         if ((char *)free_ranges_end - (char *)free_ranges > view_block_size)
+             ERR( "Free range sequence is full, trouble ahead!\n" );
+         assert( (char *)free_ranges_end - (char *)free_ranges <= view_block_size );
+ 
+         next->base = view_end;
+         next->end = range->end;
+         range->end = view_base;
+     }
+     else
+     {
+         /* otherwise we just have to shrink it */
+         if (range->base < view_base)
+             range->end = view_base;
+         else
+             range->base = view_end;
+ 
+         if (range->base < range->end)
+         {
+             VIRTUAL_DEBUG_DUMP_RANGES();
+             return;
+         }
+         /* and possibly remove it if it's now empty */
+         memmove( range, next, (free_ranges_end - next) * sizeof(struct range_entry) );
+         free_ranges_end -= 1;
+         assert( free_ranges_end - free_ranges > 0 );
+     }
+     VIRTUAL_DEBUG_DUMP_RANGES();
+ }
+ 
+ /***********************************************************************
+  *           free_ranges_remove_view
+  *
+  * Updates the free_ranges after a view has been destroyed.
+  */
+ static void free_ranges_remove_view( struct file_view *view )
+ {
+     void *view_base = ROUND_ADDR( view->base, granularity_mask );
+     void *view_end = ROUND_ADDR( (char *)view->base + view->size + granularity_mask, granularity_mask );
+     struct range_entry *range = free_ranges_lower_bound( view_base );
+     struct range_entry *next = range + 1;
+ 
+     /* Free ranges addresses are aligned at granularity_mask while the views may be not. */
+     struct file_view *prev_view = RB_ENTRY_VALUE( rb_prev( &view->entry ), struct file_view, entry );
+     struct file_view *next_view = RB_ENTRY_VALUE( rb_next( &view->entry ), struct file_view, entry );
+     void *prev_view_base = prev_view ? ROUND_ADDR( prev_view->base, granularity_mask ) : NULL;
+     void *prev_view_end = prev_view ? ROUND_ADDR( (char *)prev_view->base + prev_view->size + granularity_mask, granularity_mask ) : NULL;
+     void *next_view_base = next_view ? ROUND_ADDR( next_view->base, granularity_mask ) : NULL;
+     void *next_view_end = next_view ? ROUND_ADDR( (char *)next_view->base + next_view->size + granularity_mask, granularity_mask ) : NULL;
+ 
+     if (prev_view_end && prev_view_end > view_base && prev_view_base < view_end)
+         view_base = prev_view_end;
+     if (next_view_base && next_view_base < view_end && next_view_end > view_base)
+         view_end = next_view_base;
+ 
+     TRACE_(virtual_ranges)( "%p - %p, aligned %p - %p.\n",
+                             view->base, (char *)view->base + view->size, view_base, view_end );
+ 
+     if (view_end <= view_base)
+     {
+         VIRTUAL_DEBUG_DUMP_RANGES();
+         return;
+     }
+     /* free_ranges initial value is such that the view is either inside range or before another one. */
+     assert( range != free_ranges_end );
+     assert( range->end > view_base || next != free_ranges_end );
+ 
+     /* this should never happen, but we can safely ignore it */
+     if (range->base <= view_base && range->end >= view_end)
+     {
+         WARN( "range %p - %p is already unmapped\n", view_base, view_end );
+         return;
+     }
+ 
+     /* this should never happen */
+     if (range->base < view_end && range->end > view_base)
+         ERR( "range %p - %p is already partially unmapped\n", view_base, view_end );
+     assert( range->end <= view_base || range->base >= view_end );
+ 
+     /* merge with next if possible */
+     if (range->end == view_base && next->base == view_end)
+     {
+         range->end = next->end;
+         memmove( next, next + 1, (free_ranges_end - next - 1) * sizeof(struct range_entry) );
+         free_ranges_end -= 1;
+         assert( free_ranges_end - free_ranges > 0 );
+     }
+     /* or try growing the range */
+     else if (range->end == view_base)
+         range->end = view_end;
+     else if (range->base == view_end)
+         range->base = view_base;
+     /* otherwise create a new one */
+     else
+     {
+         memmove( range + 1, range, (free_ranges_end - range) * sizeof(struct range_entry) );
+         free_ranges_end += 1;
+         if ((char *)free_ranges_end - (char *)free_ranges > view_block_size)
+             ERR( "Free range sequence is full, trouble ahead!\n" );
+         assert( (char *)free_ranges_end - (char *)free_ranges <= view_block_size );
+ 
+         range->base = view_base;
+         range->end = view_end;
+     }
+     VIRTUAL_DEBUG_DUMP_RANGES();
+ }
+ 
+ 
+ static inline int is_view_valloc( const struct file_view *view )
+ {
+     return !(view->protect & (SEC_FILE | SEC_RESERVE | SEC_COMMIT));
+ }
+ 
+ /***********************************************************************
+  *           get_page_vprot
+  *
+  * Return the page protection byte.
+  */
+ static BYTE get_page_vprot( const void *addr )
+ {
+     size_t idx = (size_t)addr >> page_shift;
+ 
+ #ifdef _WIN64
+     if ((idx >> pages_vprot_shift) >= pages_vprot_size) return 0;
+     if (!pages_vprot[idx >> pages_vprot_shift]) return 0;
+     return pages_vprot[idx >> pages_vprot_shift][idx & pages_vprot_mask];
+ #else
+     return pages_vprot[idx];
+ #endif
+ }
+ 
+ 
+ /***********************************************************************
+  *           get_host_page_vprot
+  *
+  * Return the union of the page protection bytes of all the pages making up the host page.
+  */
+ static BYTE get_host_page_vprot( const void *addr )
+ {
+     size_t i, idx = (size_t)ROUND_ADDR( addr, host_page_mask ) >> page_shift;
+     const BYTE *vprot_ptr;
+     BYTE vprot = 0;
+ 
+ #ifdef _WIN64
+     if ((idx >> pages_vprot_shift) >= pages_vprot_size) return 0;
+     if (!pages_vprot[idx >> pages_vprot_shift]) return 0;
+     assert( host_page_mask >> page_shift <= pages_vprot_mask );
+     vprot_ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+ #else
+     vprot_ptr = pages_vprot + idx;
+ #endif
+     for (i = 0; i < host_page_size / page_size; i++) vprot |= vprot_ptr[i];
+     return vprot;
+ }
+ 
+ 
+ /***********************************************************************
+  *           get_vprot_range_size
+  *
+  * Return the size of the region with equal masked vprot byte.
+  * Also return the protections for the first page.
+  * The function assumes that base and size are page aligned,
+  * base + size does not wrap around and the range is within view so
+  * vprot bytes are allocated for the range. */
+ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vprot )
+ {
+     static const UINT_PTR word_from_byte = (UINT_PTR)0x101010101010101;
+     static const UINT_PTR index_align_mask = sizeof(UINT_PTR) - 1;
+     SIZE_T curr_idx, start_idx, end_idx, aligned_start_idx;
+     UINT_PTR vprot_word, mask_word;
+     const BYTE *vprot_ptr;
+ 
+     TRACE("base %p, size %p, mask %#x.\n", base, (void *)size, mask);
+ 
+     curr_idx = start_idx = (size_t)base >> page_shift;
+     end_idx = start_idx + (size >> page_shift);
+ 
+     aligned_start_idx = ROUND_SIZE( 0, start_idx, index_align_mask );
+     if (aligned_start_idx > end_idx) aligned_start_idx = end_idx;
+ 
+ #ifdef _WIN64
+     vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift] + (curr_idx & pages_vprot_mask);
+ #else
+     vprot_ptr = pages_vprot + curr_idx;
+ #endif
+     *vprot = *vprot_ptr;
+ 
+     /* Page count page table is at least the multiples of sizeof(UINT_PTR)
+      * so we don't have to worry about crossing the boundary on unaligned idx values. */
+ 
+     for (; curr_idx < aligned_start_idx; ++curr_idx, ++vprot_ptr)
+         if ((*vprot ^ *vprot_ptr) & mask) return (curr_idx - start_idx) << page_shift;
+ 
+     vprot_word = word_from_byte * *vprot;
+     mask_word = word_from_byte * mask;
+     for (; curr_idx < end_idx; curr_idx += sizeof(UINT_PTR), vprot_ptr += sizeof(UINT_PTR))
+     {
+ #ifdef _WIN64
+         if (!(curr_idx & pages_vprot_mask)) vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift];
+ #endif
+         if ((vprot_word ^ *(UINT_PTR *)vprot_ptr) & mask_word)
+         {
+             for (; curr_idx < end_idx; ++curr_idx, ++vprot_ptr)
+                 if ((*vprot ^ *vprot_ptr) & mask) break;
+             return (curr_idx - start_idx) << page_shift;
+         }
+     }
+     return size;
+ }
+ 
+ /***********************************************************************
+  *           set_page_vprot
+  *
+  * Set a range of page protection bytes.
+  */
+ static void set_page_vprot( const void *addr, size_t size, BYTE vprot )
+ {
+     size_t idx = (size_t)addr >> page_shift;
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+ 
+ #ifdef _WIN64
+     while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
+     {
+         size_t dir_size = pages_vprot_mask + 1 - (idx & pages_vprot_mask);
+         memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, dir_size );
+         idx += dir_size;
+     }
+     memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, end - idx );
+ #else
+     memset( pages_vprot + idx, vprot, end - idx );
+ #endif
+ }
+ 
+ 
+ /***********************************************************************
+  *           set_page_vprot_bits
+  *
+  * Set or clear bits in a range of page protection bytes.
+  */
+ static void set_page_vprot_bits( const void *addr, size_t size, BYTE set, BYTE clear )
+ {
+     size_t idx = (size_t)addr >> page_shift;
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+ 
+ #ifdef _WIN64
+     for ( ; idx < end; idx++)
+     {
+         BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+         *ptr = (*ptr & ~clear) | set;
+     }
+ #else
+     for ( ; idx < end; idx++) pages_vprot[idx] = (pages_vprot[idx] & ~clear) | set;
+ #endif
+ }
+ 
+ 
+ /***********************************************************************
+  *           set_page_vprot_exec_write_protect
+  *
+  * Write protect pages that are executable.
+  */
+ static BOOL set_page_vprot_exec_write_protect( const void *addr, size_t size )
+ {
+     BOOL ret = FALSE;
+ #ifdef _WIN64 /* only supported on 64-bit so assume 2-level table */
+     size_t idx = (size_t)addr >> page_shift;
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+ 
+     for ( ; idx < end; idx++)
+     {
+         BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+         if (!is_vprot_exec_write( *ptr )) continue;
+         *ptr |= VPROT_WRITEWATCH;
+         ret = TRUE;
+     }
+ #endif
+     return ret;
+ }
+ 
+ 
+ /* Arm ProtonMac's software SMC first-write bit without changing Windows'
+  * write-watch dirty/clean state. */
+ static BOOL protonmac_set_page_vprot_exec_write_trap( const void *addr, size_t size )
+ {
+     BOOL ret = FALSE;
+ #ifdef _WIN64
+     size_t idx = (size_t)addr >> page_shift;
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+ 
+     for ( ; idx < end; idx++)
+     {
+         BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+         if (!is_vprot_exec_write( *ptr )) continue;
+         *ptr |= VPROT_PROTONMAC_SMC_TRAP;
+         ret = TRUE;
+     }
+ #endif
+     return ret;
+ }
+ 
+ 
+ /***********************************************************************
+  *           alloc_pages_vprot
+  *
+  * Allocate the page protection bytes for a given range.
+  */
+ static BOOL alloc_pages_vprot( const void *addr, size_t size )
+ {
+ #ifdef _WIN64
+     size_t idx = (size_t)addr >> page_shift;
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+     size_t i;
+     void *ptr;
+ 
+     assert( end <= pages_vprot_size << pages_vprot_shift );
+     for (i = idx >> pages_vprot_shift; i < (end + pages_vprot_mask) >> pages_vprot_shift; i++)
+     {
+         if (pages_vprot[i]) continue;
+         if ((ptr = anon_mmap_alloc( pages_vprot_mask + 1, PROT_READ | PROT_WRITE )) == MAP_FAILED)
+         {
+             ERR( "anon mmap error %s for vprot table, size %08lx\n", strerror(errno), pages_vprot_mask + 1 );
+             return FALSE;
+         }
+         pages_vprot[i] = ptr;
+     }
+ #endif
+     return TRUE;
+ }
+ 
+ 
+ static inline UINT64 maskbits( size_t idx )
+ {
+     return ~(UINT64)0 << (idx & 63);
+ }
+ 
+ /***********************************************************************
+  *           set_arm64ec_range
+  */
+ static void set_arm64ec_range( const void *addr, size_t size )
+ {
+     UINT64 *map = arm64ec_view->base;
+     size_t idx = (size_t)addr >> page_shift;
+--- a/dlls/opengl32/unix_wgl.c
++++ b/dlls/opengl32/unix_wgl.c
+@@ -2108,745 +2108,892 @@
+ 
+         vr = vk_device->p_vkMapMemory2KHR( vk_device->vk_device, &map_info, &ptr );
+         if (vr)
+         {
+             ERR( "vkMapMemory2KHR failed: %d\n", vr );
+             free_buffer( funcs, buffer );
+             return NULL;
+         }
+ 
+         memcpy( ptr, data, size );
+         vk_device->p_vkUnmapMemory2KHR( vk_device->vk_device, &unmap_info );
+     }
+ 
+     fd_info.memory = buffer->vk_memory;
+     vr = vk_device->p_vkGetMemoryFdKHR( vk_device->vk_device, &fd_info, &fd );
+     if (vr)
+     {
+         ERR( "vkGetMemoryFdKHR failed: %d\n", vr );
+         free_buffer( funcs, buffer );
+         return NULL;
+     }
+ 
+     funcs->p_glCreateMemoryObjectsEXT( 1, &buffer->gl_memory );
+     funcs->p_glImportMemoryFdEXT( buffer->gl_memory, size, GL_HANDLE_TYPE_OPAQUE_FD_EXT, fd );
+     if (name)
+         funcs->p_glNamedBufferStorageMemEXT( buffer->name, size, buffer->gl_memory, 0 );
+     else
+         funcs->p_glBufferStorageMemEXT( target, size, buffer->gl_memory, 0 );
+     rb_put( &ctx->buffers->map, &buffer->name, &buffer->entry );
+     TRACE( "created buffer_storage %p\n", buffer );
+     return buffer;
+ }
+ 
+ static void *wow64_map_buffer( TEB *teb, struct buffer *buffer, GLenum target, GLuint name, GLintptr offset,
+                                size_t length, GLbitfield access, void *ptr )
+ {
+     const struct opengl_funcs *funcs = teb->glTable;
+ 
+     if (buffer && buffer->map_ptr)
+     {
+         set_gl_error( teb, GL_INVALID_OPERATION );
+         return NULL;
+     }
+ 
+     if (buffer && buffer->vk_memory)
+     {
+         VkMemoryMapPlacedInfoEXT placed_info =
+         {
+             .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT,
+         };
+         VkMemoryMapInfoKHR map_info =
+         {
+             .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR,
+             .flags = VK_MEMORY_MAP_PLACED_BIT_EXT,
+             .pNext = &placed_info,
+             .memory = buffer->vk_memory,
+             .size = VK_WHOLE_SIZE,
+         };
+         VkResult vr;
+         struct context *ctx = get_current_context( teb, NULL, NULL );
+         struct vk_device *vk_device = ctx->buffers->vk_device;
+ 
+         if (!buffer_vm_alloc( teb, buffer, buffer->size )) return NULL;
+         placed_info.pPlacedAddress = buffer->vm_ptr;
+         vr = vk_device->p_vkMapMemory2KHR( vk_device->vk_device, &map_info, &buffer->host_ptr );
+         if (vr)
+         {
+             ERR( "vkMapMemory2KHR failed: %d\n", vr );
+             return NULL;
+         }
+         assert( buffer->host_ptr == buffer->vm_ptr );
+         buffer->map_ptr = (char *)buffer->vm_ptr + offset;
+         TRACE( "returning vk mapping %p\n", buffer->map_ptr );
+         return buffer->map_ptr;
+     }
+ 
+     if (buffer && buffer->pinned)
+     {
+         buffer->map_ptr = (char *)buffer->vm_ptr + offset;
+         TRACE( "returning pinned ptr %p\n", buffer->map_ptr );
+         return buffer->map_ptr;
+     }
+ 
+     if (!ptr) return NULL;
+ 
+     if (!buffer)
+     {
+         struct context *ctx = get_current_context( teb, NULL, NULL );
+         GLint size;
+ 
+         if (name) funcs->p_glGetNamedBufferParameteriv( name, GL_BUFFER_SIZE, &size );
+         else funcs->p_glGetBufferParameteriv( target, GL_BUFFER_SIZE, &size );
+ 
+         if (!(buffer = calloc( 1, sizeof(*buffer) ))) return NULL;
+         buffer->name = name ? name : get_target_name( teb, target );
+         buffer->size = size;
+         rb_put( &ctx->buffers->map, &buffer->name, &buffer->entry );
+         TRACE( "allocated buffer %p for %u\n", buffer, buffer->name );
+     }
+ 
+     buffer->host_ptr = ptr;
+     if (!offset && !length) length = buffer->size;
+     if (ULongToPtr(PtrToUlong(ptr)) == ptr) /* we're lucky */
+     {
+         buffer->map_ptr = ptr;
+         TRACE( "returning %p\n", buffer->map_ptr );
+         return buffer->map_ptr;
+     }
+ 
+     if (access & GL_MAP_PERSISTENT_BIT)
+     {
+         FIXME( "GL_MAP_PERSISTENT_BIT not supported!\n" );
+         goto unmap;
+     }
+ 
+     if (!buffer_vm_alloc( teb, buffer, length + (offset & 0xf) )) goto unmap;
+     buffer->map_ptr = (char *)buffer->vm_ptr + (offset & 0xf);
+     buffer->copy_length = (access & GL_MAP_WRITE_BIT) ? length : 0;
+     if (!(access & (GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT)))
+     {
+         static int once;
+         if (!once++)
+             FIXME( "Doing a copy of a mapped buffer (expect performance issues)\n" );
+ 
+         TRACE( "Copying %#zx from buffer at %p to wow64 buffer %p\n", length, buffer->host_ptr,
+                buffer->map_ptr );
+         memcpy( buffer->map_ptr, buffer->host_ptr, length );
+     }
+     TRACE( "returning copy buffer %p\n", buffer->map_ptr );
+     return buffer->map_ptr;
+ 
+ unmap:
+     if (name) funcs->p_glUnmapNamedBuffer( name );
+     else funcs->p_glUnmapBuffer( target );
+     return 0;
+ }
+ 
+ static GLbitfield map_range_flags_from_map_flags( GLenum flags )
+ {
+     switch (flags)
+     {
+         case GL_READ_ONLY: return GL_MAP_READ_BIT;
+         case GL_WRITE_ONLY: return GL_MAP_WRITE_BIT;
+         case GL_READ_WRITE: return GL_MAP_READ_BIT | GL_MAP_WRITE_BIT;
+         default:
+             ERR( "invalid map flags %#x\n", flags );
+             return GL_MAP_READ_BIT | GL_MAP_WRITE_BIT;
+     }
+ }
+ 
+ void wow64_glDeleteBuffers( TEB *teb, GLsizei n, const GLuint *buffers, PFN_glDeleteBuffers p_glDeleteBuffers )
+ {
+     const struct opengl_funcs *funcs = teb->glTable;
+     struct buffer *buffer;
+     GLsizei i;
+ 
+     pthread_mutex_lock( &wgl_lock );
+ 
+     p_glDeleteBuffers( n, buffers );
+     for (i = 0; i < n; i++)
+     {
+         if ((buffer = invalidate_buffer_name( teb, buffers[i] ))) free_buffer( funcs, buffer );
+     }
+ 
+     pthread_mutex_unlock( &wgl_lock );
+ }
+ 
+ void wow64_glBufferStorage( TEB *teb, GLenum target, GLsizeiptr size, const void *data,
+                             GLbitfield flags, PFN_glBufferStorage p_glBufferStorage )
+ {
+     struct buffer *buffer = NULL;
+ 
+     if (flags & GL_MAP_PERSISTENT_BIT)
+         buffer = create_buffer_storage( teb, target, 0, size, data, flags );
+ 
+     if (!buffer) p_glBufferStorage( target, size, data, flags );
+ }
+ 
+ void wow64_glNamedBufferStorage( TEB *teb, GLuint name, GLsizeiptr size, const void *data,
+                                  GLbitfield flags, PFN_glNamedBufferStorage p_glNamedBufferStorage )
+ {
+     struct buffer *buffer = NULL;
+ 
+     if (flags & GL_MAP_PERSISTENT_BIT)
+         buffer = create_buffer_storage( teb, 0, name, size, data, flags );
+ 
+     if (!buffer) p_glNamedBufferStorage( name, size, data, flags );
+ }
+ 
+ void wow64_glNamedBufferStorageEXT( TEB *teb, GLuint name, GLsizeiptr size, const void *data,
+                                     GLbitfield flags, PFN_glNamedBufferStorageEXT p_glNamedBufferStorageEXT )
+ {
+     struct buffer *buffer = NULL;
+ 
+     if (flags & GL_MAP_PERSISTENT_BIT)
+         buffer = create_buffer_storage( teb, 0, name, size, data, flags );
+ 
+     if (!buffer) p_glNamedBufferStorageEXT( name, size, data, flags );
+ }
+ 
+ static BOOL wow64_gl_get_buffer_pointer_v( TEB *teb, GLenum target, GLuint name, GLenum pname, PTR32 *wow_ptr )
+ {
+     struct buffer *buffer;
+     BOOL ret = FALSE;
+ 
+     if (pname != GL_BUFFER_MAP_POINTER) return FALSE;
+ 
+     pthread_mutex_lock( &wgl_lock );
+     buffer = name ? get_named_buffer( teb, name ) : get_target_buffer( teb, target );
+     if (buffer)
+     {
+         *wow_ptr = PtrToUlong( buffer->map_ptr );
+         ret = TRUE;
+     }
+     pthread_mutex_unlock( &wgl_lock );
+     return ret;
+ }
+ 
+ void wow64_glGetBufferPointerv( TEB *teb, GLenum target, GLenum pname, PTR32 *params, PFN_glGetBufferPointerv p_glGetBufferPointerv )
+ {
+     void *ptr;
+     if (wow64_gl_get_buffer_pointer_v( teb, target, 0, pname, params )) return;
+     p_glGetBufferPointerv( target, pname, &ptr );
+     *params = PtrToUlong(ptr);
+ }
+ 
+ void wow64_glGetBufferPointervARB( TEB *teb, GLenum target, GLenum pname, PTR32 *params )
+ {
+     const struct opengl_funcs *funcs = teb->glTable;
+     void *ptr;
+     if (wow64_gl_get_buffer_pointer_v( teb, target, 0, pname, params )) return;
+     funcs->p_glGetBufferPointerv( target, pname, &ptr );
+     *params = PtrToUlong(ptr);
+ }
+ 
+ void wow64_glGetNamedBufferPointerv( TEB *teb, GLuint buffer, GLenum pname, PTR32 *params,
+                                      PFN_glGetNamedBufferPointerv p_glGetNamedBufferPointerv )
+ {
+     void *ptr;
+     if (buffer && wow64_gl_get_buffer_pointer_v( teb, 0, buffer, pname, params )) return;
+     p_glGetNamedBufferPointerv( buffer, pname, &ptr );
+     *params = PtrToUlong(ptr);
+ }
+ 
+ void wow64_glGetNamedBufferPointervEXT( TEB *teb, GLuint buffer, GLenum pname, PTR32 *params )
+ {
+     const struct opengl_funcs *funcs = teb->glTable;
+     void *ptr;
+     if (buffer && wow64_gl_get_buffer_pointer_v( teb, 0, buffer, pname, params )) return;
+     funcs->p_glGetNamedBufferPointervEXT( buffer, pname, &ptr );
+     *params = PtrToUlong(ptr);
+ }
+ 
+ void *wow64_glMapBuffer( TEB *teb, GLenum target, GLenum access, PFN_glMapBuffer p_glMapBuffer )
+ {
+     GLbitfield range_access = map_range_flags_from_map_flags( access );
+     struct buffer *buffer;
+     void *ptr = NULL;
+ 
+     pthread_mutex_lock( &wgl_lock );
+     buffer = get_target_buffer( teb, target );
+     if (use_driver_buffer_map( buffer )) ptr = p_glMapBuffer( target, access );
+     ptr = wow64_map_buffer( teb, buffer, target, 0, 0, 0, range_access, ptr );
+     pthread_mutex_unlock( &wgl_lock );
+     return ptr;
+ }
+ 
+ void *wow64_glMapBufferRange( TEB *teb, GLenum target, GLintptr offset, GLsizeiptr length,
+                               GLbitfield access, PFN_glMapBufferRange p_glMapBufferRange )
+ {
+     struct buffer *buffer;
+     void *ptr = NULL;
+ 
+     pthread_mutex_lock( &wgl_lock );
+     buffer = get_target_buffer( teb, target );
+     if (use_driver_buffer_map( buffer )) ptr = p_glMapBufferRange( target, offset, length, access );
+     ptr = wow64_map_buffer( teb, buffer, target, 0, offset, length, access, ptr );
+     pthread_mutex_unlock( &wgl_lock );
+     return ptr;
+ }
+ 
+ void *wow64_glMapNamedBuffer( TEB *teb, GLuint name, GLenum access, PFN_glMapNamedBuffer p_glMapNamedBuffer )
+ {
+     GLbitfield range_access = map_range_flags_from_map_flags( access );
+     struct buffer *buffer;
+     void *ptr = NULL;
+ 
+     pthread_mutex_lock( &wgl_lock );
+     buffer = get_named_buffer( teb, name );
+     if (use_driver_buffer_map( buffer )) ptr = p_glMapNamedBuffer( name, access );
+     ptr = wow64_map_buffer( teb, buffer, 0, name, 0, 0, range_access, ptr );
+     pthread_mutex_unlock( &wgl_lock );
+     return ptr;
+ }
+ 
+ void *wow64_glMapNamedBufferRange( TEB *teb, GLuint name, GLintptr offset, GLsizeiptr length,
+                                    GLbitfield access, PFN_glMapNamedBufferRange p_glMapNamedBufferRange )
+ {
+     struct buffer *buffer;
+     void *ptr = NULL;
+ 
+     pthread_mutex_lock( &wgl_lock );
+     buffer = get_named_buffer( teb, name );
+     if (use_driver_buffer_map( buffer )) ptr = p_glMapNamedBufferRange( name, offset, length, access );
+     ptr = wow64_map_buffer( teb, buffer, 0, name, offset, length, access, ptr );
+     pthread_mutex_unlock( &wgl_lock );
+     return ptr;
+ }
+ 
+ static BOOL wow64_unmap_buffer( TEB *teb, struct buffer *buffer )
+ {
+     if (buffer->vk_memory)
+     {
+         if (!buffer->map_ptr)
+         {
+             set_gl_error( teb, GL_INVALID_OPERATION );
+             return FALSE;
+         }
+         unmap_vk_buffer( buffer );
+     }
+ 
+     if (buffer->copy_length)
+     {
+         TRACE( "Copying %#zx from wow64 buffer %p to buffer %p\n", buffer->copy_length,
+                buffer->map_ptr, buffer->host_ptr );
+         memcpy( buffer->host_ptr, buffer->map_ptr, buffer->copy_length );
+         buffer->copy_length = 0;
+     }
+ 
+     buffer->host_ptr = buffer->map_ptr = NULL;
+     return TRUE;
+ }
+ 
+ GLboolean wow64_glUnmapBuffer( TEB *teb, GLenum target, PFN_glUnmapBuffer p_glUnmapBuffer )
+ {
+     struct buffer *buffer;
+     GLboolean ret;
+ 
+     pthread_mutex_lock( &wgl_lock );
+     if ((buffer = get_target_buffer( teb, target ))) ret = wow64_unmap_buffer( teb, buffer );
+     if (use_driver_buffer_map( buffer )) ret = p_glUnmapBuffer( target );
+     pthread_mutex_unlock( &wgl_lock );
+     return ret;
+ }
+ 
+ GLboolean wow64_glUnmapNamedBuffer( TEB *teb, GLuint name, PFN_glUnmapBuffer p_glUnmapNamedBuffer )
+ {
+     struct buffer *buffer;
+     GLboolean ret;
+ 
+     pthread_mutex_lock( &wgl_lock );
+     if ((buffer = get_named_buffer( teb, name ))) ret = wow64_unmap_buffer( teb, buffer );
+     if (use_driver_buffer_map( buffer )) ret = p_glUnmapNamedBuffer( name );
+     pthread_mutex_unlock( &wgl_lock );
+     return ret;
+ }
+ 
+ void wow64_glFlushMappedBufferRange( TEB *teb, GLenum target, GLintptr offset, GLsizeiptr length,
+                                      PFN_glFlushMappedBufferRange p_glFlushMappedBufferRange )
+ {
+     struct buffer *buffer;
+ 
+     pthread_mutex_lock( &wgl_lock );
+     if ((buffer = get_target_buffer( teb, target ))) flush_buffer( teb, buffer, offset, length );
+     if (use_driver_buffer_map( buffer )) p_glFlushMappedBufferRange( target, offset, length );
+     pthread_mutex_unlock( &wgl_lock );
+ }
+ 
+ void wow64_glFlushMappedNamedBufferRange( TEB *teb, GLuint name, GLintptr offset, GLsizeiptr length,
+                                           PFN_glFlushMappedNamedBufferRange p_glFlushMappedNamedBufferRange )
+ {
+     struct buffer *buffer;
+ 
+     pthread_mutex_lock( &wgl_lock );
+     if ((buffer = get_named_buffer( teb, name ))) flush_buffer( teb, buffer, offset, length );
+     if (use_driver_buffer_map( buffer )) p_glFlushMappedNamedBufferRange( name, offset, length );
+     pthread_mutex_unlock( &wgl_lock );
+ }
+ 
+ void wow64_glFlushMappedNamedBufferRangeEXT( TEB *teb, GLuint name, GLintptr offset, GLsizeiptr length )
+ {
+     const struct opengl_funcs *funcs = teb->glTable;
+     struct buffer *buffer;
+ 
+     pthread_mutex_lock( &wgl_lock );
+     if ((buffer = get_named_buffer( teb, name ))) flush_buffer( teb, buffer, offset, length );
+     if (use_driver_buffer_map( buffer )) funcs->p_glFlushMappedNamedBufferRangeEXT( name, offset, length );
+     pthread_mutex_unlock( &wgl_lock );
+ }
+ 
+ NTSTATUS wow64_thread_attach( void *args )
+ {
+     return thread_attach( get_teb64( (ULONG_PTR)args ));
+ }
+ 
+ NTSTATUS wow64_process_detach( void *args );
+ 
+ static pthread_mutex_t protonmac_context_lock = PTHREAD_MUTEX_INITIALIZER;
+ static struct protonmac_wow64_context_slot protonmac_contexts[PM_WOW64_OPENGL_MAX_CONTEXTS_V1];
+ static UINT64 protonmac_next_context_token = 1;
+ static BOOL protonmac_context_draining;
+ 
+ static struct protonmac_wow64_context_slot *find_protonmac_context( UINT client, UINT64 token )
+ {
+     unsigned int i;
+     for (i = 0; i < ARRAY_SIZE(protonmac_contexts); ++i)
+         if (protonmac_contexts[i].published && protonmac_contexts[i].client == client &&
+             protonmac_contexts[i].token == token) return protonmac_contexts + i;
+     return NULL;
+ }
+ 
+ NTSTATUS protonmac_wow64_context_create( PMWOW64OpenGLCreateContextV1 *request )
+ {
+     const PMWOW64OpenGLCreateContextV1 input = *request;
+     struct protonmac_wow64_context_slot *slot = NULL, *share = NULL;
+     const struct opengl_funcs *funcs;
+     struct opengl_client_context *mirror;
+     int attribs[PM_WOW64_OPENGL_MAX_ATTRIB_DWORDS_V1];
+     BOOL draining;
+     HGLRC ret = NULL;
+     unsigned int i;
+     NTSTATUS status = STATUS_SUCCESS;
+ 
+     memcpy( attribs, input.attribs, sizeof(attribs) );
+     pthread_mutex_lock( &protonmac_context_lock );
+     if (protonmac_context_draining || !protonmac_next_context_token) goto denied;
+     for (i = 0; i < ARRAY_SIZE(protonmac_contexts); ++i)
+     {
+         if ((protonmac_contexts[i].published || protonmac_contexts[i].busy) &&
+             protonmac_contexts[i].client == input.client) goto denied;
+         if (!slot && !protonmac_contexts[i].published && !protonmac_contexts[i].busy)
+             slot = protonmac_contexts + i;
+     }
+     if (!slot) goto denied;
+     if (input.share_client)
+     {
+         if (!(share = find_protonmac_context( input.share_client, input.share_token )) ||
+             share->busy) goto denied;
+         share->busy = TRUE;
+     }
+     if (!(mirror = calloc( 1, sizeof(*mirror) )))
+     {
+         if (share) share->busy = FALSE;
+         pthread_mutex_unlock( &protonmac_context_lock );
+         return STATUS_NO_MEMORY;
+     }
+     slot->client = input.client;
+     slot->token = protonmac_next_context_token++;
+     slot->mirror = mirror;
+     slot->busy = TRUE;
+     pthread_mutex_unlock( &protonmac_context_lock );
+ 
+     funcs = get_dc_funcs( ULongToHandle( input.hdc ) );
+     if (!funcs || !funcs->p_wglCreateContextAttribsARB || !funcs->p_context_create)
+         status = STATUS_NOT_IMPLEMENTED;
+     else
+         ret = wrap_wglCreateContextAttribsARB( (TEB *)(UINT_PTR)input.teb,
+             ULongToHandle( input.hdc ), share ? &share->mirror->obj : NULL,
+             input.attrib_count ? attribs : NULL, &mirror->obj );
+ 
+     pthread_mutex_lock( &protonmac_context_lock );
+     if (share) share->busy = FALSE;
+     draining = protonmac_context_draining;
+     if (memcmp( request, &input, sizeof(input) ) ||
+         memcmp( attribs, input.attribs, sizeof(attribs) ) ||
+         (ret && (ret != &mirror->obj || !mirror->unix_handle || !mirror->unix_funcs)))
+         status = STATUS_INVALID_PARAMETER;
+     if (!status && ret == &mirror->obj && !draining)
+     {
+         slot->busy = FALSE;
+         slot->published = TRUE;
+         request->token = slot->token;
+         request->result = input.client;
+         pthread_mutex_unlock( &protonmac_context_lock );
+         return STATUS_SUCCESS;
+     }
+     pthread_mutex_unlock( &protonmac_context_lock );
+     /* Even on malformed output, only the known mirror may be destroyed. */
+     if (mirror->unix_handle && mirror->unix_funcs)
+         wrap_wglDeleteContext( (TEB *)(UINT_PTR)input.teb, &mirror->obj );
+     pthread_mutex_lock( &protonmac_context_lock );
+     free( mirror );
+     memset( slot, 0, sizeof(*slot) );
+     pthread_mutex_unlock( &protonmac_context_lock );
+     if (draining) protonmac_wow64_context_cleanup();
+     return draining && !status ? STATUS_INVALID_DEVICE_STATE : status;
+ denied:
+     pthread_mutex_unlock( &protonmac_context_lock );
+     return STATUS_INVALID_PARAMETER;
+ }
+ 
+ NTSTATUS protonmac_wow64_context_delete( PMWOW64OpenGLDeleteContextV1 *request )
+ {
+     const PMWOW64OpenGLDeleteContextV1 input = *request;
+     struct protonmac_wow64_context_slot *slot;
+     NTSTATUS status = STATUS_SUCCESS;
+     BOOL ret, draining;
+ 
+     pthread_mutex_lock( &protonmac_context_lock );
+     if (!(slot = find_protonmac_context( input.client, input.token )) || slot->busy ||
+-        slot->mirror->current_tid)
++        slot->owner_teb || slot->mirror->current_tid)
+     {
+         pthread_mutex_unlock( &protonmac_context_lock );
+         return STATUS_INVALID_PARAMETER;
+     }
+     slot->busy = TRUE;
+     pthread_mutex_unlock( &protonmac_context_lock );
+     ret = wrap_wglDeleteContext( (TEB *)(UINT_PTR)input.teb, &slot->mirror->obj );
+     pthread_mutex_lock( &protonmac_context_lock );
+     draining = protonmac_context_draining;
+     if (ret != FALSE && ret != TRUE)
+     {
+         /* Destruction is ambiguous: quarantine until process teardown. */
+         slot->published = FALSE;
+         pthread_mutex_unlock( &protonmac_context_lock );
+         return STATUS_INVALID_PARAMETER;
+     }
+     if (memcmp( request, &input, sizeof(input) )) status = STATUS_INVALID_PARAMETER;
+     if (ret)
+     {
+         /* The native object is gone even if the caller changed its request. */
+         free( slot->mirror );
+         memset( slot, 0, sizeof(*slot) );
+     }
+     else slot->busy = FALSE;
+     if (!status) request->result = ret;
+     pthread_mutex_unlock( &protonmac_context_lock );
+     if (draining) protonmac_wow64_context_cleanup();
+     return status;
+ }
+ 
+ void protonmac_wow64_context_cleanup(void)
+ {
+     unsigned int i;
+     pthread_mutex_lock( &protonmac_context_lock );
+     protonmac_context_draining = TRUE;
+     for (i = 0; i < ARRAY_SIZE(protonmac_contexts); ++i)
+         if (protonmac_contexts[i].published && !protonmac_contexts[i].busy &&
+-            !protonmac_contexts[i].mirror->current_tid)
++            !protonmac_contexts[i].owner_teb && !protonmac_contexts[i].mirror->current_tid)
+         {
+             struct opengl_client_context *mirror = protonmac_contexts[i].mirror;
+             BOOL ret;
+             protonmac_contexts[i].busy = TRUE;
+             pthread_mutex_unlock( &protonmac_context_lock );
+             ret = wrap_wglDeleteContext( NtCurrentTeb(), &mirror->obj );
+             pthread_mutex_lock( &protonmac_context_lock );
+             if (ret == TRUE)
+             {
+                 free( mirror );
+                 memset( protonmac_contexts + i, 0, sizeof(protonmac_contexts[i]) );
+             }
+             else if (ret == FALSE) protonmac_contexts[i].busy = FALSE;
+             else protonmac_contexts[i].published = FALSE; /* quarantine */
+         }
+     pthread_mutex_unlock( &protonmac_context_lock );
+ }
+ 
++static BOOL protonmac_context_metadata_valid( const PMWOW64OpenGLClientMetadataV1 *metadata,
++                                              BOOL active )
++{
++    static const PMWOW64OpenGLClientMetadataV1 zero;
++    unsigned int i;
++    if (!active) return !memcmp( metadata, &zero, sizeof(zero) );
++    if (metadata->major_version < 1 || metadata->minor_version < 0 ||
++        metadata->extension_count > PM_WOW64_OPENGL_EXTENSION_COUNT_V1) return FALSE;
++    for (i = 0; i < PM_WOW64_OPENGL_EXTENSION_COUNT_V1; ++i)
++        if (metadata->extensions[i] > 1 ||
++            metadata->extension_array[i] >= PM_WOW64_OPENGL_EXTENSION_COUNT_V1) return FALSE;
++    return TRUE;
++}
++
++NTSTATUS protonmac_wow64_context_make_current( PMWOW64OpenGLMakeCurrentV1 *request )
++{
++    const PMWOW64OpenGLMakeCurrentV1 input = *request;
++    struct protonmac_wow64_context_slot *previous = NULL, *target = NULL;
++    PMWOW64OpenGLClientMetadataV1 metadata = {0};
++    TEB *teb = (TEB *)(UINT_PTR)input.teb;
++    UINT tid = HandleToULong( teb->ClientId.UniqueThread );
++    UINT64 old_context = (UINT_PTR)teb->glContext;
++    unsigned int i;
++    BOOL ret, draining;
++    NTSTATUS status = STATUS_SUCCESS;
++
++    pthread_mutex_lock( &protonmac_context_lock );
++    if (!tid || (protonmac_context_draining && input.client)) goto denied;
++    for (i = 0; i < ARRAY_SIZE(protonmac_contexts); ++i)
++    {
++        struct protonmac_wow64_context_slot *slot = protonmac_contexts + i;
++        if (!slot->published) continue;
++        if (old_context && slot->mirror->unix_handle == old_context)
++        {
++            if (previous || slot->busy || slot->owner_teb != input.teb ||
++                slot->mirror->current_tid != tid) goto denied;
++            previous = slot;
++        }
++        else if (slot->owner_teb == input.teb) goto denied;
++    }
++    if (old_context && !previous) goto denied;
++    if (input.client)
++    {
++        if (!(target = find_protonmac_context( input.client, input.token )) || target->busy ||
++            (target->owner_teb && target->owner_teb != input.teb) ||
++            (target->mirror->current_tid && target->mirror->current_tid != tid) ||
++            (!!target->owner_teb != !!target->mirror->current_tid)) goto denied;
++        target->busy = TRUE;
++    }
++    if (previous) previous->busy = TRUE;
++    pthread_mutex_unlock( &protonmac_context_lock );
++
++    ret = wrap_wglMakeContextCurrentARB( teb, ULongToHandle( input.draw_hdc ),
++        ULongToHandle( input.read_hdc ), target ? &target->mirror->obj : NULL );
++
++    pthread_mutex_lock( &protonmac_context_lock );
++    draining = protonmac_context_draining;
++    if ((ret != FALSE && ret != TRUE) ||
++        (ret && (UINT_PTR)teb->glContext != (target ? target->mirror->unix_handle : 0)) ||
++        (!ret && (UINT_PTR)teb->glContext != old_context))
++    {
++        /* Ambiguous native state: keep involved slots busy until teardown. */
++        pthread_mutex_unlock( &protonmac_context_lock );
++        return STATUS_INVALID_DEVICE_STATE;
++    }
++    if (ret)
++    {
++        if (previous && previous != target)
++        {
++            previous->owner_teb = 0;
++            previous->mirror->current_tid = 0;
++        }
++        if (target)
++        {
++            target->owner_teb = input.teb;
++            target->mirror->current_tid = tid;
++            memcpy( &metadata, (BYTE *)target->mirror + PM_WOW64_OPENGL_CLIENT_METADATA_OFFSET_V1,
++                    sizeof(metadata) );
++        }
++    }
++    if (memcmp( request, &input, sizeof(input) ) ||
++        !protonmac_context_metadata_valid( &metadata, ret && target ))
++        status = STATUS_INVALID_PARAMETER;
++    if (previous && previous != target) previous->busy = FALSE;
++    if (target) target->busy = !!status; /* quarantine malformed post-native state */
++    if (!status)
++    {
++        request->metadata = metadata;
++        request->result = ret;
++    }
++    pthread_mutex_unlock( &protonmac_context_lock );
++    if (draining) protonmac_wow64_context_cleanup();
++    return status;
++denied:
++    pthread_mutex_unlock( &protonmac_context_lock );
++    return STATUS_INVALID_DEVICE_STATE;
++}
++
++NTSTATUS protonmac_wow64_context_detach(void)
++{
++    PMWOW64OpenGLMakeCurrentV1 request = {0};
++    NTSTATUS status;
++    unsigned int i;
++    request.struct_size = sizeof(request);
++    request.abi_version = PM_WOW64_OPENGL_ABI_VERSION_V1;
++    request.teb = (UINT_PTR)NtCurrentTeb();
++    if ((status = protonmac_wow64_context_make_current( &request ))) return status;
++    if (!request.result) return STATUS_INVALID_DEVICE_STATE;
++    pthread_mutex_lock( &protonmac_context_lock );
++    protonmac_context_draining = TRUE;
++    for (i = 0; i < ARRAY_SIZE(protonmac_contexts); ++i)
++        if (protonmac_contexts[i].busy || protonmac_contexts[i].owner_teb ||
++            (protonmac_contexts[i].published && protonmac_contexts[i].mirror->current_tid))
++        {
++            pthread_mutex_unlock( &protonmac_context_lock );
++            return STATUS_INVALID_DEVICE_STATE;
++        }
++    pthread_mutex_unlock( &protonmac_context_lock );
++    protonmac_wow64_context_cleanup();
++    return STATUS_SUCCESS;
++}
++
+ static NTSTATUS protonmac_wow64_opengl_lifecycle( unsigned int code,
+     void *args, unsigned int size )
+ {
+     struct process_attach_params params;
+     PMWOW64OpenGLValueV1 *value = args;
+-
+-    if (!args || code > PM_WOW64_OPENGL_MAX_ID_V1 || (code > 3 && code != 5 && code != 7 && code != 8))
++    NTSTATUS status;
++
++    if (!args || code > PM_WOW64_OPENGL_MAX_ID_V1 || (code > 3 && code != 5 && code != 7 && code != 8 && code != 9))
+         return STATUS_INVALID_PARAMETER;
+     switch (code)
+     {
+     case 0:
+         if (size != sizeof(*value)) return STATUS_INVALID_PARAMETER;
+         if (!value->value || value->value > UINT32_MAX) return STATUS_INVALID_PARAMETER;
+         params.call_gl_debug_message_callback = value->value;
+         return process_attach( &params );
+     case 1:
+         if (size != sizeof(*value)) return STATUS_INVALID_PARAMETER;
+         if (value->value != (UINT_PTR)NtCurrentTeb()) return STATUS_INVALID_PARAMETER;
+         return thread_attach( NtCurrentTeb() );
+     case 2:
+         if (size != sizeof(*value)) return STATUS_INVALID_PARAMETER;
+         if (value->value) return STATUS_INVALID_PARAMETER;
+-        protonmac_wow64_context_cleanup();
++        if ((status = protonmac_wow64_context_detach())) return status;
+         return wow64_process_detach( NULL );
+     case 3:
+     {
+         PMWOW64OpenGLPixelFormatsV1 *request = args;
+         struct get_pixel_formats_params pixel_formats;
+         NTSTATUS status;
+ 
+         C_ASSERT( sizeof(struct wgl_pixel_format) == PM_WOW64_OPENGL_PIXEL_FORMAT_SIZE_V1 );
+         C_ASSERT( unix_get_pixel_formats == 3 );
+         C_ASSERT( sizeof(*request) == 64 );
+         if (size != sizeof(*request) || request->struct_size != sizeof(*request) ||
+             request->abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 ||
+             request->teb != (UINT_PTR)NtCurrentTeb() || request->reserved[0] ||
+             request->reserved[1] || request->num_formats || request->num_onscreen_formats ||
+             request->max_formats > PM_WOW64_OPENGL_PIXEL_FORMAT_MAX_COUNT_V1 ||
+             request->formats_capacity_bytes != (UINT64)request->max_formats *
+                                                PM_WOW64_OPENGL_PIXEL_FORMAT_SIZE_V1 ||
+             (request->formats && request->formats <= UINT32_MAX) ||
+             (!!request->formats != !!request->max_formats))
+             return STATUS_INVALID_PARAMETER;
+ 
+         pixel_formats = (struct get_pixel_formats_params)
+         {
+             .teb = NtCurrentTeb(),
+             .hdc = ULongToHandle( request->hdc ),
+             .formats = (struct wgl_pixel_format *)(uintptr_t)request->formats,
+             .max_formats = request->max_formats,
+         };
+         status = get_pixel_formats( &pixel_formats );
+         if (status ||
+             pixel_formats.num_formats > PM_WOW64_OPENGL_PIXEL_FORMAT_MAX_COUNT_V1 ||
+             pixel_formats.num_onscreen_formats > pixel_formats.num_formats)
+             return status ? status : STATUS_INVALID_PARAMETER;
+         request->num_formats = pixel_formats.num_formats;
+         request->num_onscreen_formats = pixel_formats.num_onscreen_formats;
+         return STATUS_SUCCESS;
+     }
+     case 7:
+     {
+         PMWOW64OpenGLSetPixelFormatV1 *request = args;
+         PMWOW64OpenGLSetPixelFormatV1 request_copy;
+         const struct opengl_funcs *funcs;
+         BOOL result;
+ 
+         C_ASSERT( sizeof(*request) == 80 );
+         C_ASSERT( sizeof(PIXELFORMATDESCRIPTOR) == 40 );
+         C_ASSERT( unix_wglSetPixelFormat == 7 );
+         C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, teb) == 8 );
+         C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, hdc) == 16 );
+         C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, format) == 20 );
+         C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, has_descriptor) == 24 );
+         C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, result) == 28 );
+         C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, descriptor) == 32 );
+         C_ASSERT( offsetof(PMWOW64OpenGLSetPixelFormatV1, reserved) == 72 );
+         if (size != sizeof(*request) || request->struct_size != sizeof(*request) ||
+             request->abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 ||
+             request->teb != (UINT_PTR)NtCurrentTeb() || request->reserved ||
+             request->result || request->has_descriptor > 1 ||
+             (!request->has_descriptor && memcmp( request->descriptor,
+                                                   (BYTE[40]){0}, sizeof(request->descriptor) )))
+             return STATUS_INVALID_PARAMETER;
+         request_copy = *request;
+         if (!(funcs = get_dc_funcs( ULongToHandle( request->hdc ) )) ||
+             !funcs->p_wglSetPixelFormat)
+             return STATUS_NOT_IMPLEMENTED;
+         result = funcs->p_wglSetPixelFormat( ULongToHandle( request->hdc ), request->format,
+                                               request->has_descriptor ?
+                                               (const PIXELFORMATDESCRIPTOR *)request->descriptor : NULL );
+         if (request->struct_size != request_copy.struct_size ||
+             request->abi_version != request_copy.abi_version ||
+             request->teb != request_copy.teb || request->hdc != request_copy.hdc ||
+             request->format != request_copy.format ||
+             request->has_descriptor != request_copy.has_descriptor || request->reserved ||
+             request->result || memcmp( request->descriptor, request_copy.descriptor,
+                                        sizeof(request->descriptor) ) ||
+             (result != FALSE && result != TRUE))
+             return STATUS_INVALID_PARAMETER;
+         request->result = result;
+         return STATUS_SUCCESS;
+     }
++    case 9:
++    {
++        PMWOW64OpenGLMakeCurrentV1 *request = args;
++        C_ASSERT( sizeof(*request) == 2560 );
++        C_ASSERT( sizeof(PMWOW64OpenGLClientMetadataV1) == 2492 );
++        C_ASSERT( offsetof(PMWOW64OpenGLMakeCurrentV1, metadata) == 64 );
++        C_ASSERT( unix_wglMakeContextCurrentARB == 3090 );
++        C_ASSERT( offsetof(struct context, base) == 0 );
++        C_ASSERT( sizeof(struct opengl_client_context) == PM_WOW64_OPENGL_CLIENT_BYTES_V1 );
++        C_ASSERT( GL_EXTENSION_COUNT == PM_WOW64_OPENGL_EXTENSION_COUNT_V1 );
++        C_ASSERT( offsetof(struct opengl_client_context, last_error) == 28 );
++        C_ASSERT( offsetof(struct opengl_client_context, profile_mask) == 32 );
++        C_ASSERT( offsetof(struct opengl_client_context, extensions) == 44 );
++        C_ASSERT( offsetof(struct opengl_client_context, extension_count) == 868 );
++        C_ASSERT( offsetof(struct opengl_client_context, extension_array) == 872 );
++        if (size != sizeof(*request) || request->struct_size != sizeof(*request) ||
++            request->abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 ||
++            request->teb != (UINT_PTR)NtCurrentTeb() || request->result ||
++            (!!request->client != !!request->token) || request->reserved[0] ||
++            request->reserved[1] || request->reserved[2] || request->reserved_tail ||
++            !protonmac_context_metadata_valid( &request->metadata, FALSE ))
++            return STATUS_INVALID_PARAMETER;
++        return protonmac_wow64_context_make_current( request );
++    }
+     case 5:
+     {
+         PMWOW64OpenGLDeleteContextV1 *request = args;
+         C_ASSERT( sizeof(*request) == 48 ); C_ASSERT( unix_wglDeleteContext == 5 );
+         if (size != sizeof(*request) || request->struct_size != sizeof(*request) ||
+             request->abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 ||
+             request->teb != (UINT_PTR)NtCurrentTeb() || !request->client || !request->token ||
+             request->result || request->reserved[0] || request->reserved[1]) return STATUS_INVALID_PARAMETER;
+         return protonmac_wow64_context_delete( request );
+     }
+     case 8:
+     {
+         PMWOW64OpenGLCreateContextV1 *request = args;
+         unsigned int i;
+         C_ASSERT( sizeof(*request) == 320 ); C_ASSERT( unix_wglCreateContextAttribsARB == 3082 );
+         C_ASSERT( offsetof(struct opengl_client_context, unix_handle) == 8 );
+         C_ASSERT( offsetof(struct opengl_client_context, unix_funcs) == 16 );
+         C_ASSERT( offsetof(struct opengl_client_context, current_tid) == 24 );
+         if (size != sizeof(*request) || request->struct_size != sizeof(*request) ||
+             request->abi_version != PM_WOW64_OPENGL_ABI_VERSION_V1 ||
+             request->teb != (UINT_PTR)NtCurrentTeb() || !request->client || request->result ||
+             request->token || request->reserved || request->reserved_tail ||
+             request->attrib_count > 63 || (request->attrib_count && !(request->attrib_count & 1)) ||
+             (!!request->share_client != !!request->share_token) || request->share_client == request->client)
+             return STATUS_INVALID_PARAMETER;
+         if (request->attrib_count && request->attribs[request->attrib_count - 1])
+             return STATUS_INVALID_PARAMETER;
+         for (i = 0; i + 1 < request->attrib_count; i += 2)
+             if (!request->attribs[i]) return STATUS_INVALID_PARAMETER;
+         for (i = request->attrib_count; i < ARRAY_SIZE(request->attribs); ++i)
+             if (request->attribs[i]) return STATUS_INVALID_PARAMETER;
+         return protonmac_wow64_context_create( request );
+     }
+     }
+     return STATUS_INVALID_PARAMETER;
+ }
+ 
+ __attribute__((visibility("default"))) const PMWOW64OpenGLNativeProviderV1
+ __wine_protonmac_wow64_opengl_lifecycle_provider_v1 =
+ {
+     sizeof(PMWOW64OpenGLNativeProviderV1), PM_WOW64_OPENGL_ABI_VERSION_V1,
+     PM_WOW64_OPENGL_SUPPORTED_MASK_V1, PM_WOW64_OPENGL_MAX_ID_V1,
+     PM_WOW64_OPENGL_MAX_ARGUMENT_BYTES_V1, __wine_unix_call_wow64_funcs,
+     protonmac_wow64_opengl_lifecycle, 0,
+ };
+ 
+ NTSTATUS wow64_process_detach( void *args )
+ {
+     NTSTATUS status;
+ 
+     if ((status = process_detach( NULL ))) return status;
+ 
+     free( wow64_strings );
+     wow64_strings = NULL;
+     wow64_strings_count = 0;
+ 
+     return STATUS_SUCCESS;
+ }
+ 
+ NTSTATUS wow64_get_pixel_formats( void *args )
+ {
+     struct
+     {
+         PTR32 teb;
+         PTR32 hdc;
+         PTR32 formats;
+         UINT max_formats;
+         UINT num_formats;
+         UINT num_onscreen_formats;
+     } *params32 = args;
+     struct get_pixel_formats_params params =
+     {
+         .teb = get_teb64(params32->teb),
+         .hdc = ULongToPtr(params32->hdc),
+         .formats = ULongToPtr(params32->formats),
+         .max_formats = params32->max_formats,
+     };
+     NTSTATUS status;
+     status = get_pixel_formats( &params );
+     params32->num_formats = params.num_formats;
+     params32->num_onscreen_formats = params.num_onscreen_formats;
+     return status;
+ }
+ 
+ #endif
+--- a/dlls/opengl32/protonmac_wow64_context_registry.h
++++ b/dlls/opengl32/protonmac_wow64_context_registry.h
+@@ -1,19 +1,22 @@
+ #ifndef __OPENGL32_PROTONMAC_WOW64_CONTEXT_REGISTRY_H
+ #define __OPENGL32_PROTONMAC_WOW64_CONTEXT_REGISTRY_H
+ 
+ /* Private, bounded registry for the lifecycle provider.  Guest client values
+  * are scalar identities only; mirrors are native allocations retained until a
+  * successful delete or process detach. */
+ struct protonmac_wow64_context_slot
+ {
+     UINT client;
+     UINT64 token;
++    UINT64 owner_teb;
+     struct opengl_client_context *mirror;
+     BOOL busy, published;
+ };
+ 
+ NTSTATUS protonmac_wow64_context_create( PMWOW64OpenGLCreateContextV1 *request );
+ NTSTATUS protonmac_wow64_context_delete( PMWOW64OpenGLDeleteContextV1 *request );
++NTSTATUS protonmac_wow64_context_make_current( PMWOW64OpenGLMakeCurrentV1 *request );
++NTSTATUS protonmac_wow64_context_detach(void);
+ void protonmac_wow64_context_cleanup(void);
+ 
+ #endif

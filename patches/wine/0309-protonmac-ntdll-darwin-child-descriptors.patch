@@ -1,0 +1,112 @@
+From: ProtonMac contributors <noreply@users.noreply.github.com>
+Subject: [ProtonMac PATCH] ntdll: close unrelated Unix descriptors in Darwin ARM64 child loaders
+
+Metal pipeline cache files can outlive a graphics launcher when a Windows
+child inherits the open Unix descriptors. New Windows processes already
+receive their Windows handles through wineserver. Ask Darwin to close
+descriptors at exec and explicitly pass the server socket and Unix stdio.
+Keep the existing exec behavior for the initial loader and other platforms.
+
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -496,8 +496,60 @@
+ }
+ 
+ 
+-static void preloader_exec( char **argv )
+-{
++#if defined(__APPLE__) && defined(__aarch64__)
++/* Windows handles are transferred by the server. A child loader needs the
++ * bootstrap socket and Unix stdio selected by spawn_process, but inheriting
++ * unrelated framework descriptors keeps the parent's Metal cache in use. */
++static void exec_child_loader( char **argv, int socketfd )
++{
++    posix_spawn_file_actions_t actions;
++    posix_spawnattr_t attr;
++    short flags = POSIX_SPAWN_SETEXEC | POSIX_SPAWN_CLOEXEC_DEFAULT;
++    int fd, fd_flags;
++
++    if (posix_spawn_file_actions_init( &actions )) return;
++    for (fd = 0; fd < 3; fd++)
++    {
++        if (fd == socketfd) continue;
++        fd_flags = fcntl( fd, F_GETFD );
++        if (fd_flags == -1)
++        {
++            if (errno == EBADF) continue;
++            goto done_actions;
++        }
++        if (!(fd_flags & FD_CLOEXEC) && posix_spawn_file_actions_addinherit_np( &actions, fd ))
++            goto done_actions;
++    }
++    if (posix_spawn_file_actions_addinherit_np( &actions, socketfd )) goto done_actions;
++    if (posix_spawnattr_init( &attr )) goto done_actions;
++#ifdef HAVE_WINE_PRELOADER
++    if (asprintf( &argv[0], "%s-preloader", argv[1] ) != -1)
++    {
++        if (!posix_spawnattr_setflags( &attr, flags | _POSIX_SPAWN_DISABLE_ASLR ))
++            posix_spawn( NULL, argv[0], &actions, &attr, argv, environ );
++        /* Retain the standard-ASLR preloader fallback before the direct loader. */
++        if (!posix_spawnattr_setflags( &attr, flags ))
++            posix_spawn( NULL, argv[0], &actions, &attr, argv, environ );
++        free( argv[0] );
++    }
++#endif
++    if (!posix_spawnattr_setflags( &attr, flags ))
++        posix_spawn( NULL, argv[1], &actions, &attr, argv + 1, environ );
++    posix_spawnattr_destroy( &attr );
++done_actions:
++    posix_spawn_file_actions_destroy( &actions );
++}
++#endif
++
++static void preloader_exec( char **argv, int socketfd )
++{
++#if defined(__APPLE__) && defined(__aarch64__)
++    if (socketfd >= 0)
++    {
++        exec_child_loader( argv, socketfd );
++        return;
++    }
++#endif
+ #ifdef HAVE_WINE_PRELOADER
+     asprintf( &argv[0], "%s-preloader", argv[1] );
+ #ifdef __APPLE__
+@@ -516,16 +568,16 @@
+ }
+ 
+ /* exec the appropriate wine loader for the specified machine */
+-static NTSTATUS loader_exec( char **argv, WORD machine )
++static NTSTATUS loader_exec( char **argv, WORD machine, int socketfd )
+ {
+     static char noexec[] = "WINELOADERNOEXEC=1";
+ 
+     putenv( noexec );
+ 
+-    if (((argv[1] = get_alternate_wineloader( machine )))) preloader_exec( argv );
++    if (((argv[1] = get_alternate_wineloader( machine )))) preloader_exec( argv, socketfd );
+ 
+     argv[1] = strdup( wineloader );
+-    preloader_exec( argv );
++    preloader_exec( argv, socketfd );
+     return STATUS_INVALID_IMAGE_FORMAT;
+ }
+ 
+@@ -568,7 +620,7 @@
+     putenv( preloader_reserve );
+     putenv( socket_env );
+ 
+-    return loader_exec( argv, machine );
++    return loader_exec( argv, machine, socketfd );
+ }
+ 
+ 
+@@ -2565,7 +2617,7 @@
+     /* default to 32-bit loader to support 32-bit prefixes */
+     if (machine == IMAGE_FILE_MACHINE_AMD64) machine = IMAGE_FILE_MACHINE_I386;
+ 
+-    loader_exec( new_argv, machine );
++    loader_exec( new_argv, machine, -1 );
+     fatal_error( "could not exec the wine loader\n" );
+ }
+ 

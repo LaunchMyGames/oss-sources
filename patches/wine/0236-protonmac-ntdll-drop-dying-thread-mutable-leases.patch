@@ -1,0 +1,90 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: drop a dying thread's WoW64 mutable read leases
+
+  Every WoW64 thread that executes translated code holds a FEX read lease on
+  the mutable shadow, and protonmac_wow64_mutable_begin_update waits until
+  all leases have drained.  A thread ended by SIGQUIT (ExitProcess kills the
+  other threads this way; TerminateThread too) while it ran guest code never
+  released its lease, so the next mutation of guest memory - the exiting
+  thread's own heap teardown, or another thread that was still mutating -
+  waited forever in pthread_cond_wait and the process never exited.
+
+  - abort_thread and exit_thread now call
+    protonmac_wow64_mutable_thread_exit(), which unlinks every lease the
+    dying thread owns and wakes begin_update.  The provider callbacks run
+    only inside FEX's kill-safe controller entries, and Wine's own users of
+    epoch_mutex hold virtual_mutex with signals blocked, so the dying thread
+    never already holds epoch_mutex here.  The nodes are leaked rather than
+    freed because abort_thread runs from the SIGQUIT handler.
+
+  Reproducer: Support/Repro/core0229/parkgate exitstress.exe with a
+  VirtualAlloc mutator (run-exitstress.sh N tag 4 2 4 1); see FEX 0229 for
+  the numbers.
+
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -106,6 +106,7 @@
+ extern client_ptr_t protonmac_wow64_async_io_cancel_pin( client_ptr_t, void ** );
+ extern void protonmac_wow64_async_io_cancel_unpin( void * );
+ extern NTSTATUS protonmac_wow64_async_io_owner_release( TEB * );
++extern void protonmac_wow64_mutable_thread_exit(void);
+ 
+ static inline WOW_TEB *get_wow_teb( TEB *teb )
+ {
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1572,6 +1572,7 @@
+ void abort_thread( int status )
+ {
+     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
++    protonmac_wow64_mutable_thread_exit();
+     protonmac_wow64_async_io_thread_exit_guard();
+     if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
+     pthread_exit_wrapper( status );
+@@ -1596,6 +1597,7 @@
+     struct thread_data *data;
+ 
+     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
++    protonmac_wow64_mutable_thread_exit();
+     protonmac_wow64_async_io_thread_exit_guard();
+ 
+     if (InterlockedDecrement( &nb_threads ) <= 0) exit_process( status );
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1468,7 +1468,36 @@
+                            PM_SHADOW_LOGICAL_READ_V1);
+     return TRUE;
+ }
++
++/* ProtonMac (Wine 0326): a thread ended by SIGQUIT (ExitProcess,
++ * TerminateThread) while it executed translated code still owned its FEX read
++ * lease, and begin_update waits for every lease to drain: the next mutation
++ * of guest memory - the exiting thread's own heap teardown, or a mutator
++ * thread that was still running - waited forever and the process never exited.
++ * A dying thread now drops the leases it owns.  The provider callbacks run only
++ * inside FEX's kill-safe controller entries, so the dying thread never already
++ * holds epoch_mutex here.  The nodes are leaked, not freed: abort_thread runs
++ * from the SIGQUIT handler, where free() is not safe. */
++void protonmac_wow64_mutable_thread_exit(void)
++{
++    struct protonmac_wow64_mutable_lease **link, *lease;
++    BOOL dropped = FALSE;
+ 
++    if (!__atomic_load_n( &protonmac_wow64_mutable_ready, __ATOMIC_ACQUIRE )) return;
++    pthread_mutex_lock( &protonmac_wow64_mutable_epoch_mutex );
++    for (link = &protonmac_wow64_mutable_leases; (lease = *link);)
++    {
++        if (pthread_equal( lease->owner, pthread_self() ))
++        {
++            *link = lease->next;
++            dropped = TRUE;
++        }
++        else link = &lease->next;
++    }
++    if (dropped) pthread_cond_broadcast( &protonmac_wow64_mutable_epoch_cond );
++    pthread_mutex_unlock( &protonmac_wow64_mutable_epoch_mutex );
++}
++
+ static BOOL protonmac_wow64_mutable_thread_has_lease_locked( uint64_t generation )
+ {
+     struct protonmac_wow64_mutable_lease *lease;

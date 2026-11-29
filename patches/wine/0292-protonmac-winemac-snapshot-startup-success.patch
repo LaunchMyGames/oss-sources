@@ -1,0 +1,46 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] winemac.drv: snapshot startup success before waking the caller
+
+  run_cocoa_app() publishes COCOA_APP_RUNNING by unlocking the condition
+  lock, waking macdrv_start_cocoa_app().  The caller can then return and
+  invalidate its stack-allocated cocoa_app_startup_info while the main
+  thread is still leaving its autorelease pool.  Reading success after
+  that publication is consequently a cross-thread use-after-lifetime.
+
+  Snapshot success before publication and use the local value for the
+  existing created_app gate.  Lock lifetime, timeout and failure handling
+  are unchanged.
+
+  This fixes only the normal successful startup handoff.  It does not
+  alter the separate timeout path or make a performance claim about
+  Steam's steady-state menu latency.
+
+---
+--- a/dlls/winemac.drv/cocoa_main.m
++++ b/dlls/winemac.drv/cocoa_main.m
+@@ -64,6 +64,7 @@ static void run_cocoa_app(void* info)
+ {
+     struct cocoa_app_startup_info* startup_info = info;
+     NSConditionLock* lock = startup_info->lock;
++    BOOL success = FALSE;
+     BOOL created_app = FALSE;
+ 
+     @autoreleasepool
+@@ -80,6 +81,8 @@ static void run_cocoa_app(void* info)
+             startup_info->success = TRUE;
+         }
+ 
++        success = startup_info->success;
++
+         /* Retain the lock while we're using it, so macdrv_start_cocoa_app()
+            doesn't deallocate it in the middle of us unlocking it. */
+         [lock retain];
+@@ -90,7 +93,7 @@ static void run_cocoa_app(void* info)
+         [lock release];
+     }
+ 
+-    if (created_app && startup_info->success)
++    if (created_app && success)
+     {
+         @autoreleasepool
+         {

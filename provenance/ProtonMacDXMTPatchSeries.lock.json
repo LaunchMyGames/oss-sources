@@ -1,0 +1,681 @@
+{
+  "schemaVersion": 1,
+  "seriesID": "protonmac-dxmt-public-api-v1",
+  "stage": "graphics-spike",
+  "deployable": false,
+  "sourceLock": {
+    "path": "Config/arm64ec-fex/ProtonMacARM64ECProvenance.lock.json",
+    "sha256": "f9cb5d241c295d8e45cdea44bb837a7cbaa8fd09e97cce90e92d7f60b3ea026d"
+  },
+  "component": {
+    "name": "dxmt",
+    "baseCommit": "50102f994b406f58f56d5d09f2ad20f9b90390a2",
+    "enableD3D12": true,
+    "airCacheSalt": {
+      "airconvTreeSha256": "3c4d353c2f7ea0a478aa2ae575575522927646c42bd98300b42d23d40ba16795",
+      "revision": 6
+    },
+    "patches": [
+      {
+        "id": "protonmac-macdrv-metal-bridge-consumer-v1",
+        "order": 1,
+        "path": "Support/ARM64ECFork/patches/dxmt/0002-protonmac-macdrv-metal-bridge-consumer.patch",
+        "sha256": "3ceefae8d9bbef1e4000198e05056a73b8100603706a78c6236878b022befe63"
+      },
+      {
+        "id": "protonmac-public-present-frame-times-v1",
+        "order": 2,
+        "path": "Support/ARM64ECFork/patches/dxmt/0003-protonmac-public-present-frame-times.patch",
+        "sha256": "9ee3de4f624b87646a43a0a2e1019177a810a82696c6bbcf3a859488e85f0df8"
+      },
+      {
+        "id": "protonmac-reproducible-renderer-inputs-v1",
+        "order": 3,
+        "path": "Support/ARM64ECFork/patches/dxmt/0004-protonmac-reproducible-renderer-inputs.patch",
+        "sha256": "a2c7a3f3d2cc85eee6c3563e00a4aee78a9000eb2d5b63d2d6302000be15fb72"
+      },
+      {
+        "id": "protonmac-decline-depth-stencil-rtv-pipeline-formats-v1",
+        "order": 4,
+        "path": "Support/ARM64ECFork/patches/dxmt/0006-protonmac-decline-depth-stencil-rtv-pipeline-formats.patch",
+        "sha256": "c4b4ee34a805113cab82ee29c00ec6fe7dbab8d556462a1cb9bef37e81eba7d1"
+      },
+      {
+        "id": "protonmac-answer-multisample-quality-levels-from-metal-raster-v1",
+        "order": 5,
+        "path": "Support/ARM64ECFork/patches/dxmt/0007-protonmac-answer-multisample-quality-levels-from-metal-raster.patch",
+        "sha256": "37e1a5dda23172124f75dd9456b356a90d70ecca90e09a0a27433d67b4dd0493"
+      },
+      {
+        "id": "protonmac-clamp-raster-sample-count-to-host-limit-v1",
+        "order": 6,
+        "path": "Support/ARM64ECFork/patches/dxmt/0008-protonmac-clamp-raster-sample-count-to-host-limit.patch",
+        "sha256": "9093c3194028266d33c9180e9a13f195ead7b3a9f94205c478252c33936fc156"
+      },
+      {
+        "id": "protonmac-metal-compile-include-input-dir-v1",
+        "order": 7,
+        "path": "Support/ARM64ECFork/patches/dxmt/0009-protonmac-metal-compile-include-input-dir.patch",
+        "sha256": "2d46798908b4852d688275b9fddcaaa5fad83e4661213944a7686f836bf556d1"
+      },
+      {
+        "id": "protonmac-d3d12-nonfatal-benign-stubs-v1",
+        "order": 8,
+        "path": "Support/ARM64ECFork/patches/dxmt/0010-protonmac-d3d12-nonfatal-benign-stubs.patch",
+        "sha256": "1de37aff2bb053526adc698bf54d88e24ac2e8841dabb2d253b0ad14ca37ae37"
+      },
+      {
+        "id": "protonmac-d3d12-answer-options5-options6-v1",
+        "order": 9,
+        "path": "Support/ARM64ECFork/patches/dxmt/0011-protonmac-d3d12-answer-options5-options6.patch",
+        "sha256": "79f5186c496be073ca9c4032ed63a7e0014279bed1d2bc0ca419236f335e7e04"
+      },
+      {
+        "id": "protonmac-d3d12-dxil-shaders-via-converter-v1",
+        "order": 10,
+        "path": "Support/ARM64ECFork/patches/dxmt/0030-protonmac-d3d12-dxil-shaders-via-converter.patch",
+        "sha256": "1ba6d33d222647c2050a43c98e5483de7ff8959c06f9d3e7826581972f3183d6"
+      },
+      {
+        "id": "protonmac-d3d12-expose-id3d12device5-v1",
+        "order": 11,
+        "path": "Support/ARM64ECFork/patches/dxmt/0031-protonmac-d3d12-expose-id3d12device5.patch",
+        "sha256": "9b821173a98e6ca3f29d11434694593dc3e90e3f3db1abd2cb46ea03a5a023b2"
+      },
+      {
+        "id": "protonmac-d3d12-expose-graphicscommandlist4-v1",
+        "order": 12,
+        "path": "Support/ARM64ECFork/patches/dxmt/0032-protonmac-d3d12-expose-graphicscommandlist4.patch",
+        "sha256": "4340f8b73cb6d96149f5b0006f2d861749ff0d8116de1cf32c5adeb11ffa0a2b"
+      },
+      {
+        "id": "protonmac-d3d12-queue-clock-calibration-v1",
+        "order": 13,
+        "path": "Support/ARM64ECFork/patches/dxmt/0033-protonmac-d3d12-queue-clock-calibration.patch",
+        "sha256": "1262b0b53b369af399ba3d4545ec955cd10e812d01c2fd39ef65c30964af0c82"
+      },
+      {
+        "id": "protonmac-d3d12-createheap-check-and-log-v1",
+        "order": 14,
+        "path": "Support/ARM64ECFork/patches/dxmt/0034-protonmac-d3d12-createheap-check-and-log.patch",
+        "sha256": "fea83acf0ab3bd6a9a2688e7cebff59ab35bbd00a2825c7fa014a6f1a244c2bf"
+      },
+      {
+        "id": "protonmac-dxgi-available-for-reservation-v1",
+        "order": 15,
+        "path": "Support/ARM64ECFork/patches/dxmt/0035-protonmac-dxgi-available-for-reservation.patch",
+        "sha256": "1d707e392c0a8dfa88b72e3317f74871208b84b1d512c9883c5aa7df7c017b3e"
+      },
+      {
+        "id": "protonmac-d3d11-frame-statistics-and-compile-counters-v1",
+        "order": 16,
+        "path": "Support/ARM64ECFork/patches/dxmt/0070-protonmac-d3d11-frame-statistics-and-compile-counters.patch",
+        "sha256": "533424a39578f074d57355bff8bad188d66509f3f6392441a9e27a08b14a282b"
+      },
+      {
+        "id": "protonmac-air-cache-revision-salt-v1",
+        "order": 17,
+        "path": "Support/ARM64ECFork/patches/dxmt/0072-protonmac-air-cache-revision-salt.patch",
+        "sha256": "f252fb55231e8e6377c6984076fb8ece2f84ff60e11dc292ff40dd9970450255"
+      },
+      {
+        "id": "protonmac-d3d11-lossless-render-targets-opt-in-v1",
+        "order": 18,
+        "path": "Support/ARM64ECFork/patches/dxmt/0101-protonmac-d3d11-lossless-render-targets-opt-in.patch",
+        "sha256": "d177fc5c0cd1cf3247f8a3a1e4e9d6759f471b08dbce9eb1525681b09338137f"
+      },
+      {
+        "id": "protonmac-d3d12-device4-creation-and-compute-streams-v1",
+        "order": 19,
+        "path": "Support/ARM64ECFork/patches/dxmt/0036-protonmac-d3d12-device4-creation-and-compute-streams.patch",
+        "sha256": "24e3cde47ef5c9f5e76e42f887ad1bfd0e9101684b9b0739a02d5d4a58d81c72"
+      },
+      {
+        "id": "protonmac-d3d12-small-placement-alignment-v1",
+        "order": 20,
+        "path": "Support/ARM64ECFork/patches/dxmt/0037-protonmac-d3d12-small-placement-alignment.patch",
+        "sha256": "2f47189f0563cec1e93cb25bb93a3447263e9ba63524168cc694a8ab6026b55b"
+      },
+      {
+        "id": "protonmac-airconv-unwritten-pixel-shader-inputs-read-zero-v1",
+        "order": 21,
+        "path": "Support/ARM64ECFork/patches/dxmt/0038-protonmac-airconv-unwritten-pixel-shader-inputs-read-zero.patch",
+        "sha256": "6e0c1e38d45c4dc81b8fe8a1381288ec14b5ae06a74e57ccc85a33fbd774f15b"
+      },
+      {
+        "id": "protonmac-d3d12-dxil-execute-indirect-root-arguments-v1",
+        "order": 22,
+        "path": "Support/ARM64ECFork/patches/dxmt/0039-protonmac-d3d12-dxil-execute-indirect-root-arguments.patch",
+        "sha256": "79ae3667c0aa1c049a19db96270c3c1cc5f2b738d816bbffa0530bacf3b13fbf"
+      },
+      {
+        "id": "protonmac-d3d12-sm50-air-cache-v1",
+        "order": 23,
+        "path": "Support/ARM64ECFork/patches/dxmt/0040-protonmac-d3d12-sm50-air-cache.patch",
+        "sha256": "bfcaf6ce3ccd9da49efb22a1a7999db1bc7566d6d933546d11cdf8354c497d3d"
+      },
+      {
+        "id": "protonmac-d3d12-geometry-shaders-mesh-emulation-v1",
+        "order": 24,
+        "path": "Support/ARM64ECFork/patches/dxmt/0041-protonmac-d3d12-geometry-shaders-mesh-emulation.patch",
+        "sha256": "23c2752c53844e1dc03e0081a09feeaea8a21b57e98755e63365c0bf484f13a0"
+      },
+      {
+        "id": "protonmac-d3d12-tessellation-mesh-emulation-v1",
+        "order": 25,
+        "path": "Support/ARM64ECFork/patches/dxmt/0042-protonmac-d3d12-tessellation-mesh-emulation.patch",
+        "sha256": "deabc171af4c0eca46cd5c3e36b33ccb2788b1671f888d56e8fad8c7954cc140"
+      },
+      {
+        "id": "protonmac-d3d12-ps-depth-output-without-depth-attachment-v1",
+        "order": 26,
+        "path": "Support/ARM64ECFork/patches/dxmt/0043-protonmac-d3d12-ps-depth-output-without-depth-attachment.patch",
+        "sha256": "e3a77bc20d121f29e08c751dc2fff8326a211a4f3e488af6d88f8dc62d74a118"
+      },
+      {
+        "id": "protonmac-d3d12-nonfatal-pipeline-failures-v1",
+        "order": 27,
+        "path": "Support/ARM64ECFork/patches/dxmt/0044-protonmac-d3d12-nonfatal-pipeline-failures.patch",
+        "sha256": "b899dc5fadd8caab386b3af6fbde59a4bd31ff149a22ddb21b22c622ad472276"
+      },
+      {
+        "id": "protonmac-d3d12-dxil-ps-depth-output-without-depth-attachment-v1",
+        "order": 28,
+        "path": "Support/ARM64ECFork/patches/dxmt/0045-protonmac-d3d12-dxil-ps-depth-output-without-depth-attachment.patch",
+        "sha256": "87d9327e64c0a0593f12c5b512232b3e197ec10f6a62a37eca57ad0bc08beb47"
+      },
+      {
+        "id": "protonmac-d3d12-reserved-resources-placement-sparse-v1",
+        "order": 29,
+        "path": "Support/ARM64ECFork/patches/dxmt/0046-protonmac-d3d12-reserved-resources-placement-sparse.patch",
+        "sha256": "cd085c265108d06468c08eba8908e02bed1f2d52bb15d366d01b1854adc3c800"
+      },
+      {
+        "id": "protonmac-airconv-tiled-resource-status-v1",
+        "order": 30,
+        "path": "Support/ARM64ECFork/patches/dxmt/0047-protonmac-airconv-tiled-resource-status.patch",
+        "sha256": "c9435b099feae213538b52e5efa133f284f40f48a8aa9b7dc7339efca333fc9c"
+      },
+      {
+        "id": "protonmac-winemetal-dxil-msl-3-1-v1",
+        "order": 31,
+        "path": "Support/ARM64ECFork/patches/dxmt/0060-protonmac-winemetal-dxil-msl-3-1.patch",
+        "sha256": "6796d295568f28ce5021e59b55af8e858f35414325a0ca8feec8bff023d5e2f7"
+      },
+      {
+        "id": "protonmac-d3d12-atomic64-typed-uav-and-gpu-gate-v1",
+        "order": 32,
+        "path": "Support/ARM64ECFork/patches/dxmt/0061-protonmac-d3d12-atomic64-typed-uav-and-gpu-gate.patch",
+        "sha256": "940d6fb913c1a71bbfa75e20026b6706ce3040f5aee353b81a9ea1e731d4c196"
+      },
+      {
+        "id": "protonmac-d3d12-sm66-atomic64-caps-v1",
+        "order": 33,
+        "path": "Support/ARM64ECFork/patches/dxmt/0062-protonmac-d3d12-sm66-atomic64-caps.patch",
+        "sha256": "710d3172fe31fc3feb15de897b78888c53a4fda08867d3d31f023a110e9e5254"
+      },
+      {
+        "id": "protonmac-d3d12-max-feature-level-override-v1",
+        "order": 34,
+        "path": "Support/ARM64ECFork/patches/dxmt/0063-protonmac-d3d12-max-feature-level-override.patch",
+        "sha256": "05a036831f1f4f5651ae18193fb238ade2807aabc0944abf5ecf123c62356b16"
+      },
+      {
+        "id": "protonmac-d3d12-clamp-bc-small-mip-uploads-v1",
+        "order": 35,
+        "path": "Support/ARM64ECFork/patches/dxmt/0064-protonmac-d3d12-clamp-bc-small-mip-uploads.patch",
+        "sha256": "bc2753c7a9f92cf7a697f0ef745d93f8ef590f4600d2036f557c7d7698b44fa7"
+      },
+      {
+        "id": "protonmac-d3d12-name-missing-pipeline-state-v1",
+        "order": 36,
+        "path": "Support/ARM64ECFork/patches/dxmt/0065-protonmac-d3d12-name-missing-pipeline-state.patch",
+        "sha256": "b04e6942e5b369e51ed43051aaaf799468fd969ef70d3760eea1ade68e481034"
+      },
+      {
+        "id": "protonmac-d3d11-swap-device-context-state-v1",
+        "order": 37,
+        "path": "Support/ARM64ECFork/patches/dxmt/0066-protonmac-d3d11-swap-device-context-state.patch",
+        "sha256": "e2b71f55d02d3df4245c74176803997f3da8cca08c8cf428360145503e4cd800"
+      },
+      {
+        "id": "protonmac-dxgi-surface-on-d3d11-textures-v1",
+        "order": 38,
+        "path": "Support/ARM64ECFork/patches/dxmt/0067-protonmac-dxgi-surface-on-d3d11-textures.patch",
+        "sha256": "5b48ba660a49abd3072a2a174fff06fe6d9c22616704f0df7e40d94ede3d689a"
+      },
+      {
+        "id": "protonmac-d3d12-write-buffer-immediate-v1",
+        "order": 39,
+        "path": "Support/ARM64ECFork/patches/dxmt/0068-protonmac-d3d12-write-buffer-immediate.patch",
+        "sha256": "6f4290adb1e7801d3a4bd771d2f8998b03e7008bb9558d1807b465a0c7e32aca"
+      },
+      {
+        "id": "protonmac-dxgi-factory7-v1",
+        "order": 40,
+        "path": "Support/ARM64ECFork/patches/dxmt/0069-protonmac-dxgi-factory7.patch",
+        "sha256": "38444ba465f8ca4a032d596e1af854dfcc72c02e2fd4cb157960e6efe8d75705"
+      },
+      {
+        "id": "protonmac-d3d12-pipeline-library-v1",
+        "order": 41,
+        "path": "Support/ARM64ECFork/patches/dxmt/0073-protonmac-d3d12-pipeline-library.patch",
+        "sha256": "635da99142a3dab221e72371e4c18d19648497e657371ebf4d2536595981a5ab"
+      },
+      {
+        "id": "protonmac-d3d12-growable-gpu-upload-heap-v1",
+        "order": 42,
+        "path": "Support/ARM64ECFork/patches/dxmt/0074-protonmac-d3d12-growable-gpu-upload-heap.patch",
+        "sha256": "79a30983d957462218cc589d77ca5720a92117dca76c01439c71f6280b728a98"
+      },
+      {
+        "id": "protonmac-metalfx-spatial-fit-swapchain-v1",
+        "order": 43,
+        "path": "Support/ARM64ECFork/patches/dxmt/0075-protonmac-metalfx-spatial-fit-swapchain.patch",
+        "sha256": "5dc18dcd1775a8b9613bcdf9f5bcbb6ec3c8d275ee403dace51f59b418d8028c"
+      },
+      {
+        "id": "protonmac-metalfx-temporal-xess-d3d12-v1",
+        "order": 44,
+        "path": "Support/ARM64ECFork/patches/dxmt/0076-protonmac-metalfx-temporal-xess-d3d12.patch",
+        "sha256": "8696ab904f1bc7353dbe7a56c68dc50a88988ee65f16a1a89d4c064099646c88"
+      },
+      {
+        "id": "protonmac-d3d12-deferred-clears-v1",
+        "order": 45,
+        "path": "Support/ARM64ECFork/patches/dxmt/0077-protonmac-d3d12-deferred-clears.patch",
+        "sha256": "3409f8b2cb0cae22a4137c084aa70241185d7396fe9dac2b24ee3704131c8fc2"
+      },
+      {
+        "id": "protonmac-metalfx-fit-follows-window-v1",
+        "order": 46,
+        "path": "Support/ARM64ECFork/patches/dxmt/0079-protonmac-metalfx-fit-follows-window.patch",
+        "sha256": "7074437ee0f4f87dee2236abd82a693b3408ea5c0ac61721ad7ca610b8415139"
+      },
+      {
+        "id": "protonmac-metalfx-fit-uses-on-screen-layer-size-v1",
+        "order": 47,
+        "path": "Support/ARM64ECFork/patches/dxmt/0080-protonmac-metalfx-fit-uses-on-screen-layer-size.patch",
+        "sha256": "c3c1ce4a73af6397d3849c5d3fb697a88b0f80e12db816a14723220a9c55a935"
+      },
+      {
+        "id": "protonmac-metalfx-frame-interpolation-v1",
+        "order": 48,
+        "path": "Support/ARM64ECFork/patches/dxmt/0081-protonmac-metalfx-frame-interpolation.patch",
+        "sha256": "4bb1104f17a97f7defe65a0cb7370eec7645fb9889f0853c39176a6e3e047e08"
+      },
+      {
+        "id": "protonmac-d3d12-inflight-ring-admission-under-lock-v1",
+        "order": 49,
+        "path": "Support/ARM64ECFork/patches/dxmt/0082-protonmac-d3d12-inflight-ring-admission-under-lock.patch",
+        "sha256": "014720313b10371fd7fcb0dd246e4891b5bdde2d622c738ba0c2c47d7f88cb72"
+      },
+      {
+        "id": "protonmac-pipeline-and-shader-list-recording-v1",
+        "order": 50,
+        "path": "Support/ARM64ECFork/patches/dxmt/0083-protonmac-pipeline-and-shader-list-recording.patch",
+        "sha256": "183a577584ba2fef9f24d1198619cc7e7dad8ac7041c051a72529b982aa38407"
+      },
+      {
+        "id": "protonmac-frame-statistics-file-v1",
+        "order": 51,
+        "path": "Support/ARM64ECFork/patches/dxmt/0084-protonmac-frame-statistics-file.patch",
+        "sha256": "86a0e1cb65747f37062d8b93deae8d6d7c74175e01cdcd8c214bdbe3489f1422"
+      },
+      {
+        "id": "protonmac-d3d12-graphics-queue-frame-timing-v1",
+        "order": 52,
+        "path": "Support/ARM64ECFork/patches/dxmt/0085-protonmac-d3d12-graphics-queue-frame-timing.patch",
+        "sha256": "d616151fc4b5d36539dd63b2c7295d42750d3b0501692a69abaad89efb2f852c"
+      },
+      {
+        "id": "protonmac-d3d12-optional-depth-attachment-v1",
+        "order": 53,
+        "path": "Support/ARM64ECFork/patches/dxmt/0087-protonmac-d3d12-optional-depth-attachment.patch",
+        "sha256": "3f53d079be8637af350066b0a6a9530629b815fef3a93783c21ff1f75b31a647"
+      },
+      {
+        "id": "protonmac-xess-reactive-mask-history-v1",
+        "order": 54,
+        "path": "Support/ARM64ECFork/patches/dxmt/0089-protonmac-xess-reactive-mask-history.patch",
+        "sha256": "776cefaf6f7afb7460c57b573e2a16760f23ed24573ea70b6e41dec7b53c02fe"
+      },
+      {
+        "id": "protonmac-xess-temporal-image-regions-v1",
+        "order": 55,
+        "path": "Support/ARM64ECFork/patches/dxmt/0090-protonmac-xess-temporal-image-regions.patch",
+        "sha256": "116222be89e506cb8f3417d8fb5caba8e2cd401b8924b87e63b4e3c0da7204f0"
+      },
+      {
+        "id": "protonmac-dxil-dual-source-blending-v1",
+        "order": 56,
+        "path": "Support/ARM64ECFork/patches/dxmt/0091-protonmac-dxil-dual-source-blending.patch",
+        "sha256": "337ae5276eb43b317f5b5b94f5e9069adcb9b3e2b6912126b0bf308e32834e27"
+      },
+      {
+        "id": "protonmac-dxil-single-target-rgba-output-v1",
+        "order": 57,
+        "path": "Support/ARM64ECFork/patches/dxmt/0092-protonmac-dxil-single-target-rgba-output.patch",
+        "sha256": "234a274b7f7b5821a43a3cbcdc81c7e1705777f9328fbdcce5f434a061c899a4"
+      },
+      {
+        "id": "protonmac-dxil-fixed-single-sample-fragcoord-v1",
+        "order": 58,
+        "path": "Support/ARM64ECFork/patches/dxmt/0093-protonmac-dxil-fixed-single-sample-fragcoord.patch",
+        "sha256": "7862a3c1d443be6b3cac3fda88968063157e5c4ca00070aebb5df3a509b55cf3"
+      },
+      {
+        "id": "protonmac-dxil-multiple-target-output-widths-v1",
+        "order": 59,
+        "path": "Support/ARM64ECFork/patches/dxmt/0094-protonmac-dxil-multiple-target-output-widths.patch",
+        "sha256": "c7634366a5e8091f7305cf71b138d389cfa39e278891364698393570ade91132"
+      },
+      {
+        "id": "protonmac-d3d12-append-aligned-vertex-input-offsets-v1",
+        "order": 60,
+        "path": "Support/ARM64ECFork/patches/dxmt/0098-protonmac-d3d12-append-aligned-vertex-input-offsets.patch",
+        "sha256": "536247410667268a087d67bae588fa1bd6f32c2383d2a1c25c7908a9bea08497"
+      },
+      {
+        "id": "protonmac-dxil-link-raster-varyings-v1",
+        "order": 61,
+        "path": "Support/ARM64ECFork/patches/dxmt/0096-protonmac-dxil-link-raster-varyings.patch",
+        "sha256": "5486b4b6df427cb9537a4e7285f01acf3a36a588aa4180fe4015c9b7330dbc08"
+      },
+      {
+        "id": "protonmac-dxgi-apple-family-device-id-v1",
+        "order": 62,
+        "path": "Support/ARM64ECFork/patches/dxmt/0099-protonmac-dxgi-apple-family-device-id.patch",
+        "sha256": "fb2e7b37eb7798b0f2d1e0907447d6bc8fab03d524fcb98009c0b5913f6b123d"
+      },
+      {
+        "id": "protonmac-xess-temporal-motion-vectors-v1",
+        "order": 63,
+        "path": "Support/ARM64ECFork/patches/dxmt/0100-protonmac-xess-temporal-motion-vectors.patch",
+        "sha256": "7ee56590257fa7fd1d33b4ffe9455261848707f4f76e1d4d6958205dcd4e4cba"
+      },
+      {
+        "id": "protonmac-dxmt-event-listener-lifecycle-v1",
+        "order": 64,
+        "path": "Support/ARM64ECFork/patches/dxmt/0102-protonmac-dxmt-event-listener-lifecycle.patch",
+        "sha256": "2e7ce4447cb35d968dd549907ac3810192902e15b26d22aab2d8aa6a9e1c69a4"
+      },
+      {
+        "id": "protonmac-d3d11-graphics-queue-frame-timing-v1",
+        "order": 65,
+        "path": "Support/ARM64ECFork/patches/dxmt/0103-protonmac-d3d11-graphics-queue-frame-timing.patch",
+        "sha256": "137f93ae5aa6ccb5370ccd7d772e9bfa2f70116a9768a705113cd1f079c03a44"
+      },
+      {
+        "id": "protonmac-d3d12-d3d11-lossless-targets-and-depth-v1",
+        "order": 66,
+        "path": "Support/ARM64ECFork/patches/dxmt/0125-protonmac-d3d12-d3d11-lossless-targets-and-depth.patch",
+        "sha256": "f026b926b0cfbf2ef57e9a3b7b9519f6a9ad8ce1de1a8b234dd6b94d0bdb59f9"
+      },
+      {
+        "id": "protonmac-d3d12-private-default-heaps-and-resources-v1",
+        "order": 67,
+        "path": "Support/ARM64ECFork/patches/dxmt/0126-protonmac-d3d12-private-default-heaps-and-resources.patch",
+        "sha256": "1f5769145b187d2ac154a27a7b9afd76d7c8a996ef69e2bf7690d078ffea8145"
+      },
+      {
+        "id": "protonmac-d3d12-concurrent-compute-and-tbdr-passes-v1",
+        "order": 68,
+        "path": "Support/ARM64ECFork/patches/dxmt/0127-protonmac-d3d12-concurrent-compute-and-tbdr-passes.patch",
+        "sha256": "7a87457116b89c16c0adc9e7502c45dbcaebcfbdca69dfc115407e6af647d579"
+      },
+      {
+        "id": "protonmac-metalfx-frame-interpolation-ext-and-pacer-v1",
+        "order": 69,
+        "path": "Support/ARM64ECFork/patches/dxmt/0128-protonmac-metalfx-frame-interpolation-ext-and-pacer.patch",
+        "sha256": "6dd68c159380b98cd99912b816330080877b38c0841b965ca3a82e6aa5b0279c"
+      },
+      {
+        "id": "protonmac-dlss-nvngx-nvapi-metalfx-bridge-v1",
+        "order": 70,
+        "path": "Support/ARM64ECFork/patches/dxmt/0129-protonmac-dlss-nvngx-nvapi-metalfx-bridge.patch",
+        "sha256": "6cdc5d6c8fbe88b284396b75190e2e76fca8714829316668a4c1c85deac46ec0"
+      },
+      {
+        "id": "protonmac-d3d12-readonly-dsv-and-clear-batching-v1",
+        "order": 71,
+        "path": "Support/ARM64ECFork/patches/dxmt/0131-protonmac-d3d12-readonly-dsv-and-clear-batching.patch",
+        "sha256": "c888ec4b9d316da5a5883986e1fe9ab9d56cbdd536d234baaa40ddcb2ccc68fd"
+      },
+      {
+        "id": "protonmac-d3d11-tbdr-readonly-dsv-lossless-rt-and-discard-v1",
+        "order": 72,
+        "path": "Support/ARM64ECFork/patches/dxmt/0132-protonmac-d3d11-tbdr-readonly-dsv-lossless-rt-and-discard.patch",
+        "sha256": "fefa50f3cdb38266e3237bc14f4a024dd9bbcdc1d5da6486850cd2a4012eab0e"
+      },
+      {
+        "id": "protonmac-winemetal-dxil-relaxed-math-v1",
+        "order": 73,
+        "path": "Support/ARM64ECFork/patches/dxmt/0133-protonmac-winemetal-dxil-relaxed-math.patch",
+        "sha256": "6df0311360a132f98a46a7d9f0dd91c9c334b19bffba7f63d5d329cc0a2f1720"
+      },
+      {
+        "id": "protonmac-d3d12-pass-merging-and-resolve-folding-v1",
+        "order": 74,
+        "path": "Support/ARM64ECFork/patches/dxmt/0134-protonmac-d3d12-pass-merging-and-resolve-folding.patch",
+        "sha256": "933818f48f53a15b79c23c5b1d04bb03981d41ec9fc984af40e34752db003309"
+      },
+      {
+        "id": "protonmac-d3d11-clear-batch-and-msaa-resolve-store-v1",
+        "order": 75,
+        "path": "Support/ARM64ECFork/patches/dxmt/0135-protonmac-d3d11-clear-batch-and-msaa-resolve-store.patch",
+        "sha256": "db4fcd553e410a245b3352b4d0f9a7694fddc2f89cea93aa678fdca9312548ba"
+      },
+      {
+        "id": "protonmac-d3d12-lossless-uav-and-native16bit-v1",
+        "order": 76,
+        "path": "Support/ARM64ECFork/patches/dxmt/0136-protonmac-d3d12-lossless-uav-and-native16bit.patch",
+        "sha256": "47cb39d00f973322b607140efd3b2e3b447ba0de103c04ed96632fd3b4149d8c"
+      },
+      {
+        "id": "protonmac-d3d11-metalfx-frame-interpolation-v1",
+        "order": 77,
+        "path": "Support/ARM64ECFork/patches/dxmt/0137-protonmac-d3d11-metalfx-frame-interpolation.patch",
+        "sha256": "957f292d10f6553efeb49a0134bca27c9bdc17e45a0259119fa879cd01daaad0"
+      },
+      {
+        "id": "protonmac-d3d11-compute-coalescing-and-resolve-clear-v1",
+        "order": 78,
+        "path": "Support/ARM64ECFork/patches/dxmt/0138-protonmac-d3d11-compute-coalescing-and-resolve-clear.patch",
+        "sha256": "0165fd34e63278ba8860de81d5d311eccd243b1d253fb6ba9c8b759f5ec94b0a"
+      },
+      {
+        "id": "protonmac-d3d12-pipeline-mutability-and-tgsize-v1",
+        "order": 79,
+        "path": "Support/ARM64ECFork/patches/dxmt/0139-protonmac-d3d12-pipeline-mutability-and-tgsize.patch",
+        "sha256": "6c1499d0507d455e9f2cb88ab813c466ef97295fa83ee2cb30327fd6f310ebdc"
+      },
+      {
+        "id": "protonmac-winemetal-batch-and-d3d11-overlap-safe-v1",
+        "order": 80,
+        "path": "Support/ARM64ECFork/patches/dxmt/0140-protonmac-winemetal-batch-and-d3d11-overlap-safe.patch",
+        "sha256": "6a3ddb899846bc2972af70ae94be2a12491903ef04456d771660a33edbe48267"
+      },
+      {
+        "id": "protonmac-d3d12-metal320-gs-passthrough-and-barrier-scope-v1",
+        "order": 81,
+        "path": "Support/ARM64ECFork/patches/dxmt/0141-protonmac-d3d12-metal320-gs-passthrough-and-barrier-scope.patch",
+        "sha256": "e4e75017c20990b7f522412b83a7ad4abf35e29e73906b255c2f5c26a6840a32"
+      },
+      {
+        "id": "protonmac-d3d12-state-cache-d3d11-scoped-barriers-fg-blit-fold-and-airconv-opt-v1",
+        "order": 82,
+        "path": "Support/ARM64ECFork/patches/dxmt/0142-protonmac-d3d12-state-cache-d3d11-scoped-barriers-fg-blit-fold-and-airconv-opt.patch",
+        "sha256": "8edc1e812785ac27712c37fbea5d1aa524ebace752a1acbd49ebfed596fd0c4e"
+      },
+      {
+        "id": "protonmac-fg-compositor-pacing-upscaler-fence-and-wait-coalesce-v1",
+        "order": 83,
+        "path": "Support/ARM64ECFork/patches/dxmt/0143-protonmac-fg-compositor-pacing-upscaler-fence-and-wait-coalesce.patch",
+        "sha256": "a1d306cb8973e37d438a6253f1edc00a04ca5241a0f0d6a3f862079c8a21e0c3"
+      },
+      {
+        "id": "protonmac-deferred-residency-lossless-3d-uav-and-airconv-licm-v1",
+        "order": 84,
+        "path": "Support/ARM64ECFork/patches/dxmt/0144-protonmac-deferred-residency-lossless-3d-uav-and-airconv-licm.patch",
+        "sha256": "b9e3c540a597f8c784e7932662f03652f17a25d42550d447d5881cd83e4157d7"
+      },
+      {
+        "id": "protonmac-d3d12-defuse-fma-sottr-v1",
+        "order": 85,
+        "path": "Support/ARM64ECFork/patches/dxmt/0145-protonmac-d3d12-defuse-fma-sottr.patch",
+        "sha256": "f99b556c44d0f90920332eb955d31e12b05e5ffb6ddc981b8acd67828d1d26c0"
+      },
+      {
+        "id": "protonmac-dxil-immutable-heaps",
+        "order": 86,
+        "path": "Support/ARM64ECFork/patches/dxmt/0146-protonmac-dxil-immutable-heaps.patch",
+        "sha256": "abc554816233af9d060b86628cb09df4d2c998747f922b52843ad827cf09941f"
+      },
+      {
+        "id": "protonmac-d3d11-temporal-frame-statistics-v1",
+        "order": 87,
+        "path": "Support/ARM64ECFork/patches/dxmt/0147-protonmac-d3d11-temporal-frame-statistics.patch",
+        "sha256": "f7e06c0a74f857103297634264a7467ec3279f9123e62bf54badf69a473b4f5c"
+      },
+      {
+        "id": "protonmac-d3d11-state-cache-and-fused-pass-encoding",
+        "order": 88,
+        "path": "Support/ARM64ECFork/patches/dxmt/0148-protonmac-d3d11-state-cache-and-fused-pass-encoding.patch",
+        "sha256": "9689959b9b95d1874a4b6135ec9c3d6020e62fb59bcceeb129e46cc38c6326c9"
+      },
+      {
+        "id": "protonmac-d3d11-global-residency-set",
+        "order": 89,
+        "path": "Support/ARM64ECFork/patches/dxmt/0149-protonmac-d3d11-global-residency-set.patch",
+        "sha256": "5fa746b470bc92efeaa0f0cafdf5bbc68bbff71c79df6b9c23ebe2fb5ae74288"
+      },
+      {
+        "id": "protonmac-framegen-off-and-device-guard-v1",
+        "order": 90,
+        "path": "Support/ARM64ECFork/patches/dxmt/0151-protonmac-framegen-off-and-device-guard.patch",
+        "sha256": "c934bb073b5a5fcf86940cd08927ee606de975a9f0d8e1add282a6c943d44b05"
+      },
+      {
+        "id": "protonmac-truthful-frame-stats-flags-v1",
+        "order": 91,
+        "path": "Support/ARM64ECFork/patches/dxmt/0152-protonmac-truthful-frame-stats-flags.patch",
+        "sha256": "9b3775ed49cab6b21b6f97299fd591c16f602304cf5031dc0cbcd1d4fac185cb"
+      },
+      {
+        "id": "protonmac-d3d11-texture1d-and-single-row-initial-data-v1",
+        "order": 92,
+        "path": "Support/ARM64ECFork/patches/dxmt/0153-protonmac-d3d11-texture1d-and-single-row-initial-data.patch",
+        "sha256": "a88f391a631deac8bf4a203cd93f836eb1a32a18133fbb474103de5db089cf27"
+      },
+      {
+        "id": "protonmac-d3d12-agility-sdk-d3d12core-and-hotpatchable-v1",
+        "order": 93,
+        "path": "Support/ARM64ECFork/patches/dxmt/0154-protonmac-d3d12-agility-sdk-d3d12core-and-hotpatchable.patch",
+        "sha256": "81c959aa378b9ceee25d0d298ee35e8dea2f9279a78ad4e76de5e371911d27b4"
+      },
+      {
+        "id": "protonmac-d3d12-mtl4-waves-barriers-rp-merge-and-rect-clear-v1",
+        "order": 94,
+        "path": "Support/ARM64ECFork/patches/dxmt/0155-protonmac-d3d12-mtl4-waves-barriers-rp-merge-and-rect-clear.patch",
+        "sha256": "4376a9e276387835e5fd5b7040a1bf29a865fad4854c8d434bac80a57221895e"
+      },
+      {
+        "id": "protonmac-d3d12-hardware-raytracing-dxr11-mtl4-v1",
+        "order": 95,
+        "path": "Support/ARM64ECFork/patches/dxmt/0156-protonmac-d3d12-hardware-raytracing-dxr11-mtl4.patch",
+        "sha256": "e4ee909ee2481d171e4c01d61478f15b46d495b37b5b86c555e3d2e28116d922"
+      },
+      {
+        "id": "protonmac-d3d12-wave7-dxr-e7c-logicop-and-mtl4-scaler-v1",
+        "order": 96,
+        "path": "Support/ARM64ECFork/patches/dxmt/0157-protonmac-d3d12-wave7-dxr-e7c-logicop-and-mtl4-scaler.patch",
+        "sha256": "923b3c7be011d35d73053fe66bfc7b48f5a4cb32494ba47301ce7de66383e2f4"
+      },
+      {
+        "id": "protonmac-d3d12-keep-pfv-for-swizzle-eligible-8bit-srvs-v1",
+        "order": 97,
+        "path": "Support/ARM64ECFork/patches/dxmt/0158-protonmac-d3d12-keep-pfv-for-swizzle-eligible-8bit-srvs.patch",
+        "sha256": "042f4037bbf904b49a7c9c357cd5d01002c5132ce0bb8b3a2dcee5a99bc08737"
+      },
+      {
+        "id": "protonmac-d3d11-keep-pfv-for-custom-swizzle-and-typeless-rt-v1",
+        "order": 98,
+        "path": "Support/ARM64ECFork/patches/dxmt/0159-protonmac-d3d11-keep-pfv-for-custom-swizzle-and-typeless-rt.patch",
+        "sha256": "045ecaadde33f7c80689346f833925d85ef8655b73856acce8cf196b93b8e912"
+      },
+      {
+        "id": "protonmac-d3d12-raster-probe-renderable-and-integer-formats-v1",
+        "order": 99,
+        "path": "Support/ARM64ECFork/patches/dxmt/0160-protonmac-d3d12-raster-probe-renderable-and-integer-formats.patch",
+        "sha256": "b54734440a457c26d557af56c1e03bd087f87b205048a7a3a117be0c28ae03b9"
+      },
+      {
+        "id": "protonmac-dxgi-d3d12-composition-swapchain-v1",
+        "order": 100,
+        "path": "Support/ARM64ECFork/patches/dxmt/0161-protonmac-dxgi-d3d12-composition-swapchain.patch",
+        "sha256": "e58ce085335bb8a958b0ac9f8dc795f5f22197156e9d22f69969f48728de1924"
+      },
+      {
+        "id": "protonmac-d3d11-createfence-video-support-v1",
+        "order": 101,
+        "path": "Support/ARM64ECFork/patches/dxmt/0162-protonmac-d3d11-createfence-video-support.patch",
+        "sha256": "c4d36b63509be4ba815b8cd20f87d90b3b7fa0ab55fc363edb1942e3a2bec081"
+      },
+      {
+        "id": "protonmac-d3d12-pso-default-raster-sample-count-v1",
+        "order": 102,
+        "path": "Support/ARM64ECFork/patches/dxmt/0163-protonmac-d3d12-pso-default-raster-sample-count.patch",
+        "sha256": "c80380292f457009524eacc9ce1bbe7424521b3e98fa521b547d359f94da2e9c"
+      },
+      {
+        "id": "protonmac-d3d12-dxil-passthrough-gs-v1",
+        "order": 103,
+        "path": "Support/ARM64ECFork/patches/dxmt/0164-protonmac-d3d12-dxil-passthrough-gs.patch",
+        "sha256": "f8e25fa6d8e0180c0d3b297a6ce5a958a8070454b1e985fd2f648113b5f495d5"
+      }
+    ]
+  },
+  "buildContract": {
+    "privateMetalAPIsAllowed": false,
+    "requiredDefine": "DXMT_NO_PRIVATE_API",
+    "requiredHostLinkArguments": [
+      "-Wl,--no-insert-timestamp"
+    ],
+    "requiredNativeLinkArguments": [
+      "-Wl,-reproducible",
+      "-Wl,-no_deduplicate",
+      "-Wl,-objc_stubs_small"
+    ],
+    "peTimestampPolicy": "zero-coff-and-debug-directory",
+    "metalSourceIdentity": "stdin-with-canonical-prefix-v1",
+    "metalCanonicalSourceRoot": "/protonmac/dxmt",
+    "nativeBridgeUUIDNormalization": "sha256-zero-uuid-and-code-signature-v1",
+    "nativeLinkerIdentity": {
+      "project": "ld-1267",
+      "build": "16:38:58 Jun  8 2026",
+      "sha256": "5897b275efd93b201b6df5832dd541262b3f20f290859ba78f2200a6a66ef38b",
+      "xcodeVersion": "26.6",
+      "xcodeBuild": "17F113",
+      "sdkVersion": "26.5"
+    },
+    "requiredFixes": [
+      "public-api-shader-cache-stub-export",
+      "public-api-logic-op-control-flow",
+      "versioned-macdrv-metal-bridge-v1-consumer",
+      "public-presented-frame-times-jsonl-v1",
+      "canonical-metal-stdin-source-v1",
+      "content-derived-native-bridge-uuid-v1"
+    ]
+  },
+  "promotionRequirements": [
+    "matched-arm64ec-renderer-family",
+    "thin-arm64-winemetal-bridge",
+    "versioned-macdrv-metal-bridge-v1-consumer",
+    "public-metal-api-static-audit",
+    "bounded-public-presented-frame-times-evidence",
+    "byte-identical-independent-renderer-builds",
+    "objc-small-stub-scene-avg-and-1pct-at-least-98pct-of-fast-stub",
+    "deterministic-d3d11-scene-30-minutes"
+  ]
+}

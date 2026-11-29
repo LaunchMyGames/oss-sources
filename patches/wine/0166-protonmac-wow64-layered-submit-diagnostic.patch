@@ -1,0 +1,893 @@
+diff --git a/dlls/wow64win/user.c b/dlls/wow64win/user.c
+--- a/dlls/wow64win/user.c
++++ b/dlls/wow64win/user.c
+@@ -5344,202 +5344,212 @@
+         ULONG color, alpha, mask;
+         POINT hotspot;
+     } *frames32;
+     UNICODE_STRING module, resource, *module_ptr, *resource_ptr;
+     struct cursoricon_desc desc = {0};
+     UINT i, num_frames;
+     void *frames, *sequence = NULL, *rates = NULL;
+ 
+     if (ProtonMacWow64CopyGuestMemoryV1( desc_address, sizeof(input),
+             PROTONMAC_WOW64_GUEST_ACCESS_READ, &input ))
+     {
+         set_last_error32( ERROR_NOACCESS );
+         return FALSE;
+     }
+     num_frames = max( input.num_frames, 1 );
+     if ((input.num_steps && !input.num_frames) ||
+         num_frames > ~0u / sizeof(*desc.frames))
+     {
+         set_last_error32( ERROR_INVALID_PARAMETER );
+         return FALSE;
+     }
+     if (!copy_launcher_counted_string( module_address, &module, &module_ptr ) ||
+         !copy_launcher_counted_string( resource_address, &resource, &resource_ptr ) ||
+         !copy_launcher_input_array( input.frames, num_frames, sizeof(*frames32), &frames ) ||
+         (input.frame_seq && !copy_launcher_input_array( input.frame_seq,
+             input.num_steps, sizeof(UINT), &sequence )) ||
+         (input.frame_rates && !copy_launcher_input_array( input.frame_rates,
+             input.num_steps, sizeof(UINT), &rates ))) return FALSE;
+     frames32 = frames;
+     if (!(desc.frames = Wow64AllocateTemp( num_frames * sizeof(*desc.frames) )))
+     {
+         set_last_error32( ERROR_NOT_ENOUGH_MEMORY );
+         return FALSE;
+     }
+     desc.flags = input.flags;
+     desc.num_steps = input.num_steps;
+     desc.num_frames = input.num_frames;
+     desc.delay = input.delay;
+     desc.frame_seq = sequence;
+     desc.frame_rates = rates;
+     /* Native cursoricon.c stores rsrc only as an opaque cache identity. */
+     desc.rsrc = ULongToPtr( input.rsrc );
+     for (i = 0; i < num_frames; ++i)
+     {
+         desc.frames[i].width = frames32[i].width;
+         desc.frames[i].height = frames32[i].height;
+         desc.frames[i].color = UlongToHandle( frames32[i].color );
+         desc.frames[i].alpha = UlongToHandle( frames32[i].alpha );
+         desc.frames[i].mask = UlongToHandle( frames32[i].mask );
+         desc.frames[i].hotspot = frames32[i].hotspot;
+     }
+     return NtUserSetCursorIconData( cursor, module_ptr, resource_ptr, &desc );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetCursorPos( UINT *args )
+ {
+     INT x = get_ulong( &args );
+     INT y = get_ulong( &args );
+ 
+     return NtUserSetCursorPos( x, y );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetFocus( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+ 
+     return HandleToUlong( NtUserSetFocus( hwnd ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetForegroundWindow( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+ 
+     return NtUserSetForegroundWindow( hwnd );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetInternalWindowPos( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     UINT cmd = get_ulong( &args );
+     RECT *rect = get_ptr( &args );
+     POINT *pt = get_ptr( &args );
+ 
+     NtUserSetInternalWindowPos( hwnd, cmd, rect, pt );
+     return 0;
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetKeyboardState( UINT *args )
+ {
+     BYTE *state = get_ptr( &args );
+ 
+     return NtUserSetKeyboardState( state );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetLayeredWindowAttributes( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     COLORREF key = get_ulong( &args );
+     BYTE alpha = get_ulong( &args );
+     DWORD flags = get_ulong( &args );
++    BOOL ret;
++    DWORD error;
+ 
+-    return NtUserSetLayeredWindowAttributes( hwnd, key, alpha, flags );
++    error = RtlGetLastWin32Error();
++    TRACE( "PM167_SLA event=%#lx hwnd=%#lx key=%#lx alpha=%#lx flags=%#lx\n",
++           1ul, (ULONG)(ULONG_PTR)hwnd, (ULONG)key, (ULONG)alpha, (ULONG)flags );
++    RtlSetLastWin32Error( error );
++    ret = NtUserSetLayeredWindowAttributes( hwnd, key, alpha, flags );
++    error = RtlGetLastWin32Error();
++    TRACE( "PM167_SLA event=%#lx ret=%#lx error=%#lx\n", 2ul, (ULONG)ret, (ULONG)error );
++    RtlSetLastWin32Error( error );
++    return ret;
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetMenu( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     HMENU menu = get_handle( &args );
+ 
+     return NtUserSetMenu( hwnd, menu );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetMenuContextHelpId( UINT *args )
+ {
+     HMENU menu = get_handle( &args );
+     DWORD id = get_ulong( &args );
+ 
+     return NtUserSetMenuContextHelpId( menu, id );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetMenuDefaultItem( UINT *args )
+ {
+     HMENU handle = get_handle( &args );
+     UINT item = get_ulong( &args );
+     UINT bypos = get_ulong( &args );
+ 
+     return NtUserSetMenuDefaultItem( handle, item, bypos );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetObjectInformation( UINT *args )
+ {
+     HANDLE handle = get_handle( &args );
+     INT index = get_ulong( &args );
+     void *info = get_ptr( &args );
+     DWORD len = get_ulong( &args );
+ 
+     return NtUserSetObjectInformation( handle, index, info, len );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetParent( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     HWND parent = get_handle( &args );
+ 
+     return HandleToUlong( NtUserSetParent( hwnd, parent ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetProcessDefaultLayout( UINT *args )
+ {
+     UINT layout = get_ulong( &args );
+ 
+     return NtUserSetProcessDefaultLayout( layout );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetProcessDpiAwarenessContext( UINT *args )
+ {
+     ULONG awareness = get_ulong( &args );
+     ULONG unknown = get_ulong( &args );
+ 
+     return NtUserSetProcessDpiAwarenessContext( awareness, unknown );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetProcessWindowStation( UINT *args )
+ {
+     HWINSTA handle = get_handle( &args );
+ 
+     return NtUserSetProcessWindowStation( handle );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetProgmanWindow( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+ 
+     return HandleToUlong( NtUserSetProgmanWindow( hwnd ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetProp( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     const WCHAR *str = get_ptr( &args );
+     HANDLE handle = get_handle( &args );
+ 
+     return NtUserSetProp( hwnd, str, handle );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetScrollInfo( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     INT bar = get_ulong( &args );
+     const SCROLLINFO *info = get_ptr( &args );
+     BOOL redraw = get_ulong( &args );
+ 
+     return NtUserSetScrollInfo( hwnd, bar, info, redraw );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserSetShellWindowEx( UINT *args )
+ {
+     HWND shell = get_handle( &args );
+     HWND list_view = get_handle( &args );
+ 
+     return NtUserSetShellWindowEx( shell, list_view );
+ }
+@@ -6249,183 +6259,228 @@
+     return NtUserTrackPopupMenuEx( handle, flags, x, y, hwnd, params );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserTranslateAccelerator( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     HACCEL accel = get_handle( &args );
+     MSG32 *msg32 = get_ptr( &args );
+ 
+     MSG msg;
+ 
+     return NtUserTranslateAccelerator( hwnd, accel, msg_32to64( &msg, msg32 ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserTranslateMessage( UINT *args )
+ {
+     const MSG32 *msg32 = get_ptr( &args );
+     UINT flags = get_ulong( &args );
+     MSG32 input;
+     MSG msg;
+ 
+     if (!msg32 || ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( msg32 ), sizeof(input),
+             PROTONMAC_WOW64_GUEST_ACCESS_READ, &input ))
+     {
+         set_last_error32( ERROR_NOACCESS );
+         return 0;
+     }
+     return NtUserTranslateMessage( msg_32to64( &msg, &input ), flags );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserUnhookWinEvent( UINT *args )
+ {
+     HWINEVENTHOOK handle = get_handle( &args );
+ 
+     return NtUserUnhookWinEvent( handle );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserUnhookWindowsHook( UINT *args )
+ {
+     INT id = get_ulong( &args );
+     HOOKPROC proc = get_ptr( &args );
+ 
+     return NtUserUnhookWindowsHook( id, proc );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserUnhookWindowsHookEx( UINT *args )
+ {
+     HHOOK handle = get_handle( &args );
+ 
+     return NtUserUnhookWindowsHookEx( handle );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserUnregisterClass( UINT *args )
+ {
+     UNICODE_STRING32 *name32 = get_ptr( &args );
+     HINSTANCE instance = get_ptr( &args );
+     ULONG *menu_name32 = get_ptr( &args );
+ 
+     struct client_menu_name *menu_name;
+     UNICODE_STRING name;
+     BOOL ret;
+ 
+     ret = NtUserUnregisterClass( unicode_str_32to64( &name, name32 ), instance, &menu_name );
+     if (ret) *menu_name32 = PtrToUlong( menu_name );
+     return ret;
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserUnregisterHotKey( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     int id = get_ulong( &args );
+ 
+     return NtUserUnregisterHotKey( hwnd, id );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserUpdateInputContext( UINT *args )
+ {
+     HIMC handle = get_handle( &args );
+     UINT attr = get_ulong( &args );
+     UINT_PTR value = get_ulong( &args );
+ 
+     return NtUserUpdateInputContext( handle, attr, value );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserUpdateLayeredWindow( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     HDC hdc_dst = get_handle( &args );
+     const POINT *pts_dst = get_ptr( &args );
+     const SIZE *size = get_ptr( &args );
+     HDC hdc_src = get_handle( &args );
+     const POINT *pts_src = get_ptr( &args );
+     COLORREF key = get_ulong( &args );
+     const BLENDFUNCTION *blend = get_ptr( &args );
+     DWORD flags = get_ulong( &args );
+     const RECT *dirty = get_ptr( &args );
+     POINT owned_dst, owned_src;
+     SIZE owned_size;
+     BLENDFUNCTION owned_blend;
+     RECT owned_dirty;
++    BOOL ret;
++    DWORD error;
++
++    error = RtlGetLastWin32Error();
++    TRACE( "PM167_ULW event=%#lx hwnd=%#lx hdc_dst=%#lx pts_dst=%#lx size=%#lx hdc_src=%#lx pts_src=%#lx key=%#lx blend=%#lx flags=%#lx dirty=%#lx\n",
++           1ul,
++           (ULONG)(ULONG_PTR)hwnd, (ULONG)(ULONG_PTR)hdc_dst, (ULONG)(ULONG_PTR)pts_dst,
++           (ULONG)(ULONG_PTR)size, (ULONG)(ULONG_PTR)hdc_src, (ULONG)(ULONG_PTR)pts_src,
++           (ULONG)key, (ULONG)(ULONG_PTR)blend, (ULONG)flags, (ULONG)(ULONG_PTR)dirty );
++    RtlSetLastWin32Error( error );
+ 
+     /* win32u reads blend before its flag/window validation, and may retain
+      * every other input through server and driver callbacks. Stage exact
+      * values now; an invalid later input consequently fails before native
+      * validation rather than risking a logical guest pointer escape. */
+-    if ((blend && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( blend ), sizeof(owned_blend),
+-            PROTONMAC_WOW64_GUEST_ACCESS_READ, &owned_blend )) ||
+-        (pts_dst && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( pts_dst ), sizeof(owned_dst),
+-            PROTONMAC_WOW64_GUEST_ACCESS_READ, &owned_dst )) ||
+-        (size && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( size ), sizeof(owned_size),
+-            PROTONMAC_WOW64_GUEST_ACCESS_READ, &owned_size )) ||
+-        (pts_src && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( pts_src ), sizeof(owned_src),
+-            PROTONMAC_WOW64_GUEST_ACCESS_READ, &owned_src )) ||
+-        (dirty && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( dirty ), sizeof(owned_dirty),
+-            PROTONMAC_WOW64_GUEST_ACCESS_READ, &owned_dirty )))
++    if (blend && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( blend ), sizeof(owned_blend),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ, &owned_blend ))
+     {
++        error = RtlGetLastWin32Error();
++        TRACE( "PM167_ULW event=%#lx reason=%#lx\n", 2ul, 1ul );
++        RtlSetLastWin32Error( error );
+         set_last_error32( ERROR_NOACCESS );
+         return FALSE;
+     }
+-    return NtUserUpdateLayeredWindow( hwnd, hdc_dst, pts_dst ? &owned_dst : NULL,
+-                                      size ? &owned_size : NULL, hdc_src, pts_src ? &owned_src : NULL,
+-                                      key, blend ? &owned_blend : NULL, flags, dirty ? &owned_dirty : NULL );
++    if (pts_dst && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( pts_dst ), sizeof(owned_dst),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ, &owned_dst ))
++    {
++        error = RtlGetLastWin32Error();
++        TRACE( "PM167_ULW event=%#lx reason=%#lx\n", 2ul, 2ul );
++        RtlSetLastWin32Error( error );
++        set_last_error32( ERROR_NOACCESS );
++        return FALSE;
++    }
++    if (size && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( size ), sizeof(owned_size),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ, &owned_size ))
++    {
++        error = RtlGetLastWin32Error();
++        TRACE( "PM167_ULW event=%#lx reason=%#lx\n", 2ul, 3ul );
++        RtlSetLastWin32Error( error );
++        set_last_error32( ERROR_NOACCESS );
++        return FALSE;
++    }
++    if (pts_src && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( pts_src ), sizeof(owned_src),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ, &owned_src ))
++    {
++        error = RtlGetLastWin32Error();
++        TRACE( "PM167_ULW event=%#lx reason=%#lx\n", 2ul, 4ul );
++        RtlSetLastWin32Error( error );
++        set_last_error32( ERROR_NOACCESS );
++        return FALSE;
++    }
++    if (dirty && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( dirty ), sizeof(owned_dirty),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ, &owned_dirty ))
++    {
++        error = RtlGetLastWin32Error();
++        TRACE( "PM167_ULW event=%#lx reason=%#lx\n", 2ul, 5ul );
++        RtlSetLastWin32Error( error );
++        set_last_error32( ERROR_NOACCESS );
++        return FALSE;
++    }
++    ret = NtUserUpdateLayeredWindow( hwnd, hdc_dst, pts_dst ? &owned_dst : NULL,
++                                     size ? &owned_size : NULL, hdc_src, pts_src ? &owned_src : NULL,
++                                     key, blend ? &owned_blend : NULL, flags, dirty ? &owned_dirty : NULL );
++    error = RtlGetLastWin32Error();
++    TRACE( "PM167_ULW event=%#lx ret=%#lx error=%#lx\n", 3ul, (ULONG)ret, (ULONG)error );
++    RtlSetLastWin32Error( error );
++    return ret;
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserValidateRect( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     const RECT *rect = get_ptr( &args );
+ 
+     return NtUserValidateRect( hwnd, rect );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserValidateRgn( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     HRGN hrgn = get_handle( &args );
+ 
+     return NtUserValidateRgn( hwnd, hrgn );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserVkKeyScanEx( UINT *args )
+ {
+     WCHAR chr = get_ulong( &args );
+     HKL layout = get_handle( &args );
+ 
+     return NtUserVkKeyScanEx( chr, layout );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserWaitForInputIdle( UINT *args )
+ {
+     HANDLE process = get_handle( &args );
+     DWORD timeout = get_ulong( &args );
+     BOOL wow = get_ulong( &args );
+ 
+     return NtUserWaitForInputIdle( process, timeout, wow );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserWaitMessage( UINT *args )
+ {
+     return NtUserWaitMessage();
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserWindowFromDC( UINT *args )
+ {
+     HDC hdc = get_handle( &args );
+ 
+     return HandleToUlong( NtUserWindowFromDC( hdc ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserWindowFromPoint( UINT *args )
+ {
+     LONG x = get_ulong( &args );
+     LONG y = get_ulong( &args );
+ 
+     return HandleToUlong( NtUserWindowFromPoint( x, y ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserDisplayConfigGetDeviceInfo( UINT *args )
+ {
+     DISPLAYCONFIG_DEVICE_INFO_HEADER *packet = get_ptr( &args );
+ 
+     return NtUserDisplayConfigGetDeviceInfo( packet );
+ }
+
+diff --git a/dlls/wow64win/gdi.c b/dlls/wow64win/gdi.c
+--- a/dlls/wow64win/gdi.c
++++ b/dlls/wow64win/gdi.c
+@@ -1,131 +1,134 @@
+ /*
+  * WoW64 GDI functions
+  *
+  * Copyright 2021 Jacek Caban for CodeWeavers
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+  * License as published by the Free Software Foundation; either
+  * version 2.1 of the License, or (at your option) any later version.
+  *
+  * This library is distributed in the hope that it will be useful,
+  * but WITHOUT ANY WARRANTY; without even the implied warranty of
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  * Lesser General Public License for more details.
+  *
+  * You should have received a copy of the GNU Lesser General Public
+  * License along with this library; if not, write to the Free Software
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+ #include <stdarg.h>
+ #include <limits.h>
+ 
+ #include "ntstatus.h"
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winternl.h"
+ #include "ntgdi.h"
+ #include "ddk/d3dkmthk.h"
+ #include "wow64win_private.h"
++#include "wine/debug.h"
+ #include "wine/protonmac_shadow_address_v1.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wow);
+ 
+ typedef struct
+ {
+     INT   bmType;
+     INT   bmWidth;
+     INT   bmHeight;
+     INT   bmWidthBytes;
+     WORD  bmPlanes;
+     WORD  bmBitsPixel;
+     ULONG bmBits;
+ } BITMAP32;
+ 
+ typedef struct
+ {
+     BITMAP32          dsBm;
+     BITMAPINFOHEADER  dsBmih;
+     DWORD             dsBitfields[3];
+     ULONG             dshSection;
+     DWORD             dsOffset;
+ } DIBSECTION32;
+ 
+ typedef struct
+ {
+     UINT          otmSize;
+     TEXTMETRICW   otmTextMetrics;
+     BYTE          otmFiller;
+     PANOSE        otmPanoseNumber;
+     UINT          otmfsSelection;
+     UINT          otmfsType;
+     INT           otmsCharSlopeRise;
+     INT           otmsCharSlopeRun;
+     INT           otmItalicAngle;
+     UINT          otmEMSquare;
+     INT           otmAscent;
+     INT           otmDescent;
+     UINT          otmLineGap;
+     UINT          otmsCapEmHeight;
+     UINT          otmsXHeight;
+     RECT          otmrcFontBox;
+     INT           otmMacAscent;
+     INT           otmMacDescent;
+     UINT          otmMacLineGap;
+     UINT          otmusMinimumPPEM;
+     POINT         otmptSubscriptSize;
+     POINT         otmptSubscriptOffset;
+     POINT         otmptSuperscriptSize;
+     POINT         otmptSuperscriptOffset;
+     UINT          otmsStrikeoutSize;
+     INT           otmsStrikeoutPosition;
+     INT           otmsUnderscoreSize;
+     INT           otmsUnderscorePosition;
+     ULONG         otmpFamilyName;
+     ULONG         otmpFaceName;
+     ULONG         otmpStyleName;
+     ULONG         otmpFullName;
+ } OUTLINETEXTMETRIC32;
+ 
+ 
+ static DWORD gdi_handle_type( HGDIOBJ obj )
+ {
+     unsigned int handle = HandleToUlong( obj );
+     return handle & NTGDI_HANDLE_TYPE_MASK;
+ }
+ 
+ /* NtGdiExtGetObjectW is an output-only service.  C7 guest pointers must be
+  * translated before native win32u can write them; preserve the native low
+  * pointer sentinel without ever forwarding a guest address. */
+ static BOOL translate_gdi_output( ULONG guest_address, INT count, void **output,
+                                   ULONG_PTR *aperture_base )
+ {
+     NTSTATUS status;
+ 
+     *output = NULL;
+     *aperture_base = 0;
+     if (count <= 0) return FALSE;
+     if (guest_address < 0x10000)
+     {
+         set_last_error32( ERROR_NOACCESS );
+         return FALSE;
+     }
+     if ((status = ProtonMacWow64TranslateGuestPointerV1( guest_address, count,
+             PROTONMAC_WOW64_GUEST_ACCESS_WRITE, output )))
+     {
+         set_last_error32( ERROR_NOACCESS );
+         return FALSE;
+     }
+     if ((ULONG_PTR)*output > UINT32_MAX)
+     {
+         *aperture_base = (ULONG_PTR)*output - guest_address;
+         if (*aperture_base < PM_SHADOW_IDENTITY_FLOOR_V1 ||
+             *aperture_base > ~(ULONG_PTR)0 - PM_SHADOW_IDENTITY_FLOOR_V1)
+         {
+             set_last_error32( ERROR_NOACCESS );
+             return FALSE;
+         }
+     }
+     return TRUE;
+ }
+ 
+ static BOOL get_bitmap_bits32( const void *bits, ULONG_PTR aperture_base, ULONG *bits32 )
+@@ -381,248 +384,291 @@
+ NTSTATUS WINAPI wow64_NtGdiComputeXformCoefficients( UINT *args )
+ {
+     HDC hdc = get_handle( &args );
+ 
+     return NtGdiComputeXformCoefficients( hdc );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreateBitmap( UINT *args )
+ {
+     INT width = get_ulong( &args );
+     INT height = get_ulong( &args );
+     UINT planes = get_ulong( &args );
+     UINT bpp = get_ulong( &args );
+     const void *bits = get_ptr( &args );
+ 
+     ULONGLONG abs_width, abs_height, stride, size;
+     UINT native_bpp;
+     BYTE *owned;
+ 
+     if (!bits) return HandleToUlong( NtGdiCreateBitmap( width, height, planes, bpp, NULL ));
+     /* Match native bitmap input layout, including WORD-aligned rows and
+      * native rounding of noncanonical bit depths. Never pass logical bits
+      * through CreateBitmap's internal SetBitmapBits call. */
+     if (!width || !height || width > 0x7ffffff || height > 0x7ffffff || planes != 1 || bpp > 32)
+         return HandleToUlong( NtGdiCreateBitmap( width, height, planes, bpp, NULL ));
+     abs_width = width < 0 ? -(LONGLONG)width : width;
+     abs_height = height < 0 ? -(LONGLONG)height : height;
+     if (abs_width > 0x7ffffff || abs_height > 0x7ffffff) goto invalid;
+     native_bpp = bpp == 1 ? 1 : bpp <= 4 ? 4 : bpp <= 8 ? 8 :
+                  bpp <= 16 ? 16 : bpp <= 24 ? 24 : 32;
+     stride = ((abs_width * native_bpp + 15) >> 3) & ~1ull;
+     size = stride * abs_height;
+     /* Native initialization passes its byte count through a signed LONG. */
+     if (!size || size > INT_MAX) goto invalid;
+     if (!(owned = Wow64AllocateTemp( size )))
+     {
+         set_last_error32( ERROR_NOT_ENOUGH_MEMORY );
+         return 0;
+     }
+     if (ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( bits ), size,
+             PROTONMAC_WOW64_GUEST_ACCESS_READ, owned ))
+     {
+         set_last_error32( ERROR_NOACCESS );
+         return 0;
+     }
+     return HandleToUlong( NtGdiCreateBitmap( width, height, planes, bpp, owned ));
+ invalid:
+     set_last_error32( ERROR_INVALID_PARAMETER );
+     return 0;
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreateClientObj( UINT *args )
+ {
+     ULONG type = get_ulong( &args );
+ 
+     return HandleToUlong( NtGdiCreateClientObj( type ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreateCompatibleBitmap( UINT *args )
+ {
+     HDC hdc = get_handle( &args );
+     INT width = get_ulong( &args );
+     INT height = get_ulong( &args );
+ 
+     return HandleToUlong( NtGdiCreateCompatibleBitmap( hdc, width, height ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreateCompatibleDC( UINT *args )
+ {
+     HDC hdc = get_handle( &args );
+ 
+     return HandleToUlong( NtGdiCreateCompatibleDC( hdc ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreateDIBBrush( UINT *args )
+ {
+     const void *data = get_ptr( &args );
+     UINT coloruse = get_ulong( &args );
+     UINT size = get_ulong( &args );
+     BOOL is_8x8 = get_ulong( &args );
+     BOOL pen = get_ulong( &args );
+     const void *client = get_ptr( &args );
+ 
+     return HandleToUlong( NtGdiCreateDIBBrush( data, coloruse, size, is_8x8, pen, client ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreateDIBSection( UINT *args )
+ {
+     HDC hdc = get_handle( &args );
+     HANDLE section = get_handle( &args );
+     DWORD offset = get_ulong( &args );
+     ULONG bmi_address = get_ulong( &args );
+     UINT usage = get_ulong( &args );
+     UINT header_size = get_ulong( &args );
+     ULONG flags = get_ulong( &args );
+     ULONG_PTR color_space = get_ulong( &args );
+     ULONG bits_address = get_ulong( &args );
+     const BITMAPINFO *bmi;
+     void *bits = NULL, *bits_output = NULL;
+     ULONG_PTR aperture_base = 0;
+-    DWORD error;
++    DWORD error, native_error;
+     HBITMAP ret;
+ 
++    native_error = RtlGetLastWin32Error();
++    TRACE( "PM167_CDIBS stage=%#lx hdc=%#lx section=%#lx offset=%#lx bmi=%#lx usage=%#lx header_size=%#lx flags=%#lx color_space=%#lx bits_output=%#lx\n",
++           0ul, (ULONG)(ULONG_PTR)hdc, (ULONG)(ULONG_PTR)section, (ULONG)offset,
++           bmi_address, (ULONG)usage, (ULONG)header_size, flags, (ULONG)color_space, bits_address );
++    RtlSetLastWin32Error( native_error );
++
+     if (bits_address)
+     {
+         if (!translate_gdi_output( bits_address, sizeof(ULONG), &bits_output, &aperture_base ))
++        {
++            native_error = RtlGetLastWin32Error();
++            TRACE( "PM167_CDIBS stage=%#lx native_error=%#lx\n", 1ul, native_error );
++            RtlSetLastWin32Error( native_error );
+             return 0;
++        }
+         *(ULONG *)bits_output = 0;
+     }
+     if (!translate_dib_info( bmi_address, usage, &bmi, &error ))
+     {
++        native_error = RtlGetLastWin32Error();
++        TRACE( "PM167_CDIBS stage=%#lx native_error=%#lx guest_error=%#lx\n",
++               2ul, native_error, error );
++        RtlSetLastWin32Error( native_error );
+         set_last_error32( error );
+         return 0;
+     }
+ 
+     ret = NtGdiCreateDIBSection( hdc, section, offset, bmi, usage, header_size, flags, color_space,
+                                  bits_address ? &bits : NULL );
++    native_error = RtlGetLastWin32Error();
++    TRACE( "PM167_CDIBS stage=%#lx bitmap=%#lx bits=%#llx aperture=%#llx native_error=%#lx\n",
++           3ul, (ULONG)(ULONG_PTR)ret, (unsigned long long)(ULONG_PTR)bits,
++           (unsigned long long)aperture_base, native_error );
++    RtlSetLastWin32Error( native_error );
+     if (ret && bits_address)
+     {
+         ULONG logical_bits;
+ 
+         if (!bits || !get_bitmap_bits32( bits, aperture_base, &logical_bits ))
+         {
+             NtGdiDeleteObjectApp( ret );
++            native_error = RtlGetLastWin32Error();
++            TRACE( "PM167_CDIBS stage=%#lx bits=%#llx aperture=%#llx native_error=%#lx\n",
++                   4ul, (unsigned long long)(ULONG_PTR)bits,
++                   (unsigned long long)aperture_base, native_error );
++            RtlSetLastWin32Error( native_error );
+             set_last_error32( ERROR_NOACCESS );
+             return 0;
+         }
+         *(ULONG *)bits_output = logical_bits;
+     }
++    native_error = RtlGetLastWin32Error();
++    TRACE( "PM167_CDIBS stage=%#lx bitmap=%#lx bits=%#llx aperture=%#llx native_error=%#lx\n",
++           5ul, (ULONG)(ULONG_PTR)ret, (unsigned long long)(ULONG_PTR)bits,
++           (unsigned long long)aperture_base, native_error );
++    RtlSetLastWin32Error( native_error );
+     return HandleToUlong( ret );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreateDIBitmapInternal( UINT *args )
+ {
+     HDC hdc = get_handle( &args );
+     INT width = get_ulong( &args );
+     INT height = get_ulong( &args );
+     DWORD init = get_ulong( &args );
+     const void *bits = get_ptr( &args );
+     const BITMAPINFO *data = get_ptr( &args );
+     UINT coloruse = get_ulong( &args );
+     UINT max_info = get_ulong( &args );
+     UINT max_bits = get_ulong( &args );
+     ULONG flags = get_ulong( &args );
+     HANDLE xform = get_handle( &args );
+ 
+-    HBITMAP ret = NtGdiCreateDIBitmapInternal( hdc, width, height, init, bits, data,
+-                                               coloruse, max_info, max_bits, flags, xform );
++    HBITMAP ret;
++    DWORD error;
++
++    error = RtlGetLastWin32Error();
++    TRACE( "PM167_CDIB event=%#lx hdc=%#lx width=%#lx height=%#lx init=%#lx bits=%#lx data=%#lx coloruse=%#lx max_info=%#lx max_bits=%#lx flags=%#lx xform=%#lx\n",
++           1ul, (ULONG)(ULONG_PTR)hdc, (ULONG)width, (ULONG)height, (ULONG)init,
++           (ULONG)(ULONG_PTR)bits, (ULONG)(ULONG_PTR)data, (ULONG)coloruse, (ULONG)max_info,
++           (ULONG)max_bits, (ULONG)flags, (ULONG)(ULONG_PTR)xform );
++    RtlSetLastWin32Error( error );
++    ret = NtGdiCreateDIBitmapInternal( hdc, width, height, init, bits, data,
++                                       coloruse, max_info, max_bits, flags, xform );
++    error = RtlGetLastWin32Error();
++    TRACE( "PM167_CDIB event=%#lx bitmap=%#lx error=%#lx\n",
++           2ul, (ULONG)(ULONG_PTR)ret, (ULONG)error );
++    RtlSetLastWin32Error( error );
+     return HandleToUlong( ret );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreateEllipticRgn( UINT *args )
+ {
+     INT left = get_ulong( &args );
+     INT top = get_ulong( &args );
+     INT right = get_ulong( &args );
+     INT bottom = get_ulong( &args );
+ 
+     return HandleToUlong( NtGdiCreateEllipticRgn( left, top, right, bottom ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreateHalftonePalette( UINT *args )
+ {
+     HDC hdc = get_handle( &args );
+ 
+     return HandleToUlong( NtGdiCreateHalftonePalette( hdc ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreateHatchBrushInternal( UINT *args )
+ {
+     INT style = get_ulong( &args );
+     COLORREF color = get_ulong( &args );
+     BOOL pen = get_ulong( &args );
+ 
+     return HandleToULong( NtGdiCreateHatchBrushInternal( style, color, pen ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreateMetafileDC( UINT *args )
+ {
+     HDC hdc = get_handle( &args );
+ 
+     return HandleToUlong( NtGdiCreateMetafileDC( hdc ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreatePaletteInternal( UINT *args )
+ {
+     const LOGPALETTE *palette = get_ptr( &args );
+     UINT count = get_ulong( &args );
+ 
+     return HandleToUlong( NtGdiCreatePaletteInternal( palette, count ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreatePatternBrushInternal( UINT *args )
+ {
+     HBITMAP hbitmap = get_handle( &args );
+     BOOL pen = get_ulong( &args );
+     BOOL is_8x8 = get_ulong( &args );
+ 
+     return HandleToUlong( NtGdiCreatePatternBrushInternal( hbitmap, pen, is_8x8 ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreatePen( UINT *args )
+ {
+     INT style = get_ulong( &args );
+     INT width = get_ulong( &args );
+     COLORREF color = get_ulong( &args );
+     HBRUSH brush = get_handle( &args );
+ 
+     return HandleToUlong( NtGdiCreatePen( style, width, color, brush ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreateRectRgn( UINT *args )
+ {
+     INT left = get_ulong( &args );
+     INT top = get_ulong( &args );
+     INT right = get_ulong( &args );
+     INT bottom = get_ulong( &args );
+ 
+     return HandleToUlong( NtGdiCreateRectRgn( left, top, right, bottom ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreateRoundRectRgn( UINT *args )
+ {
+     INT left = get_ulong( &args );
+     INT top = get_ulong( &args );
+     INT right = get_ulong( &args );
+     INT bottom = get_ulong( &args );
+     INT ellipse_width = get_ulong( &args );
+     INT ellipse_height = get_ulong( &args );
+ 
+     return HandleToUlong( NtGdiCreateRoundRectRgn( left, top, right, bottom,
+                                                    ellipse_width, ellipse_height ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiCreateSolidBrush( UINT *args )
+ {
+     COLORREF color = get_ulong( &args );
+     HBRUSH brush = get_handle( &args );
+ 
+     return HandleToUlong( NtGdiCreateSolidBrush( color, brush ));
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiDdDDIAcquireKeyedMutex( UINT *args )
+ {
+     struct
+     {
+         D3DKMT_HANDLE hKeyedMutex;
+         UINT64 Key;

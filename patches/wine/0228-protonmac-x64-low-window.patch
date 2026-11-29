@@ -1,0 +1,317 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: opt-in x64 low window (PROTONMAC_X64_LOW_WINDOW_V1)
+
+  macOS gives every arm64 process a 4 GiB __PAGEZERO, so an x64 (ARM64EC)
+  guest can never own memory below 4 GiB.  Dota 2 (570) asks for memory
+  below 2 GiB (tier0 probe ladder with ZeroBits 1, then vscript.dll's Lua
+  arena allocator, which checks "result <= 0x80000000 - size" itself) and
+  crashes when it is refused.
+
+  With PROTONMAC_X64_LOW_WINDOW_V1=1 (set per game by GameRecipe
+  lowMemoryMode), an x64 process serves requests whose ceiling is below
+  4 GiB (ZeroBits 1..31, HighestEndingAddress, or a fixed low base) from
+  guest addresses [64 KiB, 4 GiB), backed at the existing shadow aperture
+  (host = aperture + guest) through the WoW64 private shadow views, minus
+  the WoW64 logical table and mutation epoch, which x64 has no reader for.
+  FEX 0200 rebases x64 accesses; native code that dereferences a low
+  address is completed by the Wine 0219 SIGSEGV emulator (here extended
+  with LDAR/STLR/LDAPR/LDAPUR/STLUR); NtReadFile/NtWriteFile translate a
+  low buffer; faults inside the alias report the guest address; and the
+  Steam child-launch broker admits the variable.  Without the variable
+  nothing changes.
+
+  Reproducer: Support/Repro/core0233/lowmemmode (lowwin.exe T1-T12).
+  Triage: docs/triage/core0233/lowmemmode.md.
+
+--- a/dlls/kernelbase/protonmac_child_launch_policy.c
++++ b/dlls/kernelbase/protonmac_child_launch_policy.c
+@@ -630,7 +630,9 @@
+ {
+     static const WCHAR *allowed[] = {
+         L"PROTONMAC_BACKEND", L"CX_GRAPHICS_BACKEND", L"WINEDXMT", L"WINEDXVK",
+-        L"WINED3DMETAL", L"WINEDLLOVERRIDES", L"FEX_MULTIBLOCK"
++        L"WINED3DMETAL", L"WINEDLLOVERRIDES", L"FEX_MULTIBLOCK",
++        /* ProtonMac (Wine 0280): GameRecipe lowMemoryMode, one x64 child only. */
++        L"PROTONMAC_X64_LOW_WINDOW_V1"
+     };
+     unsigned int i;
+     for (i = 0; i < ARRAY_SIZE(allowed); i++) if (path_equal( name, allowed[i] )) return TRUE;
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -6094,6 +6094,12 @@
+            handle, event, apc, apc_user, io, buffer, length, offset, key );
+ 
+     if (!io) return STATUS_ACCESS_VIOLATION;
++    /* ProtonMac (Wine 0280): an x64 low-window buffer is read into at its
++     * aperture alias; the kernel cannot see guest addresses below 4 GiB. */
++    {
++        void *host = virtual_protonmac_x64_low_host_ptr( buffer, length, TRUE );
++        if (host) buffer = host;
++    }
+ 
+     status = server_get_unix_fd( handle, FILE_READ_DATA, &unix_handle, &needs_close, &type, &options );
+     if (status && status != STATUS_BAD_DEVICE_TYPE) return status;
+@@ -6385,6 +6391,11 @@
+            handle, event, apc, apc_user, io, buffer, length, offset, key );
+ 
+     if (!io) return STATUS_ACCESS_VIOLATION;
++    /* ProtonMac (Wine 0280): see NtReadFile. */
++    {
++        const void *host = virtual_protonmac_x64_low_host_ptr( buffer, length, FALSE );
++        if (host) buffer = host;
++    }
+ 
+     status = server_get_unix_fd( handle, FILE_WRITE_DATA, &unix_handle, &needs_close, &type, &options );
+     if (status == STATUS_ACCESS_DENIED)
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1308,8 +1308,17 @@
+     char *host;
+     LONG i, n;
+ 
+-    if ((insn & 0x3a000000) == 0x28000000) /* load/store pair */
++    if ((insn & 0x3ffffc00) == 0x38bfc000) /* LDAPR (ProtonMac Wine 0280) */
+     {
++        unsigned int size = insn >> 30;
++        bytes = 1u << size;
++        load = TRUE;
++        to32 = size < 3;
++        ea = base;
++        __atomic_thread_fence( __ATOMIC_SEQ_CST );
++    }
++    else if ((insn & 0x3a000000) == 0x28000000) /* load/store pair */
++    {
+         unsigned int opc = insn >> 30, idx = (insn >> 23) & 3;
+         INT64 imm7 = (INT64)((INT32)(((insn >> 15) & 0x7f) << 25) >> 25);
+         load = (insn >> 22) & 1;
+@@ -1369,6 +1378,31 @@
+         }
+         else return FALSE; /* atomics and others */
+     }
++    /* ProtonMac (Wine 0280): acquire/release and RCpc single-register forms,
++     * which FEX's TSO lowering and native atomics-free code emit.  They are
++     * completed as plain accesses between full barriers. */
++    else if ((insn & 0x3fa00000) == 0x08800000) /* LDAR/STLR/LDLAR/STLLR */
++    {
++        unsigned int size = insn >> 30;
++        if (simd) return FALSE;
++        bytes = 1u << size;
++        load = (insn >> 22) & 1;
++        to32 = load && size < 3;
++        ea = base;
++        __atomic_thread_fence( __ATOMIC_SEQ_CST );
++    }
++    else if ((insn & 0x3f200c00) == 0x19000000) /* STLUR/LDAPUR/LDAPURS */
++    {
++        unsigned int size = insn >> 30, opc = (insn >> 22) & 3;
++        INT64 imm9 = (INT64)((INT32)(((insn >> 12) & 0x1ff) << 23) >> 23);
++        bytes = 1u << size;
++        if (opc == 0) load = FALSE;
++        else if (opc == 1) { load = TRUE; to32 = size < 3; }
++        else if (size == 3 || (opc == 3 && size == 2)) return FALSE;
++        else { load = TRUE; sign = TRUE; to32 = (opc == 3); }
++        ea = base + imm9;
++        __atomic_thread_fence( __ATOMIC_SEQ_CST );
++    }
+     else return FALSE;
+ 
+     if (fault < ea || fault >= ea + bytes * (pair ? 2 : 1)) return FALSE;
+@@ -1437,7 +1471,8 @@
+         rec.ExceptionInformation[0] = EXCEPTION_READ_FAULT;
+         break;
+     }
+-    rec.ExceptionInformation[1] = (ULONG_PTR)siginfo->si_addr;
++    /* ProtonMac (Wine 0280): report x64 low-window faults at the guest address. */
++    rec.ExceptionInformation[1] = virtual_protonmac_x64_low_fault_address( (ULONG_PTR)siginfo->si_addr );
+     rec.NumberParameters = 2;
+ 
+     if (!virtual_handle_fault( data, &rec, (void *)SP_sig(sigcontext) )) return;
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -294,6 +294,8 @@
+ extern ULONG_PTR virtual_protonmac_get_wow64_image_guest_base( const void *host_base );
+ extern const void *virtual_protonmac_wow64_host_ptr( ULONG guest, size_t size );
+ extern void *virtual_protonmac_low_access_alias( ULONG_PTR addr, SIZE_T size, BOOL write );
++extern void *virtual_protonmac_x64_low_host_ptr( const void *ptr, SIZE_T size, BOOL write );
++extern ULONG_PTR virtual_protonmac_x64_low_fault_address( ULONG_PTR host );
+ extern unixlib_entry_t virtual_protonmac_generic_unixlib_entry( unixlib_handle_t handle, unsigned int code );
+ extern const struct __wine_debug_channel *dbg_published_options( unsigned int *count );
+ extern NTSTATUS virtual_protonmac_query_wow64_image_catalog_map(
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -305,6 +305,9 @@
+ #define PROTONMAC_SHADOW_APERTURE_HINT UINT64_C(0x0000010000000000)
+ 
+ static BOOL protonmac_shadow_enabled;
++/* ProtonMac (Wine 0280): opt-in x64 low window.  See protonmac_x64_low_window(). */
++#define PROTONMAC_X64_LOW_WINDOW_ENV "PROTONMAC_X64_LOW_WINDOW_V1"
++static BOOL protonmac_x64_low_window_requested;
+ static BOOL protonmac_fixed_identity_image_enabled;
+ static BOOL protonmac_pe_shared_subpage_private_enabled;
+ static BOOL protonmac_shadow_published;
+@@ -1066,6 +1069,21 @@
+     assert( logical_address >= view->base );
+     assert( (const char *)logical_address <= (const char *)view->base + view->size );
+     return (char *)view->host_base + ((const char *)logical_address - (const char *)view->base);
++}
++
++/* ProtonMac (Wine 0280): the opt-in x64 low window.  A 64-bit (ARM64EC)
++ * process started with PROTONMAC_X64_LOW_WINDOW_V1=1 may own guest memory in
++ * [64 KiB, 4 GiB), which macOS reserves as __PAGEZERO.  It is backed at the
++ * shadow aperture exactly like WoW64 memory (host = aperture + guest), and
++ * uses the same private shadow views, but there is no x32 logical table or
++ * mutation epoch: the ARM64EC FEX JIT (FEX 0200) rebases every x64 access
++ * whose effective address is below 4 GiB, native code that dereferences such
++ * an address is completed by the SIGSEGV emulator (Wine 0219), and the Unix
++ * read/write paths translate their buffers.  Every other process, and every
++ * process without the variable, is unaffected. */
++static inline BOOL protonmac_x64_low_window(void)
++{
++    return protonmac_x64_low_window_requested && protonmac_shadow_enabled && is_arm64ec();
+ }
+ 
+ /* Resolve either tree-visible logical addresses or their fixed linear host
+@@ -2805,6 +2823,17 @@
+                  PROTONMAC_PE_SHARED_SUBPAGE_PRIVATE_ENV );
+         else protonmac_pe_shared_subpage_private_enabled = TRUE;
+     }
++    {
++        const char *low_window = getenv( PROTONMAC_X64_LOW_WINDOW_ENV );
++
++        if (low_window)
++        {
++            if (strcmp( low_window, "1" ))
++                ERR( "%s must be exactly 1; the x64 low window remains disabled\n",
++                     PROTONMAC_X64_LOW_WINDOW_ENV );
++            else protonmac_x64_low_window_requested = TRUE;
++        }
++    }
+ #else
+     (void)aperture;
+     (void)limit;
+@@ -3912,6 +3941,47 @@
+ }
+ 
+ /***********************************************************************
++ *           virtual_protonmac_x64_low_host_ptr
++ *
++ * ProtonMac (Wine 0280): the aperture alias of an x64 low-window range, or
++ * NULL when the process has no low window, the range is not entirely below
++ * 4 GiB, or a page lacks the needed access (committed; READ, or WRITE without
++ * guard/write-watch).  Lock-free: it reads only the page protection bytes,
++ * so the SIGSEGV emulator may call it.  A NULL answer makes the caller fall
++ * back to its ordinary (faulting) path.
++ */
++static BYTE get_page_vprot( const void *addr );
++void *virtual_protonmac_x64_low_host_ptr( const void *ptr, SIZE_T size, BOOL write )
++{
++    ULONG_PTR addr = (ULONG_PTR)ptr, page;
++
++    if (!protonmac_x64_low_window() || !size || addr < 0x10000 ||
++        addr >= PM_SHADOW_IDENTITY_FLOOR_V1 || size > PM_SHADOW_IDENTITY_FLOOR_V1 - addr)
++        return NULL;
++    for (page = addr & ~page_mask; page < addr + size; page += page_size)
++    {
++        BYTE vprot = get_page_vprot( (void *)page );
++
++        if (!(vprot & VPROT_COMMITTED) || (vprot & VPROT_GUARD)) return NULL;
++        if (write ? !(vprot & (VPROT_WRITE | VPROT_WRITECOPY)) || (vprot & VPROT_WRITEWATCH)
++                  : !(vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY)))
++            return NULL;
++    }
++    return (void *)protonmac_shadow_host_address( addr );
++}
++
++/* ProtonMac (Wine 0280): the guest address of a fault inside the x64 low
++ * window's aperture alias (a JIT-rebased access to an unmapped or protected
++ * low page), so exceptions report the address the x64 code used. */
++ULONG_PTR virtual_protonmac_x64_low_fault_address( ULONG_PTR host )
++{
++    if (!protonmac_x64_low_window() || host < protonmac_shadow_aperture_base ||
++        host - protonmac_shadow_aperture_base >= PM_SHADOW_IDENTITY_FLOOR_V1)
++        return host;
++    return host - protonmac_shadow_aperture_base;
++}
++
++/***********************************************************************
+  *           virtual_protonmac_low_access_alias
+  *
+  * ProtonMac (Wine 0219): the host alias of a 32-bit guest range that native
+@@ -3929,6 +3999,8 @@
+         PM_SHADOW_LOGICAL_WRITE_WATCH_V1 | PM_SHADOW_LOGICAL_SMC_WRITE_TRAP_V1) : 0);
+     ULONG_PTR page;
+ 
++    if (protonmac_x64_low_window())
++        return virtual_protonmac_x64_low_host_ptr( (void *)addr, size, write );
+     if (!protonmac_shadow_enabled || !is_wow64() || !size || addr < 0x10000 ||
+         addr >= PM_SHADOW_IDENTITY_FLOOR_V1 || size > PM_SHADOW_IDENTITY_FLOOR_V1 - addr)
+         return NULL;
+@@ -9937,7 +10009,7 @@
+     struct file_view *view = protonmac_resolve_view_range_locked( &base, size );
+ 
+     if (!view) return FALSE;
+-    if (protonmac_is_shadow_view( view ))
++    if (protonmac_is_shadow_view( view ) && !protonmac_x64_low_window())
+         return protonmac_wow64_mirror_vprot_update_locked(
+             view, base, size, set, clear, MPROTECT_TARGET_BITS );
+     if (mprotect_range_transaction( view, base, size, set, clear,
+@@ -9968,7 +10040,7 @@
+         }
+     }
+     if (!changed) return TRUE;
+-    if (protonmac_is_shadow_view( view ))
++    if (protonmac_is_shadow_view( view ) && !protonmac_x64_low_window())
+         return protonmac_wow64_mirror_vprot_update_locked(
+             view, base, size, 0, 0, MPROTECT_TARGET_EXEC_WRITE );
+     if (mprotect_range_transaction( view, base, size, 0, 0,
+@@ -10589,7 +10661,7 @@
+     void *host_base;
+     NTSTATUS status;
+ 
+-    if (!protonmac_wow64_shadow_catalog_ready_locked())
++    if (!protonmac_x64_low_window() && !protonmac_wow64_shadow_catalog_ready_locked())
+         return STATUS_INVALID_DEVICE_STATE;
+     if (!align_mask) align_mask = granularity_mask;
+     if (align_mask < granularity_mask || (align_mask & (align_mask + 1)))
+@@ -14782,6 +14854,23 @@
+         shadow_request = (base &&
+                           (ULONG_PTR)base < PM_SHADOW_IDENTITY_FLOOR_V1) ||
+                          (!base && shadow_update_owned);
++        /* ProtonMac (Wine 0280): in the x64 low window a base-null request is
++         * low only when its own ceiling is below 4 GiB (ZeroBits 1..31 or
++         * HighestEndingAddress); everything else keeps high placement.  No
++         * WoW64 mutation epoch exists, so the process owns its shadow views. */
++        if (protonmac_x64_low_window())
++        {
++            if (!base && limit_high && limit_high < PM_SHADOW_IDENTITY_FLOOR_V1)
++            {
++                static int named;
++
++                shadow_request = TRUE;
++                if (!__atomic_exchange_n( &named, 1, __ATOMIC_RELAXED ))
++                    ERR( "x64 low window: serving low-memory requests at the aperture (first: ceiling %p, size %p)\n",
++                         (void *)limit_high, (void *)size );
++            }
++            shadow_update_owned = TRUE;
++        }
+         wow_limit = get_wow_user_space_limit();
+         shadow_limit_high = limit_high ? limit_high :
+             (wow_limit ? wow_limit - 1 : PM_SHADOW_IDENTITY_FLOOR_V1 - 1);
+@@ -15244,7 +15333,7 @@
+     }
+     else if (!(view = find_view( base, 0 ))) status = STATUS_MEMORY_NOT_ALLOCATED;
+     else if (!is_view_valloc( view )) status = STATUS_INVALID_PARAMETER;
+-    else if (protonmac_is_shadow_view( view ) &&
++    else if (protonmac_is_shadow_view( view ) && !protonmac_x64_low_window() &&
+              !protonmac_wow64_mutable_update_owned_locked())
+         status = STATUS_INVALID_DEVICE_STATE;
+     else if (!size && base != view->base) status = STATUS_FREE_VM_NOT_AT_BASE;
+@@ -15398,7 +15487,7 @@
+     {
+         /* Only the private loader scope may mutate this unpublished image.
+            Ordinary NtProtect calls cannot observe or extend the RW+NX window. */
+-        if (protonmac_is_shadow_view( view ) &&
++        if (protonmac_is_shadow_view( view ) && !protonmac_x64_low_window() &&
+             !protonmac_wow64_mutable_update_owned_locked())
+             status = STATUS_INVALID_DEVICE_STATE;
+         else if (view->relocation_scope)

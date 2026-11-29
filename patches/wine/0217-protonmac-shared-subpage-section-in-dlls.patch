@@ -1,0 +1,43 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: copy sub-host-page shared sections of x64 DLLs too
+
+  A writable IMAGE_SCN_MEM_SHARED section is mapped MAP_SHARED from the
+  server's shared file.  On the 16 KiB-page Darwin host a section that
+  starts or ends inside a host page cannot be mapped that way:
+  map_file_into_view() logs "unaligned shared mapping ... not supported",
+  map_image_into_view() fails, and the DLL load returns c000007b.  An exe
+  that imports such a DLL dies in loader_init with c0000135.
+
+  Aniimo (4126040) imports NetEase's NEP2.dll, whose 4 KiB "Shared"
+  section (flags d0000040) sits at RVA 0x9f3000, 0x3000 into a host page.
+  Aniimo.exe -force-d3d11 exits c0000135 about 3 s after start.
+
+  The PROTONMAC_PE_SHARED_SUBPAGE_PRIVATE_V1 fallback (set in every Steam
+  game child) already copies such a section's file bytes into the image
+  view as process-private memory, but only for the main exe.  Apply it to
+  every x64 image, DLLs included, on ordinary (identity-backed) views.
+
+  Known limit, unchanged from the main-exe fallback: the section is
+  process-private, so writes are not shared with other processes that map
+  the same image.  Before this change the image did not load at all.
+
+  Reproducer: Support/Repro/core0229/av2/shrtest.exe
+  (fails=7 -> fails=0 on a scratch core0229 runtime).
+
+---
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -11367,8 +11367,11 @@
+            host_page_size == PM_SHADOW_HOST_SLOT_SIZE_V1 &&
+            page_size == PM_SHADOW_GUEST_PAGE_SIZE_V1 && host_page_size > page_size && size &&
+            image_info->machine == IMAGE_FILE_MACHINE_AMD64 &&
+-           !(image_info->image_charact & IMAGE_FILE_DLL) &&
+-           main_image_info.Machine == 0 &&
++           /* Any x64 image, DLLs included: NetEase's NEP2.dll (Aniimo) carries a 4 KiB
++            * "Shared" section inside a 16 KiB host page, and without this fallback the
++            * DLL fails with c000007b.  The copy writes through view->base, so shadow
++            * views (host alias elsewhere) stay on the normal path. */
++           !protonmac_is_shadow_view( view ) &&
+            (section->Characteristics & (IMAGE_SCN_MEM_SHARED | IMAGE_SCN_MEM_WRITE)) ==
+            (IMAGE_SCN_MEM_SHARED | IMAGE_SCN_MEM_WRITE) &&
+            (host_addr != map_addr || host_size != map_size || ((UINT64)offset & host_page_mask));

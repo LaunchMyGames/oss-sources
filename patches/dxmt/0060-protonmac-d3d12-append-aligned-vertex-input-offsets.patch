@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac contributors <noreply@users.noreply.github.com>
+Subject: [PATCH] d3d12: align appended vertex input offsets
+
+D3D12_APPEND_ALIGNED_ELEMENT advances from the previous element in the same
+input slot using the normal format alignment.  The DXIL input-layout path
+previously used the raw cursor, so a 1- or 2-byte element could place a later
+4-byte value at an unaligned byte offset.  Match the D3D12 alignment rule for
+supported nonzero format sizes while retaining the established fallback for a
+format query that reports zero bytes.
+
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -891,12 +891,14 @@
+       e.semantic_index = d.SemanticIndex;
+       e.dxgi_format = d.Format;
+       e.table_index = __builtin_popcount(slot_mask & ((1u << d.InputSlot) - 1));
+-      e.offset = d.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT ? slot_offset[d.InputSlot] : d.AlignedByteOffset;
+       e.per_instance = d.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
+       e.step_rate = d.InstanceDataStepRate;
+       MTL_DXGI_FORMAT_DESC format_desc;
+       uint32_t size = SUCCEEDED(MTLQueryDXGIFormat(device_->GetMTLDevice(), d.Format, format_desc))
+                           ? format_desc.BytesPerTexel : 4;
++      e.offset = d.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT
++                     ? (size ? align(slot_offset[d.InputSlot], std::min(4u, size)) : slot_offset[d.InputSlot])
++                     : d.AlignedByteOffset;
+       slot_offset[d.InputSlot] = e.offset + size;
+     }
+     if (pDesc->PS.pShaderBytecode && !IsDXILBytecode(pDesc->PS)) {

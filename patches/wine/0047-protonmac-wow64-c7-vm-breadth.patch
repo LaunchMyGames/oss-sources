@@ -1,0 +1,52 @@
+diff --git a/dlls/ntdll/tests/virtual.c b/dlls/ntdll/tests/virtual.c
+--- a/dlls/ntdll/tests/virtual.c
++++ b/dlls/ntdll/tests/virtual.c
+@@ -333,6 +333,22 @@
+     size = 0;
+     status = NtFreeVirtualMemory(NtCurrentProcess(), &addr1, &size, MEM_RELEASE);
+     ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
++
++    memset( ext, 0, sizeof(ext) );
++    ext[0].Type = MemExtendedParameterAttributeFlags;
++    ext[0].ULong = MEM_EXTENDED_PARAMETER_ZERO_PAGES_OPTIONAL;
++    size = 0x10000;
++    addr1 = NULL;
++    status = pNtAllocateVirtualMemoryEx(NtCurrentProcess(), &addr1, &size,
++                                        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE,
++                                        ext, 1);
++    ok(status == STATUS_SUCCESS, "ZERO_PAGES_OPTIONAL status %08lx.\n", status);
++    if (status == STATUS_SUCCESS)
++    {
++        size = 0;
++        status = NtFreeVirtualMemory(NtCurrentProcess(), &addr1, &size, MEM_RELEASE);
++        ok(status == STATUS_SUCCESS, "ZERO_PAGES_OPTIONAL release status %08lx.\n", status);
++    }
+ 
+     /* specifying a count of >0 with NULL parameters should fail */
+     status = pNtAllocateVirtualMemoryEx(NtCurrentProcess(), &addr1, &size, MEM_RESERVE | MEM_COMMIT,
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -12207,6 +12207,8 @@
+                                          ULONG_PTR limit_low, ULONG_PTR limit_high,
+                                          ULONG_PTR align, ULONG attributes )
+ {
++    const ULONG shadow_ignorable_attributes =
++        MEM_EXTENDED_PARAMETER_ZERO_PAGES_OPTIONAL;
+     void *base;
+     unsigned int vprot;
+     BOOL is_dos_memory = FALSE, new_view = FALSE;
+@@ -12307,7 +12309,12 @@
+                                  (ULONG_PTR)PM_SHADOW_IDENTITY_FLOOR_V1 - 1 );
+         if (shadow_request && !shadow_update_owned)
+             status = STATUS_INVALID_DEVICE_STATE;
+-        else if (shadow_request && attributes)
++        /* ZERO_PAGES_OPTIONAL permits, but does not require, returning
++         * non-zero pages. The shadow controller deliberately keeps the
++         * stronger zero-fill guarantee. Every other attribute can change
++         * placement or residency semantics and remains fail-closed. */
++        else if (shadow_request &&
++                 (attributes & ~shadow_ignorable_attributes))
+             status = STATUS_NOT_SUPPORTED;
+     }
+ 

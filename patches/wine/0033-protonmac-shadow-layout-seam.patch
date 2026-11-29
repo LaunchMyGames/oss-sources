@@ -1,0 +1,337 @@
+Subject: [PATCH] protonmac: hoist the shadow-aperture layout into shared helpers
+
+Commit C1 of docs/fex-linear-aperture-plan-v2.md: a behaviour-preserving
+refactor that gives the shadow-aperture layout exactly one home.  The sparse
+formula
+
+  host = aperture_base + ((guest >> 12) << 14) + (guest & 0xFFF)
+
+was open-coded at fifteen sites in dlls/ntdll/unix/virtual.c (thirteen
+forward, two reverse), and the host-span size page_count * 16 KiB at three
+more.  All of them now route through four helpers defined beside
+protonmac_shadow_overlaps_aperture:
+
+  protonmac_shadow_host_address()      forward translation
+  protonmac_shadow_host_span()         governed host bytes, overflow-checked
+  protonmac_shadow_reverse_address()   reverse translation + pad rejection
+  protonmac_shadow_protect_guest_pages()  the (identical) protect loops of
+                                       protect_image_locked and
+                                       protect_object_locked, hoisted
+
+The bodies keep today's sparse arithmetic verbatim; a future layout change
+edits only these bodies.  The characterization test
+Support/ARM64ECFork/ShadowApertureRefactorTests.c pins the helper algebra
+against the literal expression across the whole guest space, including the
+non-page-aligned 0x00435800 vector and the KUSER alias.
+
+Two deliberate, fail-closed behaviour additions, both expected to be
+unreachable today:
+
+ 1. prepare_guest_slots_locked and release_guest_slots_locked reject a
+    guest_base that is not host-granule (16 KiB) aligned with
+    STATUS_INVALID_PARAMETER.  Under the sparse layout every 4 KiB guest
+    page owns an aligned host slot of its own, so the constraint is vacuous
+    now; asserting it early proves no caller depends on sub-granule bases
+    before a layout change would make that fatal.
+
+ 2. release_guest_slots_locked fails closed (STATUS_ACCESS_DENIED) on
+    arithmetic overflow of the host span, where it previously would have
+    wrapped silently and mprotected a truncated range.
+
+Gates for this commit: libarm64ecfex.dll byte-identical to the r2 candidate
+(FEX untouched); wineboot's shadow-init trace printing the same aperture and
+KUSER alias (0x10000000000-0x10400000000, 0x101fff80000); tiny32.exe exit
+codes byte-identical to the r2 baseline (187 plain, 123 under
+PROTONMAC_WOW64_PE32_PROVIDER_NTDLL_READ_PROOF=1); and the characterization
+test green.
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index e752150..8b31111 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -781,6 +781,71 @@ static BOOL protonmac_shadow_overlaps_aperture( uintptr_t start, uintptr_t end )
+     return start < aperture_end && end > protonmac_shadow_aperture_base;
+ }
+ 
++/* Shadow-aperture layout seam.  Layout V1 (sparse slot): each 4 KiB guest
++ * page owns a 16 KiB host slot,
++ *   host = aperture_base + ((guest >> 12) << 14) + (guest & 0xFFF).
++ * Every translated-address computation in this file must go through these
++ * helpers; never open-code the shifts.  A layout change edits only these
++ * bodies, nothing below them. */
++
++static inline uintptr_t protonmac_shadow_host_address( uint64_t guest_address )
++{
++    return protonmac_shadow_aperture_base +
++           ((guest_address >> 12) << 14) +
++           (guest_address & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1));
++}
++
++/* Host bytes that govern page_count guest pages; FALSE on overflow.
++ * page_count == 0 is a valid empty span, as callers rely on today. */
++static inline BOOL protonmac_shadow_host_span( SIZE_T page_count, SIZE_T *host_size )
++{
++    if (page_count > ~(SIZE_T)0 / PM_SHADOW_HOST_SLOT_SIZE_V1) return FALSE;
++    *host_size = page_count * PM_SHADOW_HOST_SLOT_SIZE_V1;
++    return TRUE;
++}
++
++/* Reverse mapping for a pointer already known to sit inside the aperture.
++ * FALSE when it lands in slot padding or the span leaves its guest page. */
++static inline BOOL protonmac_shadow_reverse_address( uint64_t host_address, uint64_t span_size,
++                                                     uint64_t *guest_address )
++{
++    const uint64_t offset = host_address - protonmac_shadow_aperture_base;
++    const uint64_t slot_offset = offset & (PM_SHADOW_HOST_SLOT_SIZE_V1 - 1);
++
++    if (slot_offset >= PM_SHADOW_GUEST_PAGE_SIZE_V1 ||
++        span_size > PM_SHADOW_GUEST_PAGE_SIZE_V1 - slot_offset)
++        return FALSE;
++    *guest_address = ((offset >> 14) << 12) + slot_offset;
++    return TRUE;
++}
++
++/* Apply catalog protection bytes for one bootstrap mapping.  Under the
++ * sparse layout every guest page owns its host slot, so pages are protected
++ * independently; a layout with shared host granules must replace this body
++ * with a granule-wide union in Wine's own polarity (vprot bytes merged,
++ * guard- and writewatch-dominant), not a permissive OR of computed prot. */
++static NTSTATUS protonmac_shadow_protect_guest_pages( ULONG_PTR guest_base, SIZE_T size,
++                                                      const BYTE *page_vprot )
++{
++    SIZE_T offset;
++
++    for (offset = 0; offset < size; offset += PM_SHADOW_GUEST_PAGE_SIZE_V1)
++    {
++        const BYTE vprot = page_vprot[offset / PM_SHADOW_GUEST_PAGE_SIZE_V1];
++        const uintptr_t host = protonmac_shadow_host_address( guest_base + offset );
++        int prot = PROT_NONE;
++
++        if ((vprot & VPROT_COMMITTED) && !(vprot & VPROT_GUARD))
++        {
++            if (vprot & (VPROT_WRITE | VPROT_WRITECOPY)) prot = PROT_READ | PROT_WRITE;
++            else if (vprot & (VPROT_READ | VPROT_EXEC)) prot = PROT_READ;
++        }
++        if (mprotect( (void *)host, PM_SHADOW_HOST_SLOT_SIZE_V1, prot ))
++            return STATUS_ACCESS_DENIED;
++    }
++    return STATUS_SUCCESS;
++}
++
+ static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_shadow_begin_update( void *opaque, uint64_t expected_generation,
+                                                        uint64_t *update_token )
+ {
+@@ -1033,8 +1098,7 @@ static void protonmac_shadow_init(void)
+         munmap( aperture, PM_SHADOW_APERTURE_SIZE_V1 );
+         exit(1);
+     }
+-    protonmac_shadow_kuser_host = protonmac_shadow_aperture_base +
+-                                  ((PROTONMAC_KUSER_SHARED_DATA >> 12) << 14);
++    protonmac_shadow_kuser_host = protonmac_shadow_host_address( PROTONMAC_KUSER_SHARED_DATA );
+     address_space_start = (void *)(uintptr_t)PROTONMAC_HOST_ALLOCATION_FLOOR;
+     address_space_limit = user_space_limit = working_set_limit =
+         (void *)protonmac_shadow_aperture_base;
+@@ -1437,11 +1501,16 @@ static NTSTATUS protonmac_wow64_prepare_guest_slots_locked( ULONG_PTR guest_base
+     if (!size || size & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1) ||
+         guest_base & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1))
+         return STATUS_INVALID_PARAMETER;
++    /* Layout V2 readiness: slot preparation must operate on whole host
++       granules.  Vacuous under the sparse layout, where every guest page
++       owns an aligned slot of its own; asserted now so a sub-granule caller
++       is caught while the sparse layout still forgives it. */
++    if (guest_base & (PM_SHADOW_HOST_SLOT_SIZE_V1 - 1))
++        return STATUS_INVALID_PARAMETER;
+     page_count = size / PM_SHADOW_GUEST_PAGE_SIZE_V1;
+-    if (page_count > ~(SIZE_T)0 / PM_SHADOW_HOST_SLOT_SIZE_V1)
++    if (!protonmac_shadow_host_span( page_count, &host_size ))
+         return STATUS_NO_MEMORY;
+-    host_size = page_count * PM_SHADOW_HOST_SLOT_SIZE_V1;
+-    host = protonmac_shadow_aperture_base + ((guest_base >> 12) << 14);
++    host = protonmac_shadow_host_address( guest_base );
+     if (host < protonmac_shadow_aperture_base ||
+         host_size > protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1 - host)
+         return STATUS_NO_MEMORY;
+@@ -1459,7 +1528,7 @@ static void *protonmac_wow64_guest_span_locked( ULONG_PTR guest_address, SIZE_T
+     if (!size || guest_address >= PM_SHADOW_IDENTITY_FLOOR_V1 ||
+         size > PM_SHADOW_GUEST_PAGE_SIZE_V1 - page_offset)
+         return NULL;
+-    host = protonmac_shadow_aperture_base + ((guest_address >> 12) << 14) + page_offset;
++    host = protonmac_shadow_host_address( guest_address );
+     if (host < protonmac_shadow_aperture_base ||
+         size > protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1 - host)
+         return NULL;
+@@ -1636,9 +1705,15 @@ static NTSTATUS protonmac_wow64_canonicalize_initial_blocks_locked( TEB *teb )
+ static NTSTATUS protonmac_wow64_release_guest_slots_locked( ULONG_PTR guest_base, SIZE_T size )
+ {
+     const SIZE_T page_count = size / PM_SHADOW_GUEST_PAGE_SIZE_V1;
+-    const SIZE_T host_size = page_count * PM_SHADOW_HOST_SLOT_SIZE_V1;
+-    const uintptr_t host = protonmac_shadow_aperture_base + ((guest_base >> 12) << 14);
++    const uintptr_t host = protonmac_shadow_host_address( guest_base );
++    SIZE_T host_size;
+ 
++    /* Same granule constraint as preparation; see
++       protonmac_wow64_prepare_guest_slots_locked. */
++    if (guest_base & (PM_SHADOW_HOST_SLOT_SIZE_V1 - 1))
++        return STATUS_INVALID_PARAMETER;
++    if (!protonmac_shadow_host_span( page_count, &host_size ))
++        return STATUS_ACCESS_DENIED;
+     if (mprotect( (void *)host, host_size, PROT_READ | PROT_WRITE ))
+     {
+         mprotect( (void *)host, host_size, PROT_NONE );
+@@ -1856,8 +1931,7 @@ NTSTATUS virtual_protonmac_copy_to_low_shadow( ULONG_PTR guest_base, const void
+         const SIZE_T page_offset = current & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1);
+         const SIZE_T chunk = min( end - current,
+                                   PM_SHADOW_GUEST_PAGE_SIZE_V1 - page_offset );
+-        const uintptr_t host = protonmac_shadow_aperture_base +
+-                               ((current >> 12) << 14) + page_offset;
++        const uintptr_t host = protonmac_shadow_host_address( current );
+ 
+         memcpy( (void *)host, source, chunk );
+         current += chunk;
+@@ -3877,8 +3951,7 @@ static void protonmac_wow64_copy_image_locked( const struct protonmac_wow64_shad
+     for (offset = 0; offset < image->size; offset += PM_SHADOW_GUEST_PAGE_SIZE_V1)
+     {
+         const BYTE vprot = image->page_vprot[offset / PM_SHADOW_GUEST_PAGE_SIZE_V1];
+-        void *dst = (void *)(protonmac_shadow_aperture_base +
+-                             (((image->guest_base + offset) >> 12) << 14));
++        void *dst = (void *)protonmac_shadow_host_address( image->guest_base + offset );
+ 
+         /* Gaps and no-access pages have no observable bytes.  Every readable
+            staging page is copied while its original high host protection is
+@@ -3895,24 +3968,8 @@ static void protonmac_wow64_copy_image_locked( const struct protonmac_wow64_shad
+ static NTSTATUS protonmac_wow64_protect_image_locked(
+     const struct protonmac_wow64_shadow_image *image )
+ {
+-    SIZE_T offset;
+-
+-    for (offset = 0; offset < image->size; offset += PM_SHADOW_GUEST_PAGE_SIZE_V1)
+-    {
+-        const BYTE vprot = image->page_vprot[offset / PM_SHADOW_GUEST_PAGE_SIZE_V1];
+-        const uintptr_t host = protonmac_shadow_aperture_base +
+-                               (((image->guest_base + offset) >> 12) << 14);
+-        int prot = PROT_NONE;
+-
+-        if ((vprot & VPROT_COMMITTED) && !(vprot & VPROT_GUARD))
+-        {
+-            if (vprot & (VPROT_WRITE | VPROT_WRITECOPY)) prot = PROT_READ | PROT_WRITE;
+-            else if (vprot & (VPROT_READ | VPROT_EXEC)) prot = PROT_READ;
+-        }
+-        if (mprotect( (void *)host, PM_SHADOW_HOST_SLOT_SIZE_V1, prot ))
+-            return STATUS_ACCESS_DENIED;
+-    }
+-    return STATUS_SUCCESS;
++    return protonmac_shadow_protect_guest_pages( image->guest_base, image->size,
++                                                 image->page_vprot );
+ }
+ 
+ static NTSTATUS protonmac_wow64_snapshot_object_vprot_locked(
+@@ -3948,8 +4005,7 @@ static void protonmac_wow64_copy_object_locked(
+     for (offset = 0; offset < object->size; offset += PM_SHADOW_GUEST_PAGE_SIZE_V1)
+     {
+         const BYTE vprot = object->page_vprot[offset / PM_SHADOW_GUEST_PAGE_SIZE_V1];
+-        void *dst = (void *)(protonmac_shadow_aperture_base +
+-                             (((object->guest_base + offset) >> 12) << 14));
++        void *dst = (void *)protonmac_shadow_host_address( object->guest_base + offset );
+ 
+         if ((vprot & VPROT_COMMITTED) && !(vprot & VPROT_GUARD) &&
+             (vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY | VPROT_EXEC)))
+@@ -3977,24 +4033,8 @@ static NTSTATUS protonmac_wow64_seal_object_host_locked(
+ static NTSTATUS protonmac_wow64_protect_object_locked(
+     const struct protonmac_wow64_shadow_object *object )
+ {
+-    SIZE_T offset;
+-
+-    for (offset = 0; offset < object->size; offset += PM_SHADOW_GUEST_PAGE_SIZE_V1)
+-    {
+-        const BYTE vprot = object->page_vprot[offset / PM_SHADOW_GUEST_PAGE_SIZE_V1];
+-        const uintptr_t host = protonmac_shadow_aperture_base +
+-                               (((object->guest_base + offset) >> 12) << 14);
+-        int prot = PROT_NONE;
+-
+-        if ((vprot & VPROT_COMMITTED) && !(vprot & VPROT_GUARD))
+-        {
+-            if (vprot & (VPROT_WRITE | VPROT_WRITECOPY)) prot = PROT_READ | PROT_WRITE;
+-            else if (vprot & (VPROT_READ | VPROT_EXEC)) prot = PROT_READ;
+-        }
+-        if (mprotect( (void *)host, PM_SHADOW_HOST_SLOT_SIZE_V1, prot ))
+-            return STATUS_ACCESS_DENIED;
+-    }
+-    return STATUS_SUCCESS;
++    return protonmac_shadow_protect_guest_pages( object->guest_base, object->size,
++                                                 object->page_vprot );
+ }
+ 
+ static NTSTATUS protonmac_wow64_register_shadow_image_locked( struct file_view *view,
+@@ -4022,10 +4062,9 @@ static NTSTATUS protonmac_wow64_register_shadow_image_locked( struct file_view *
+     }
+ 
+     page_count = view->size / PM_SHADOW_GUEST_PAGE_SIZE_V1;
+-    if (!page_count || page_count > ~(SIZE_T)0 / PM_SHADOW_HOST_SLOT_SIZE_V1)
++    if (!page_count || !protonmac_shadow_host_span( page_count, &host_size ))
+         return STATUS_NO_MEMORY;
+-    host_size = page_count * PM_SHADOW_HOST_SLOT_SIZE_V1;
+-    host = protonmac_shadow_aperture_base + ((*guest_base >> 12) << 14);
++    host = protonmac_shadow_host_address( *guest_base );
+     if (host < protonmac_shadow_aperture_base ||
+         host_size > protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1 - host)
+         return STATUS_NO_MEMORY;
+@@ -4482,12 +4521,8 @@ static NTSTATUS protonmac_wow64_prepare_bootstrap_descriptor_locked( TEB *teb )
+         guest_peb32, sizeof(*guest_peb32_host) );
+     guest_teb32_host = protonmac_wow64_guest_span_locked(
+         guest_teb32, sizeof(*guest_teb32_host) );
+-    expected_peb_host = protonmac_shadow_aperture_base +
+-                        ((guest_peb32 >> 12) << 14) +
+-                        (guest_peb32 & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1));
+-    expected_teb_host = protonmac_shadow_aperture_base +
+-                        ((guest_teb32 >> 12) << 14) +
+-                        (guest_teb32 & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1));
++    expected_peb_host = protonmac_shadow_host_address( guest_peb32 );
++    expected_teb_host = protonmac_shadow_host_address( guest_teb32 );
+     if (!guest_peb32_host || !guest_teb32_host ||
+         (uintptr_t)guest_peb32_host != expected_peb_host ||
+         (uintptr_t)guest_teb32_host != expected_teb_host ||
+@@ -4659,9 +4694,7 @@ static PMShadowStatusV1 protonmac_wow64_shadow_lookup_guest_locked(
+     }
+     else return PM_SHADOW_STATUS_UNMAPPED_V1;
+ 
+-    *host_address = protonmac_shadow_aperture_base +
+-                    ((guest_address >> 12) << 14) +
+-                    (guest_address & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1));
++    *host_address = protonmac_shadow_host_address( guest_address );
+     *available = min( mapping_end, page_end ) - guest_address;
+     return PM_SHADOW_STATUS_OK_V1;
+ }
+@@ -5352,15 +5385,10 @@ static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_reverse_host(
+     else if (host_address >= protonmac_shadow_aperture_base &&
+              host_address < protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1)
+     {
+-        const uint64_t offset = host_address - protonmac_shadow_aperture_base;
+-        const uint64_t slot_offset = offset & (PM_SHADOW_HOST_SLOT_SIZE_V1 - 1);
+-
+-        if (slot_offset >= PM_SHADOW_GUEST_PAGE_SIZE_V1 ||
+-            requested_size > PM_SHADOW_GUEST_PAGE_SIZE_V1 - slot_offset)
++        if (!protonmac_shadow_reverse_address( host_address, requested_size, &guest_address ))
+             status = PM_SHADOW_STATUS_UNMAPPED_V1;
+         else
+         {
+-            guest_address = ((offset >> 14) << 12) + slot_offset;
+             status = protonmac_wow64_shadow_lookup_guest_locked(
+                 guest_address, &expected_host, &available, &protection );
+             if (!status && (expected_host != host_address || requested_size > available))
+@@ -5413,15 +5441,10 @@ static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_wow64_shadow_validate_native
+     else if (pointer >= protonmac_shadow_aperture_base &&
+              pointer < protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1)
+     {
+-        const uint64_t offset = pointer - protonmac_shadow_aperture_base;
+-        const uint64_t slot_offset = offset & (PM_SHADOW_HOST_SLOT_SIZE_V1 - 1);
+-
+-        if (slot_offset >= PM_SHADOW_GUEST_PAGE_SIZE_V1 ||
+-            size > PM_SHADOW_GUEST_PAGE_SIZE_V1 - slot_offset)
++        if (!protonmac_shadow_reverse_address( pointer, size, &guest_address ))
+             status = PM_SHADOW_STATUS_CONFLICT_V1;
+         else
+         {
+-            guest_address = ((offset >> 14) << 12) + slot_offset;
+             status = protonmac_wow64_shadow_lookup_guest_locked(
+                 guest_address, &expected_host, &available, &protection );
+             if (!status && (expected_host != pointer || size > available))

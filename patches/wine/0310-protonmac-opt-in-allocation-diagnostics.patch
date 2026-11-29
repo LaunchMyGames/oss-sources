@@ -1,0 +1,129 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -6525,70 +6525,86 @@
+  * handles and Wine dups those guest handles onto the host descriptors, so a
+  * refusal printed by the refused process is written into a pipe that Steam
+  * discards (measured: wineserver holds the launch log on fd 2 while the game
+- * child does not).  A named file is the only destination both can reach, and
+- * the path cannot ride the environment either: Steam builds the game child's
+- * environment block itself, so a host-only variable set before steam.exe is
+- * simply absent there (measured with ps eww on a live dota2.exe).  The default
+- * is therefore compiled in for this diagnostic arm and the variable only
+- * overrides it.
+- *
+- * Every caller holds virtual_mutex, so the single open needs no extra lock.
++ * child does not).  A named file is the only destination both can reach.  A
++ * diagnostic build may deliberately provide PROTONMAC_NAMER_DEFAULT_PATH, but
++ * shipping builds stay entirely quiet unless PROTONMAC_NAMER_LOG is explicit.
+  */
+-/* Diagnostic arms only: never define this in a runtime that ships. */
+-#ifndef PROTONMAC_NAMER_DEFAULT_PATH
+-# define PROTONMAC_NAMER_DEFAULT_PATH "/tmp/protonmac-refusals.log"
+-#endif
+-
+ static void protonmac_namer_emit( const char *fmt, ... )
+ {
+-    static int fd = -2;
+-    static const char *pending;
++    enum { NAMER_UNINITIALIZED = -2, NAMER_STDERR = -1, NAMER_DISABLED = -3 };
++    static int fd = NAMER_UNINITIALIZED;
+     const char *path;
+     char line[640];
+     va_list args;
+     unsigned int pid;
+-    int head, len;
++    int current, expected, opened, open_errno, head, len;
++    int saved_errno = errno;
+ 
+-    if (fd == -2)
++    current = __atomic_load_n( &fd, __ATOMIC_ACQUIRE );
++    if (current == NAMER_UNINITIALIZED)
+     {
+         path = getenv( "PROTONMAC_NAMER_LOG" );
++#ifdef PROTONMAC_NAMER_DEFAULT_PATH
+         if (!path || !*path) path = PROTONMAC_NAMER_DEFAULT_PATH;
+-        fd = open( path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644 );
+-        pending = path;
+-    }
++#endif
++        expected = NAMER_UNINITIALIZED;
++        if (!path || !*path)
++        {
++            __atomic_compare_exchange_n( &fd, &expected, NAMER_DISABLED, FALSE,
++                                         __ATOMIC_RELEASE, __ATOMIC_ACQUIRE );
++            goto done;
++        }
+ 
+-    pid = (unsigned int)getpid();
+-    head = snprintf( line, sizeof(line), "protonmac namer pid %u: ", pid );
+-    if (head < 0 || head >= (int)sizeof(line)) return;
+-
+-    if (pending)
+-    {
+-        char attach[320];
+-        int alen;
++        opened = open( path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644 );
++        open_errno = errno;
++        current = opened < 0 ? NAMER_STDERR : opened;
++        if (!__atomic_compare_exchange_n( &fd, &expected, current, FALSE,
++                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
++        {
++            if (opened >= 0) close( opened );
++            current = expected;
++            goto initialized;
++        }
+ 
+-        path = pending;
+-        pending = NULL;
+-        alen = (fd != -1) ? snprintf( attach, sizeof(attach), "protonmac namer pid %u: attached log %s\n",
+-                                      pid, path )
+-                          : snprintf( attach, sizeof(attach), "protonmac namer pid %u: cannot open %s errno %d\n",
+-                                      pid, path, errno );
+-        if (alen > 0 && alen < (int)sizeof(attach))
++        pid = (unsigned int)getpid();
+         {
+-            if (fd != -1 && write( fd, attach, alen ) == -1) fd = -1;
+-            fprintf( stderr, "%s", attach );
+-            fflush( stderr );
++            char attach[320];
++            int alen = opened >= 0 ? snprintf( attach, sizeof(attach),
++                                                "protonmac namer pid %u: attached log %s\n", pid, path )
++                                   : snprintf( attach, sizeof(attach),
++                                               "protonmac namer pid %u: cannot open %s errno %d\n",
++                                               pid, path, open_errno );
++
++            if (alen > 0 && alen < (int)sizeof(attach))
++            {
++                if (opened >= 0) write( opened, attach, alen );
++                fprintf( stderr, "%s", attach );
++                fflush( stderr );
++            }
+         }
++        __atomic_store_n( &fd, current, __ATOMIC_RELEASE );
+     }
++
++initialized:
++    if (current == NAMER_DISABLED) goto done;
++    pid = (unsigned int)getpid();
++    head = snprintf( line, sizeof(line), "protonmac namer pid %u: ", pid );
++    if (head < 0 || head >= (int)sizeof(line)) goto done;
+ 
+     va_start( args, fmt );
+     len = vsnprintf( line + head, sizeof(line) - head, fmt, args );
+     va_end( args );
+-    if (len < 0) return;
++    if (len < 0) goto done;
+     if (len >= (int)sizeof(line) - head) len = sizeof(line) - head - 1;
+ 
+-    if (fd != -1 && write( fd, line, head + len ) == -1) fd = -1;  /* file gone; keep the copy below */
++    /* A published descriptor lives for the process: another namer may be
++     * writing through it, so a failed write must not close or replace it. */
++    if (current != NAMER_STDERR) write( current, line, head + len );
+     fprintf( stderr, "%s", line );
+     fflush( stderr );
++
++done:
++    errno = saved_errno;
+ }
+ 
+ 

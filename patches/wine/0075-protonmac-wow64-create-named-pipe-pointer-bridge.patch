@@ -1,0 +1,25 @@
+diff --git a/dlls/wow64/file.c b/dlls/wow64/file.c
+--- a/dlls/wow64/file.c
++++ b/dlls/wow64/file.c
+@@ -363,6 +363,21 @@ NTSTATUS WINAPI wow64_NtCreateNamedPipeFile( UINT *args )
+     IO_STATUS_BLOCK io;
+     HANDLE handle = 0;
+     NTSTATUS status;
++    IO_STATUS_BLOCK32 *logical_io32 = io32;
++    const LARGE_INTEGER *logical_timeout = timeout;
++
++    if (protonmac_shadow_required)
++    {
++        handle_ptr = protonmac_wow64_guest_ptr(
++            handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        io32 = protonmac_wow64_guest_ptr_optional(
++            io32, sizeof(*io32), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        timeout = protonmac_wow64_guest_ptr_optional(
++            timeout, sizeof(*timeout), PROTONMAC_WOW64_GUEST_ACCESS_READ );
++        if (!handle_ptr || (logical_io32 && !io32) ||
++            (logical_timeout && !timeout))
++            return STATUS_ACCESS_VIOLATION;
++    }
+ 
+     *handle_ptr = 0;
+     status = NtCreateNamedPipeFile( &handle, access, objattr_32to64( &attr, attr32 ),

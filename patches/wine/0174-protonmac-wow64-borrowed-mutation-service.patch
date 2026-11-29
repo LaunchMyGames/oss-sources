@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac <protonmac@local>
+Date: Wed, 16 Sep 2026 03:20:00 +0100
+Subject: [PATCH] wow64: Publish a borrowed memory-mutation class
+
+Publish a memory-mutation service class in the borrowed-service policy.
+
+The v1 policy admits only the two Continue thunks, so a service issued while
+FEX holds an execution borrow is denied and FEX turns the denial into a fatal
+mutable bridge failure.  A borrowed dispatch that frees or maps guest memory -
+measured as service 0x18 on overlay219, and the exact shape of the AoK HD.exe
+0x80000011 exit - is denied for no reason a guest can act on.
+
+Identification stays by the actual service-table thunk pointer: the three
+thunks behind VirtualAlloc, VirtualFree, and VirtualProtect are compared here,
+and no syscall number enters the ABI.  FEX patch 0124 serves the action by
+parking the calling thread's own borrows around the epoch rotation; every other
+thread still sees those borrows open.  Anything else keeps the v1 denial.
+
+---
+ include/wine/protonmac_wow64_borrowed_continue_v1.h | 2 +++
+ dlls/wow64/syscall.c | 10 +++
+
+diff --git a/include/wine/protonmac_wow64_borrowed_continue_v1.h b/include/wine/protonmac_wow64_borrowed_continue_v1.h
+--- a/include/wine/protonmac_wow64_borrowed_continue_v1.h
++++ b/include/wine/protonmac_wow64_borrowed_continue_v1.h
+@@ -7,6 +7,7 @@
+ #define FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_DENY_V1 UINT32_C(0)
+ #define FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_NTCONTINUE_V1 UINT32_C(1)
+ #define FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_NTCONTINUEEX_V1 UINT32_C(2)
++#define FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_MUTATION_V1 UINT32_C(4)
+ 
+ struct FEXProtonMacWOW64BorrowedContinuePolicyV1
+ {
+
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -2742,9 +2742,11 @@
+ /**********************************************************************
+  * ProtonMacWow64BorrowedContinuePolicyV1  (wow64.@)
+  *
+- * Identify only the two actual service-table thunks that can consume an
+- * active FEX execution borrow.  This intentionally compares the published
+- * thunk address instead of baking any syscall number into the ABI.
++ * Identify the actual service-table thunks that may act inside an active FEX
++ * execution borrow: the two Continue thunks that consume the borrow, and the
++ * three memory thunks whose caller parks its own borrow for the mutation.
++ * This intentionally compares the published thunk address instead of baking
++ * any syscall number into the ABI.
+  */
+ NTSTATUS WINAPI ProtonMacWow64BorrowedContinuePolicyV1(
+     UINT num, struct FEXProtonMacWOW64BorrowedContinuePolicyV1 *policy )
+@@ -2764,6 +2766,10 @@
+         policy->Action = FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_NTCONTINUE_V1;
+     else if (thunk == wow64_NtContinueEx)
+         policy->Action = FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_NTCONTINUEEX_V1;
++    else if (thunk == wow64_NtAllocateVirtualMemory ||
++             thunk == wow64_NtFreeVirtualMemory ||
++             thunk == wow64_NtProtectVirtualMemory)
++        policy->Action = FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_MUTATION_V1;
+     return STATUS_SUCCESS;
+ }
+ 

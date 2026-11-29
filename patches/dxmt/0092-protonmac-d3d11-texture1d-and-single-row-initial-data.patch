@@ -1,0 +1,101 @@
+From: ProtonMac <dev@protonmac.local>
+Subject: [PATCH] d3d11/dxmt: ignore SysMemPitch for Texture1D and single-row initial data
+
+D3D11 Texture1D/Texture1DArray resources are emulated on Metal as 1-row
+WMTTextureType2D/2DArray textures, and single-row 2D textures (e.g.
+Age of Empires II: Definitive Edition's 256x1 and 64x1 B8G8R8A8_UNORM
+LinearGradientBrush ramps) have only a single row so SysMemPitch is never
+needed to advance between rows (games commonly pass 0 or width-in-pixels).
+
+Previously:
+- ResourceInitializer::initWithData checked textureType()==WMTTextureType1D
+  (always false for D3D11 1D textures backed by 2D Metal textures) and
+  clamped row copy length to min(row_pitch, bytes_per_row_needed), leaving
+  75% of AoE2:DE's 256x1 BGRA8 gradient ramp uninitialized GPU upload-ring
+  memory (rainbow scanline artifacts across menu button text).
+- TDynamicLinearTexture copied pInitialData->SysMemPitch bytes per row
+  (0 bytes for Texture1D/1-row with SysMemPitch==0, or overflow if larger).
+- CreateStagingTextureInternal hardcoded bpr_read = 0 for Texture1D,
+  copying 0 bytes from pInitialData.
+
+Fix all three paths to copy the full unaligned row width for Texture1D and
+single-row subresources while preserving row-pitch clamping for multi-row
+subresources.
+---
+diff --git a/src/d3d11/d3d11_resource_staging.cpp b/src/d3d11/d3d11_resource_staging.cpp
+--- a/src/d3d11/d3d11_resource_staging.cpp
++++ b/src/d3d11/d3d11_resource_staging.cpp
+@@ -120,8 +120,10 @@
+     auto buffer = new StagingResource(metal, buf_len, bpr, bpi);
+     if (pInitialData) {
+       auto mapped = buffer->mappedImmediateMemory();
++      uint32_t unaligned_bpr = 0, unaligned_bpi = 0, unaligned_bps = 0;
++      GetLinearTextureLayout(pDevice, finalDesc, sub.MipLevel, unaligned_bpr, unaligned_bpi, unaligned_bps, false);
+       auto bpi_read = is_3d_tex ? pInitialData[sub.SubresourceId].SysMemSlicePitch : 0;
+-      auto bpr_read = is_1d_tex ? 0 : pInitialData[sub.SubresourceId].SysMemPitch;
++      auto bpr_read = (is_1d_tex || (bpi / bpr) == 1) ? unaligned_bpr : pInitialData[sub.SubresourceId].SysMemPitch;
+       for (auto image = 0u; image < d; image++) {
+         for (auto row = 0u; row < (bpi / bpr); row++) {
+           auto dst_data = ptr_add(mapped, image * bpi + row * bpr);
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -383,7 +383,8 @@
+       for (auto sub : EnumerateSubresources(finalDesc)) {
+         auto &data = pInitialData[sub.SubresourceId];
+         initializer.initWithData(
+-            texture.ptr(), texture->current(), sub.ArraySlice, sub.MipLevel, data.pSysMem, data.SysMemPitch,
++            texture.ptr(), texture->current(), sub.ArraySlice, sub.MipLevel, data.pSysMem,
++            tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE1D ? 0u : data.SysMemPitch,
+             data.SysMemSlicePitch, format_desc.Flag
+         );
+       }
+diff --git a/src/d3d11/d3d11_texture_linear.cpp b/src/d3d11/d3d11_texture_linear.cpp
+--- a/src/d3d11/d3d11_texture_linear.cpp
++++ b/src/d3d11/d3d11_texture_linear.cpp
+@@ -60,12 +60,19 @@
+     D3D11_ASSERT(_.ptr() == nullptr);
+ 
+     if (pInitialData) {
+-      if (pInitialData->SysMemPitch != bytes_per_row_) {
++      constexpr bool is_1d_tex = std::is_same_v<tag_texture, tag_texture_1d>;
++      uint32_t unaligned_bpr = 0, unaligned_bpi = 0, unaligned_bps = 0;
++      GetLinearTextureLayout(device, *pDesc, 0, unaligned_bpr, unaligned_bpi, unaligned_bps, false);
++      uint32_t src_pitch = (is_1d_tex || this->texture_->height() == 1)
++                               ? unaligned_bpr
++                               : pInitialData->SysMemPitch;
++      if (src_pitch != bytes_per_row_) {
++        uint32_t copy_bytes = std::min<uint32_t>(src_pitch, bytes_per_row_);
+         for (unsigned row = 0; row < this->texture_->height(); row++) {
+           memcpy(
+               ptr_add(allocation->mappedMemory, row * bytes_per_row_),
+-              ptr_add(pInitialData->pSysMem, row * pInitialData->SysMemPitch),
+-              pInitialData->SysMemPitch);
++              ptr_add(pInitialData->pSysMem, row * src_pitch),
++              copy_bytes);
+         }
+       } else {
+         memcpy(allocation->mappedMemory, pInitialData->pSysMem, bytes_per_image);
+diff --git a/src/dxmt/dxmt_resource_initializer.cpp b/src/dxmt/dxmt_resource_initializer.cpp
+--- a/src/dxmt/dxmt_resource_initializer.cpp
++++ b/src/dxmt/dxmt_resource_initializer.cpp
+@@ -262,12 +262,17 @@
+     break;
+   }
+ 
++  // D3D11 Texture1D/Texture1DArray are backed by 1-row 2D/2DArray Metal textures,
++  // and single-row subresources (e.g. 256x1 gradient ramps) have only one row so
++  // SysMemPitch is never used to step between rows (some games pass width or 0).
+   bool is_1d_tex = (texture->textureType() == WMTTextureType1D) || (texture->textureType() == WMTTextureType1DArray);
+   bool is_3d_tex = texture->textureType() == WMTTextureType3D;
++  size_t num_rows = align(height_sub, block_size) / block_size;
++  bool ignore_row_pitch = is_1d_tex || num_rows == 1;
+   size_t texel_size = MTLGetTexelSize(texture->pixelFormat());
+   size_t bytes_per_row_needed = texel_size * align(width_sub, block_size) / block_size;
+-  size_t bytes_per_row_increment = is_1d_tex ? bytes_per_row_needed : row_pitch;
+-  size_t bytes_per_row_valid = is_1d_tex ? bytes_per_row_needed : std::min(row_pitch, bytes_per_row_needed);
++  size_t bytes_per_row_increment = ignore_row_pitch ? bytes_per_row_needed : row_pitch;
++  size_t bytes_per_row_valid = ignore_row_pitch ? bytes_per_row_needed : std::min(row_pitch, bytes_per_row_needed);
+   size_t bytes_per_image_needed = bytes_per_row_needed * align(height_sub, block_size) / block_size;
+   size_t bytes_per_image_increment = is_3d_tex ? depth_pitch : bytes_per_image_needed;
+   size_t bytes_per_image_valid = is_3d_tex ? std::min(depth_pitch, bytes_per_image_needed) : bytes_per_image_needed;

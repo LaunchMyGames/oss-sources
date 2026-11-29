@@ -1,0 +1,2484 @@
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 05328030d0d21e2ad4ad343382d19b270aa77616..04dba2e4ead844efe8e3643c5b188998b42a7920 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -92,6 +92,71 @@ void *__wine_protonmac_wow64_native_ntdll_handle_v1 = NULL;
+ void *__wine_protonmac_wow64_bop_descriptor_v1 = NULL;
+ BOOL __wine_protonmac_shadow_required_v1 = FALSE;
+ 
++#if defined(__aarch64__) && !defined(__arm64ec__)
++static PMWOW64InternalMutationRegistrationV1 protonmac_wow64_internal_mutation_registration;
++static LONG protonmac_wow64_internal_mutation_registration_state;
++
++static BOOL protonmac_validate_wow64_internal_mutation_endpoints(
++    ULONG64 begin, ULONG64 end, void **module_ret )
++{
++    void *begin_module = NULL, *end_module = NULL;
++    IMAGE_NT_HEADERS *nt;
++
++    if (!begin || !end || begin > UINTPTR_MAX || end > UINTPTR_MAX ||
++        !RtlPcToFileHeader( (void *)(ULONG_PTR)begin, &begin_module ) ||
++        !RtlPcToFileHeader( (void *)(ULONG_PTR)end, &end_module ) ||
++        begin_module != end_module || !(nt = RtlImageNtHeader( begin_module )) ||
++        nt->FileHeader.Machine != IMAGE_FILE_MACHINE_ARM64 ||
++        RtlFindExportedRoutineByName(
++            begin_module, "BTCpuProtonMacBeginWOW64InternalMutationV1" ) !=
++            (void *)(ULONG_PTR)begin ||
++        RtlFindExportedRoutineByName(
++            begin_module, "BTCpuProtonMacEndWOW64InternalMutationV1" ) !=
++            (void *)(ULONG_PTR)end)
++        return FALSE;
++    *module_ret = begin_module;
++    return TRUE;
++}
++
++NTSTATUS WINAPI __wine_protonmac_register_wow64_internal_mutation_v1(
++    ULONG64 begin, ULONG64 end )
++{
++    CHPEV2_PROCESS_INFO *info = RtlGetCurrentPeb()->ChpeV2ProcessInfo;
++    PMWOW64InternalMutationRegistrationV1 *registration =
++        &protonmac_wow64_internal_mutation_registration;
++    void *module;
++    LONG state;
++
++    if (!info ||
++        !protonmac_validate_wow64_internal_mutation_endpoints(
++            begin, end, &module ))
++        return STATUS_INVALID_PARAMETER;
++    state = InterlockedCompareExchange(
++        &protonmac_wow64_internal_mutation_registration_state, 1, 0 );
++    if (state == 2)
++        return __atomic_load_n( &info->unknown, __ATOMIC_ACQUIRE ) ==
++                   registration && registration->Begin == begin &&
++               registration->End == end &&
++               registration->Module == (ULONG_PTR)module ?
++               STATUS_SUCCESS : STATUS_INVALID_DEVICE_STATE;
++    if (state || __atomic_load_n( &info->unknown, __ATOMIC_ACQUIRE ))
++        return STATUS_INVALID_DEVICE_STATE;
++
++    registration->StructSize = sizeof(*registration);
++    registration->ABIVersion =
++        PM_WOW64_INTERNAL_MUTATION_REGISTRATION_ABI_VERSION_V1;
++    registration->Begin = begin;
++    registration->End = end;
++    registration->Module = (ULONG_PTR)module;
++    registration->Reserved[0] = 0;
++    registration->Reserved[1] = 0;
++    __atomic_store_n( &info->unknown, registration, __ATOMIC_RELEASE );
++    InterlockedExchange(
++        &protonmac_wow64_internal_mutation_registration_state, 2 );
++    return STATUS_SUCCESS;
++}
++#endif
++
+ NTSTATUS WINAPI __wine_protonmac_publish_wow64_dispatchers_v1(
+     PMWOW64DispatcherPublicationV1 *publication )
+ {
+@@ -114,6 +179,14 @@ NTSTATUS WINAPI __wine_protonmac_get_wow64_thread_staging_v2(
+     return WINE_UNIX_CALL( unix_protonmac_get_wow64_thread_staging, &params );
+ }
+ 
++NTSTATUS WINAPI __wine_protonmac_get_wow64_thread_guest_teb_v1( TEB *teb,
++                                                                  ULONG *guest_teb )
++{
++    struct protonmac_wow64_thread_guest_teb_params params = { teb, guest_teb };
++    if (!teb || !guest_teb) return STATUS_INVALID_PARAMETER;
++    return WINE_UNIX_CALL( unix_protonmac_get_wow64_thread_guest_teb, &params );
++}
++
+ NTSTATUS WINAPI __wine_protonmac_release_wow64_thread_memory_v2( TEB *teb )
+ {
+     struct protonmac_wow64_thread_memory_params params = { teb, NULL };
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index 66751783418126a180b0982592684a31c7024edc..cf60dbdea515f00b323ee1555bd336d54cc842b9 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1780,7 +1780,9 @@
+ @ extern -private __wine_protonmac_wow64_bop_descriptor_v1
+ @ stdcall -private __wine_protonmac_publish_wow64_dispatchers_v1(ptr)
+ @ stdcall -private __wine_protonmac_publish_wow64_initial_stack_v1(ptr)
++@ stdcall -private -arch=arm64 __wine_protonmac_register_wow64_internal_mutation_v1(int64 int64)
+ @ stdcall -private __wine_protonmac_get_wow64_thread_staging_v2(ptr ptr)
++@ stdcall -private __wine_protonmac_get_wow64_thread_guest_teb_v1(ptr ptr)
+ @ stdcall -private __wine_protonmac_release_wow64_thread_memory_v2(ptr)
+ @ extern -private __wine_protonmac_shadow_required_v1
+ 
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+index 8cf222a1bf1993b89ccf2811d99d4ddd60ec931b..7d466e0655574d709532e49b5dd6619f4f0d7274 100644
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -37,6 +37,27 @@
+ 
+ #define NTDLL_ACTCTX_STACK_FRAME_HEAP_ALLOCATED 0x8 /* RTL_ACTIVATION_CONTEXT_STACK_FRAME.Flags */
+ 
++#define PM_WOW64_INTERNAL_MUTATION_REGISTRATION_ABI_VERSION_V1 1
++
++typedef struct PMWOW64InternalMutationRegistrationV1
++{
++    ULONG StructSize;
++    ULONG ABIVersion;
++    ULONG64 Begin;
++    ULONG64 End;
++    ULONG64 Module;
++    ULONG64 Reserved[2];
++} PMWOW64InternalMutationRegistrationV1;
++
++C_ASSERT( sizeof(PMWOW64InternalMutationRegistrationV1) == 48 );
++/* Wine owns CHPEV2_PROCESS_INFO.unknown.  Reserve its process-lifetime,
++ * pointer-sized slot for the immutable registration record and fail the
++ * build if the private structure layout ever changes underneath us. */
++#ifdef _WIN64
++C_ASSERT( FIELD_OFFSET(CHPEV2_PROCESS_INFO, unknown) == 0x18 );
++C_ASSERT( sizeof(CHPEV2_PROCESS_INFO) == 0x20 );
++#endif
++
+ #ifdef __i386__
+ static const USHORT current_machine = IMAGE_FILE_MACHINE_I386;
+ #elif defined(__x86_64__)
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index 814b633de163d784223d1457685504264ace5a25..97d587fbd93b5bc0c28cd2a69958ca9c6bc08d30 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -56,8 +56,6 @@ static NTSTATUS (WINAPI *pProtonMacConfigureShadowAddressProviderV1)(const void*
+ static NTSTATUS (WINAPI *pProcessInit)(void);
+ static void     (WINAPI *pProcessTerm)(HANDLE,BOOL,NTSTATUS);
+ static void     (WINAPI *pResetToConsistentState)(EXCEPTION_RECORD*,CONTEXT*,ARM64_NT_CONTEXT*);
+-static NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64InternalMutationV1)( PMWOW64InternalMutationV1 * );
+-static NTSTATUS (WINAPI *pBTCpuProtonMacEndWOW64InternalMutationV1)( const PMWOW64InternalMutationV1 *, NTSTATUS, BOOLEAN );
+ static NTSTATUS (WINAPI *pThreadInit)(void);
+ static NTSTATUS (WINAPI *pThreadTerm)(HANDLE,LONG);
+ static void     (WINAPI *pUpdateProcessorInformation)(SYSTEM_CPU_INFORMATION*);
+@@ -263,8 +261,6 @@ NTSTATUS arm64ec_process_init( HMODULE module )
+     GET_PTR( ProcessInit );
+     GET_PTR( ProcessTerm );
+     GET_PTR( ResetToConsistentState );
+-    GET_PTR( BTCpuProtonMacBeginWOW64InternalMutationV1 );
+-    GET_PTR( BTCpuProtonMacEndWOW64InternalMutationV1 );
+     GET_PTR( ThreadInit );
+     GET_PTR( ThreadTerm );
+     GET_PTR( UpdateProcessorInformation );
+@@ -275,11 +271,7 @@ NTSTATUS arm64ec_process_init( HMODULE module )
+         !RtlIsEcCode( (ULONG_PTR)pBTCpu64IsProcessorFeaturePresent ) ||
+         !RtlIsEcCode( (ULONG_PTR)pProcessInit ) ||
+         !RtlIsEcCode( (ULONG_PTR)pThreadInit ) ||
+-        !RtlIsEcCode( (ULONG_PTR)pThreadTerm ) ||
+-        !pBTCpuProtonMacBeginWOW64InternalMutationV1 ||
+-        !pBTCpuProtonMacEndWOW64InternalMutationV1 ||
+-        !RtlIsEcCode( (ULONG_PTR)pBTCpuProtonMacBeginWOW64InternalMutationV1 ) ||
+-        !RtlIsEcCode( (ULONG_PTR)pBTCpuProtonMacEndWOW64InternalMutationV1 ))
++        !RtlIsEcCode( (ULONG_PTR)pThreadTerm ))
+         return STATUS_INVALID_IMAGE_FORMAT;
+ 
+     RtlGetCurrentPeb()->ChpeV2ProcessInfo = info;
+@@ -313,6 +305,65 @@ NTSTATUS arm64ec_process_init( HMODULE module )
+ }
+ 
+ 
++/*******************************************************************
++ *         ProtonMac classic-ARM64 mutation call bridges
++ *
++ * The mutable WoW64 provider owns these classic-ARM64 endpoints.  ARM64EC
++ * indirect calls cannot target classic ARM64 through the architecture call
++ * checker, so the deferred handler uses the two non-variadic ABI-compatible
++ * tail-call bridges below after authenticating the exact provider exports.
++ */
++static NTSTATUS __attribute__((naked)) protonmac_call_arm64_mutation_begin(
++    NTSTATUS (WINAPI *target)( PMWOW64InternalMutationV1 * ),
++    PMWOW64InternalMutationV1 *mutation )
++{
++    asm( ".seh_proc \"#protonmac_call_arm64_mutation_begin\"\n\t"
++         ".seh_endprologue\n\t"
++         "mov x16, x0\n\t"
++         "mov x0, x1\n\t"
++         "br x16\n\t"
++         ".seh_endproc" );
++}
++
++static NTSTATUS __attribute__((naked)) protonmac_call_arm64_mutation_end(
++    NTSTATUS (WINAPI *target)( const PMWOW64InternalMutationV1 *, NTSTATUS, BOOLEAN ),
++    const PMWOW64InternalMutationV1 *mutation, NTSTATUS status,
++    BOOLEAN provider_table_verifiable )
++{
++    asm( ".seh_proc \"#protonmac_call_arm64_mutation_end\"\n\t"
++         ".seh_endprologue\n\t"
++         "mov x16, x0\n\t"
++         "mov x0, x1\n\t"
++         "mov x1, x2\n\t"
++         "mov x2, x3\n\t"
++         "br x16\n\t"
++         ".seh_endproc" );
++}
++
++static BOOL protonmac_validate_wow64_internal_mutation_endpoints(
++    NTSTATUS (WINAPI *begin)( PMWOW64InternalMutationV1 * ),
++    NTSTATUS (WINAPI *end)( const PMWOW64InternalMutationV1 *, NTSTATUS, BOOLEAN ),
++    void *expected_module )
++{
++    void *begin_module = NULL, *end_module = NULL;
++    IMAGE_NT_HEADERS *nt;
++
++    if (!begin || !end ||
++        !RtlPcToFileHeader( (void *)begin, &begin_module ) ||
++        !RtlPcToFileHeader( (void *)end, &end_module ) ||
++        begin_module != end_module || begin_module != expected_module ||
++        !(nt = RtlImageNtHeader( begin_module )) ||
++        nt->FileHeader.Machine != IMAGE_FILE_MACHINE_ARM64)
++        return FALSE;
++    return RtlFindExportedRoutineByName(
++               begin_module, "BTCpuProtonMacBeginWOW64InternalMutationV1" ) ==
++               (void *)begin &&
++           RtlFindExportedRoutineByName(
++               begin_module, "BTCpuProtonMacEndWOW64InternalMutationV1" ) ==
++               (void *)end;
++}
++
++
+ /*******************************************************************
+  *         arm64ec_thread_init
+  */
+@@ -1541,6 +1592,10 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD
+     {
+         struct protonmac_deferred_fault_params params = {0};
+         NTSTATUS status, end_status;
++        CHPEV2_PROCESS_INFO *process_info;
++        const PMWOW64InternalMutationRegistrationV1 *registration;
++        NTSTATUS (WINAPI *begin)( PMWOW64InternalMutationV1 * );
++        NTSTATUS (WINAPI *end)( const PMWOW64InternalMutationV1 *, NTSTATUS, BOOLEAN );
+ 
+         /* The private dispatcher frame contains the saved native ARM64
+          * context at arm_ctx, while the ARM64EC/AMD64 context below the frame
+@@ -1549,24 +1604,49 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD
+          * and before an ordinary guard/overflow exception is re-homed. */
+         context_arm_to_x64( context, arm_ctx );
+ 
+-        /* This marker is private to the native signal handler.  Begin may
+-         * block on FEX readers, so it is intentionally the first operation
+-         * after reaching PE/ARM64EC code and before ResetToConsistentState. */
+-        params.cookie = 0; /* native side reads the one-shot plan by cookie */
+-        params.mutation.StructSize = sizeof(params.mutation);
+-        params.mutation.ABIVersion = PM_WOW64_INTERNAL_MUTATION_ABI_VERSION_V1;
+-        /* The Unix call needs the opaque cookie but does not trust it alone. */
+-        /* Set after Begin only from the native plan through the saved record. */
+-        params.cookie = rec->ExceptionInformation[2];
+-        status = pBTCpuProtonMacBeginWOW64InternalMutationV1( &params.mutation );
+-        if (!status)
++        process_info = RtlGetCurrentPeb()->ChpeV2ProcessInfo;
++        registration = process_info ? __atomic_load_n(
++            &process_info->unknown, __ATOMIC_ACQUIRE ) : NULL;
++        if (!registration ||
++            registration->StructSize != sizeof(*registration) ||
++            registration->ABIVersion !=
++                PM_WOW64_INTERNAL_MUTATION_REGISTRATION_ABI_VERSION_V1 ||
++            !registration->Begin || !registration->End ||
++            !registration->Module || registration->Reserved[0] ||
++            registration->Reserved[1])
++            status = STATUS_INVALID_DEVICE_STATE;
++        else
+         {
+-            status = __wine_unix_call_dispatcher( __wine_unixlib_handle,
+-                                                  unix_protonmac_apply_deferred_fault, &params );
+-            end_status = pBTCpuProtonMacEndWOW64InternalMutationV1(
+-                &params.mutation, status, params.ProviderTableVerifiable );
+-            if (end_status) status = end_status;
++            begin = (void *)(ULONG_PTR)registration->Begin;
++            end = (void *)(ULONG_PTR)registration->End;
++            if (!protonmac_validate_wow64_internal_mutation_endpoints(
++                    begin, end, (void *)(ULONG_PTR)registration->Module ))
++            {
++                status = STATUS_INVALID_DEVICE_STATE;
++                goto protonmac_deferred_fault_done;
++            }
++            /* This marker is private to the native signal handler.  Begin may
++             * block on FEX readers, so it is intentionally the first operation
++             * after reaching PE/ARM64EC code and before ResetToConsistentState. */
++            params.cookie = 0; /* native side reads the one-shot plan by cookie */
++            params.mutation.StructSize = sizeof(params.mutation);
++            params.mutation.ABIVersion = PM_WOW64_INTERNAL_MUTATION_ABI_VERSION_V1;
++            /* The Unix call needs the opaque cookie but does not trust it alone. */
++            /* Set after Begin only from the native plan through the saved record. */
++            params.cookie = rec->ExceptionInformation[2];
++            status = protonmac_call_arm64_mutation_begin(
++                begin, &params.mutation );
++            if (!status)
++            {
++                status = __wine_unix_call_dispatcher( __wine_unixlib_handle,
++                                                      unix_protonmac_apply_deferred_fault, &params );
++                end_status = protonmac_call_arm64_mutation_end(
++                    end, &params.mutation, status,
++                    params.ProviderTableVerifiable );
++                if (end_status) status = end_status;
++            }
+         }
++protonmac_deferred_fault_done:
+         if (!status && params.disposition == 1) NtContinue( &context->AMD64_Context, FALSE );
+         /* The cookie belongs only to the Unix/PE handoff; an application or
+            debugger must see the ordinary two fault parameters, never this
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index e39eb64b5649c4b41ecdb6dddae5902b073e0d1e..d6185957e5afe7df240ceef989f2cb8a66d9ea19 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1013,6 +1013,13 @@ static NTSTATUS protonmac_get_wow64_thread_staging_unixcall( void *args )
+     return virtual_protonmac_get_wow64_thread_staging( params->teb, params->descriptor );
+ }
+ 
++static NTSTATUS protonmac_get_wow64_thread_guest_teb_unixcall( void *args )
++{
++    struct protonmac_wow64_thread_guest_teb_params *params = args;
++    if (!params) return STATUS_INVALID_PARAMETER;
++    return virtual_protonmac_get_wow64_thread_guest_teb( params->teb, params->guest_teb );
++}
++
+ static NTSTATUS protonmac_release_wow64_thread_memory_unixcall( void *args )
+ {
+     struct protonmac_wow64_thread_memory_params *params = args;
+@@ -1036,6 +1043,7 @@ static const unixlib_entry_t unix_call_funcs[] =
+     virtual_protonmac_publish_wow64_dispatchers,
+     virtual_protonmac_publish_wow64_initial_stack,
+     protonmac_get_wow64_thread_staging_unixcall,
++    protonmac_get_wow64_thread_guest_teb_unixcall,
+     protonmac_release_wow64_thread_memory_unixcall,
+     virtual_protonmac_apply_deferred_fault,
+ };
+@@ -1066,6 +1074,7 @@ const unixlib_entry_t unix_call_wow64_funcs[] =
+     wow64_protonmac_arm64ec_relocation,
+     wow64_protonmac_arm64ec_relocation,
+     wow64_protonmac_arm64ec_relocation,
++    wow64_protonmac_arm64ec_relocation,
+ };
+ C_ASSERT( ARRAY_SIZE( unix_call_wow64_funcs ) == unix_protonmac_apply_deferred_fault + 1 );
+ 
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 2129145e0782bf764921695cbfaeb76d24e0e937..6d6f214ff1c55a56e037cc5ef531f3ddaadb803d 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -78,6 +78,7 @@ extern WOW_PEB *wow_peb;
+ extern ULONG_PTR user_space_wow_limit;
+ extern SECTION_IMAGE_INFORMATION main_image_info;
+ extern NTSTATUS virtual_protonmac_get_wow64_thread_staging( TEB *, PMWOW64ThreadMemoryDescriptorV2 * );
++extern NTSTATUS virtual_protonmac_get_wow64_thread_guest_teb( TEB *, ULONG * );
+ extern NTSTATUS virtual_protonmac_release_wow64_thread_memory( TEB * );
+ 
+ static inline WOW_TEB *get_wow_teb( TEB *teb )
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index fa05b3616464928d8f7f61df79cbcb7741a3b599..cfd94fa3fcbe0875887ce6771333ebf54700692d 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -163,6 +163,7 @@ struct file_view
+ #define VPROT_GUARD      0x10
+ #define VPROT_COMMITTED  0x20
+ #define VPROT_WRITEWATCH 0x40
++#define VPROT_PROTONMAC_SMC_TRAP 0x80
+ /* per-mapping protection flags */
+ #define VPROT_ARM64EC          0x0100  /* view may contain ARM64EC code */
+ #define VPROT_SYSTEM           0x0200  /* system view (underlying mmap not under our control) */
+@@ -437,6 +438,8 @@ static BYTE protonmac_wow64_mutable_logical_from_vprot( BYTE vprot )
+     if (vprot & VPROT_GUARD) logical |= PM_SHADOW_LOGICAL_GUARD_V1;
+     if (vprot & VPROT_WRITEWATCH)
+         logical |= PM_SHADOW_LOGICAL_WRITE_WATCH_V1;
++    if (vprot & VPROT_PROTONMAC_SMC_TRAP)
++        logical |= PM_SHADOW_LOGICAL_SMC_WRITE_TRAP_V1;
+     return logical;
+ }
+ 
+@@ -540,6 +543,14 @@ static void *preload_reserve_end;
+ static BOOL force_exec_prot;  /* whether to force PROT_EXEC on all PROT_READ mmaps */
+ static BOOL enable_write_exceptions;  /* raise exception on writes to executable memory */
+ 
++/* Private ProtonMac actions for VmPageDirtyStateInformation.  These values
++ * are consumed only by the native ARM64 WoW64 translator while it owns the
++ * mutable provider's odd epoch.  They deliberately reuse the existing Wine
++ * executable-write/write-watch machinery instead of changing architectural
++ * Windows R/W/X protection bits. */
++#define PROTONMAC_VM_DIRTY_ARM_EXEC_WRITE_V1     0x504d0001u
++#define PROTONMAC_VM_DIRTY_CLEAR_FIRST_WRITE_V1 0x504d0002u
++
+ struct range_entry
+ {
+     void *base;
+@@ -1091,8 +1102,7 @@ static NTSTATUS protonmac_shadow_protect_guest_pages( ULONG_PTR guest_base, SIZE
+             if ((vprot & VPROT_COMMITTED) && !(vprot & VPROT_GUARD))
+             {
+                 if (vprot & (VPROT_READ | VPROT_EXEC)) prot |= PROT_READ;
+-                if ((vprot & (VPROT_WRITE | VPROT_WRITECOPY)) &&
+-                    !(vprot & VPROT_WRITEWATCH))
++                if (vprot & (VPROT_WRITE | VPROT_WRITECOPY))
+                     prot |= PROT_READ | PROT_WRITE;
+             }
+             next += PM_SHADOW_GUEST_PAGE_SIZE_V1;
+@@ -1349,6 +1359,13 @@ static BOOL protonmac_wow64_mutable_page_state_valid(
+     if ((logical & PM_SHADOW_LOGICAL_WRITE_WATCH_V1) &&
+         !(map_state & PM_SHADOW_MAP_WRITE_WATCH_V1))
+         return FALSE;
++    /* SMC arming is independent from the reservation's write-watch state.
++       It is meaningful only for a live architecturally writable executable
++       page and is consumed before the first backing write. */
++    if ((logical & PM_SHADOW_LOGICAL_SMC_WRITE_TRAP_V1) &&
++        (!mapped || !(logical & PM_SHADOW_LOGICAL_WRITE_V1) ||
++         !(logical & PM_SHADOW_LOGICAL_EXECUTE_V1)))
++        return FALSE;
+     if (map_state & PM_SHADOW_MAP_KUSER_SHARED_DATA_V1)
+         return page == (PROTONMAC_KUSER_SHARED_DATA >> 12) &&
+                map_state == (PM_SHADOW_MAP_RESERVE_V1 |
+@@ -1565,8 +1582,7 @@ static BOOL protonmac_wow64_mutable_granule_protection_locked(
+             if (bits & (PM_SHADOW_LOGICAL_READ_V1 |
+                         PM_SHADOW_LOGICAL_EXECUTE_V1))
+                 *protection |= PROT_READ;
+-            if ((bits & PM_SHADOW_LOGICAL_WRITE_V1) &&
+-                !(bits & PM_SHADOW_LOGICAL_WRITE_WATCH_V1))
++            if (bits & PM_SHADOW_LOGICAL_WRITE_V1)
+                 *protection |= PROT_READ | PROT_WRITE;
+         }
+     }
+@@ -1756,6 +1772,12 @@ static PMShadowStatusV1 protonmac_wow64_mutable_change_range(
+         const BYTE old = protonmac_wow64_logical_protection_table[first + page];
+         const BYTE old_map_state =
+             protonmac_wow64_mutable_map_state[first + page];
++        const BYTE preserved_smc =
++            (permission_bits & (PM_SHADOW_LOGICAL_WRITE_V1 |
++                                PM_SHADOW_LOGICAL_EXECUTE_V1)) ==
++              (PM_SHADOW_LOGICAL_WRITE_V1 |
++               PM_SHADOW_LOGICAL_EXECUTE_V1) ?
++            old & PM_SHADOW_LOGICAL_SMC_WRITE_TRAP_V1 : 0;
+         BYTE new_map_state;
+ 
+         if (!protonmac_wow64_mutable_page_state_valid(
+@@ -1832,6 +1854,7 @@ static PMShadowStatusV1 protonmac_wow64_mutable_change_range(
+             if (new_map_state & PM_SHADOW_MAP_COMMIT_V1)
+                 pages[page] = PM_SHADOW_LOGICAL_MAPPED_V1 | permission_bits |
+                               requested_guard |
++                              preserved_smc |
+                               ((new_map_state & PM_SHADOW_MAP_WRITE_WATCH_V1) &&
+                                (!(old_map_state & PM_SHADOW_MAP_COMMIT_V1) ||
+                                 (old & PM_SHADOW_LOGICAL_WRITE_WATCH_V1)) ?
+@@ -1846,7 +1869,8 @@ static PMShadowStatusV1 protonmac_wow64_mutable_change_range(
+             else
+                 pages[page] = PM_SHADOW_LOGICAL_MAPPED_V1 | permission_bits |
+                               requested_guard |
+-                              (old & PM_SHADOW_LOGICAL_WRITE_WATCH_V1);
++                              (old & PM_SHADOW_LOGICAL_WRITE_WATCH_V1) |
++                              preserved_smc;
+             page_map_state[page] = old_map_state;
+             break;
+         case PROTONMAC_WOW64_MUTABLE_UNMAP:
+@@ -4187,6 +4211,27 @@ static BOOL set_page_vprot_exec_write_protect( const void *addr, size_t size )
+ }
+ 
+ 
++/* Arm ProtonMac's software SMC first-write bit without changing Windows'
++ * write-watch dirty/clean state. */
++static BOOL protonmac_set_page_vprot_exec_write_trap( const void *addr, size_t size )
++{
++    BOOL ret = FALSE;
++#ifdef _WIN64
++    size_t idx = (size_t)addr >> page_shift;
++    size_t end = ((size_t)addr + size + page_mask) >> page_shift;
++
++    for ( ; idx < end; idx++)
++    {
++        BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
++        if (!is_vprot_exec_write( *ptr )) continue;
++        *ptr |= VPROT_PROTONMAC_SMC_TRAP;
++        ret = TRUE;
++    }
++#endif
++    return ret;
++}
++
++
+ /***********************************************************************
+  *           alloc_pages_vprot
+  *
+@@ -5028,9 +5073,11 @@ enum mprotect_target_mode
+ static BYTE protonmac_shadow_host_contribution( BYTE vprot )
+ {
+     if (!(vprot & VPROT_COMMITTED) || (vprot & VPROT_GUARD)) return 0;
+-    if (vprot & VPROT_WRITEWATCH)
+-        vprot &= ~(VPROT_WRITE | VPROT_WRITECOPY);
+-    return vprot & ~(VPROT_GUARD | VPROT_WRITEWATCH);
++    /* First-write state is authoritative at the 4 KiB logical-table layer.
++       A Darwin 16 KiB mprotect cannot represent four independent traps, so
++       the coarse backing union retains architectural write permission. */
++    return vprot & ~(VPROT_GUARD | VPROT_WRITEWATCH |
++                     VPROT_PROTONMAC_SMC_TRAP);
+ }
+ 
+ static BYTE protonmac_current_host_page_vprot( const struct file_view *view,
+@@ -5075,7 +5122,12 @@ static BYTE get_override_host_page_vprot( const struct file_view *view, const vo
+                 page_vprot = prospective_page_vprot( view, page, vprot );
+             else if (mode == MPROTECT_TARGET_EXEC_WRITE)
+             {
+-                if (is_vprot_exec_write( page_vprot )) page_vprot |= VPROT_WRITEWATCH;
++                if (is_vprot_exec_write( page_vprot ))
++                {
++                    if (protonmac_is_shadow_view( view ))
++                        page_vprot |= VPROT_PROTONMAC_SMC_TRAP;
++                    else page_vprot |= VPROT_WRITEWATCH;
++                }
+             }
+             else
+                 page_vprot = (page_vprot & ~clear) | set;
+@@ -6567,7 +6619,8 @@ static NTSTATUS protonmac_wow64_verify_catalog_protection_locked( ULONG_PTR gues
+     for (offset = 0; offset < size; offset += PM_SHADOW_GUEST_PAGE_SIZE_V1)
+     {
+         const BYTE vprot = page_vprot[offset / PM_SHADOW_GUEST_PAGE_SIZE_V1];
+-        const int enforced = get_unix_prot( vprot ) & ~PROT_EXEC;
++        const int enforced = get_unix_prot(
++            protonmac_shadow_host_contribution( vprot ) ) & ~PROT_EXEC;
+         uintptr_t host = 0;
+         uint64_t available = 0;
+         uint32_t protection = 0;
+@@ -6605,7 +6658,6 @@ static NTSTATUS protonmac_wow64_verify_catalog_protection_locked( ULONG_PTR gues
+                           PM_SHADOW_PROTECTION_EXECUTE_V1))
+             reported |= PROT_READ;
+         if (protection & PM_SHADOW_PROTECTION_WRITE_V1) reported |= PROT_WRITE;
+-        if (vprot & VPROT_WRITEWATCH) reported &= ~PROT_WRITE;
+         if (reported != enforced) return STATUS_INVALID_DEVICE_STATE;
+     }
+     return STATUS_SUCCESS;
+@@ -7393,7 +7445,8 @@ static uint64_t PM_SHADOW_CALL_V1 protonmac_wow64_shadow_generation( void *opaqu
+  */
+ static BYTE normalize_vprot( const struct file_view *view, BYTE vprot )
+ {
+-    if (enable_write_exceptions && !(view->protect & VPROT_JIT) && is_vprot_exec_write( vprot ))
++    if (!protonmac_is_shadow_view( view ) && enable_write_exceptions &&
++        !(view->protect & VPROT_JIT) && is_vprot_exec_write( vprot ))
+         vprot |= VPROT_WRITEWATCH;
+     else if (use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
+         vprot &= ~VPROT_WRITEWATCH;
+@@ -7406,9 +7459,14 @@ static BYTE normalize_vprot( const struct file_view *view, BYTE vprot )
+  */
+ static BYTE prospective_page_vprot( const struct file_view *view, const void *page, BYTE vprot )
+ {
++    BYTE old = get_page_vprot( page );
++
+     if ((!use_kernel_writewatch || protonmac_is_shadow_view( view )) &&
+         (view->protect & VPROT_WRITEWATCH))
+-        return (get_page_vprot( page ) & VPROT_WRITEWATCH) | (vprot & ~VPROT_WRITEWATCH);
++        vprot = (old & VPROT_WRITEWATCH) | (vprot & ~VPROT_WRITEWATCH);
++    if (protonmac_is_shadow_view( view ) && is_vprot_exec_write( vprot ))
++        vprot |= old & VPROT_PROTONMAC_SMC_TRAP;
++    else vprot &= ~VPROT_PROTONMAC_SMC_TRAP;
+     return vprot;
+ }
+ 
+@@ -7460,11 +7518,22 @@ static BOOL preflight_set_vprot( struct file_view *view, void *base, size_t size
+  */
+ static void set_vprot_metadata( struct file_view *view, void *base, size_t size, BYTE vprot )
+ {
+-    if ((!use_kernel_writewatch || protonmac_is_shadow_view( view )) &&
+-        (view->protect & VPROT_WRITEWATCH))
+-        set_page_vprot_bits( base, size, vprot & ~VPROT_WRITEWATCH, ~vprot & ~VPROT_WRITEWATCH );
+-    else
+-        set_page_vprot( base, size, vprot );
++    char *page, *end;
++
++    if (!protonmac_is_shadow_view( view ))
++    {
++        if ((!use_kernel_writewatch || protonmac_is_shadow_view( view )) &&
++            (view->protect & VPROT_WRITEWATCH))
++            set_page_vprot_bits( base, size, vprot & ~VPROT_WRITEWATCH,
++                                 ~vprot & ~VPROT_WRITEWATCH );
++        else set_page_vprot( base, size, vprot );
++        return;
++    }
++    page = ROUND_ADDR( base, page_mask );
++    end = page + ROUND_SIZE( base, size, page_mask );
++    for (; page < end; page += page_size)
++        set_page_vprot( page, page_size,
++                        prospective_page_vprot( view, page, vprot ) );
+ }
+ 
+ 
+@@ -7535,7 +7604,7 @@ static BOOL protonmac_wow64_mirror_vprot_update_locked(
+         if (mode == MPROTECT_TARGET_EXEC_WRITE)
+         {
+             if (is_vprot_exec_write( new_vprot ))
+-                new_vprot |= VPROT_WRITEWATCH;
++                new_vprot |= VPROT_PROTONMAC_SMC_TRAP;
+         }
+         else new_vprot = (new_vprot & ~clear) | set;
+ 
+@@ -7555,7 +7624,7 @@ static BOOL protonmac_wow64_mirror_vprot_update_locked(
+     if (!shadow_status)
+     {
+         if (mode == MPROTECT_TARGET_EXEC_WRITE)
+-            set_page_vprot_exec_write_protect( base, size );
++            protonmac_set_page_vprot_exec_write_trap( base, size );
+         else set_page_vprot_bits( base, size, set, clear );
+         success = TRUE;
+     }
+@@ -7602,7 +7671,9 @@ static BOOL update_exec_write_vprot( void *base, size_t size )
+     for (; page < end; page += page_size)
+     {
+         BYTE vprot = get_page_vprot( page );
+-        if (is_vprot_exec_write( vprot ) && !(vprot & VPROT_WRITEWATCH))
++        const BYTE trap = protonmac_is_shadow_view( view ) ?
++                          VPROT_PROTONMAC_SMC_TRAP : VPROT_WRITEWATCH;
++        if (is_vprot_exec_write( vprot ) && !(vprot & trap))
+         {
+             changed = TRUE;
+             break;
+@@ -11096,6 +11167,39 @@ NTSTATUS virtual_protonmac_get_wow64_thread_staging( TEB *teb,
+     return out->GuestTeb32 ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_STATE;
+ }
+ 
++/* Query-only catalog lookup.  Unlike the staging accessor this never runs
++ * during the owner-only odd mutation generation: a PE ThreadBasicInformation
++ * caller still holds FEX's execution pin and may observe only a stable even
++ * catalog generation. */
++NTSTATUS virtual_protonmac_get_wow64_thread_guest_teb( TEB *teb, ULONG *guest_teb )
++{
++    struct protonmac_wow64_shadow_object *teb_object;
++    sigset_t sigset;
++    BOOL stable;
++
++    if (!teb || !guest_teb || !protonmac_shadow_enabled) return STATUS_INVALID_PARAMETER;
++    *guest_teb = 0;
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    pthread_mutex_lock( &protonmac_wow64_mutable_epoch_mutex );
++    stable = __atomic_load_n( &protonmac_wow64_mutable_ready, __ATOMIC_ACQUIRE ) &&
++             !__atomic_load_n( &protonmac_wow64_mutable_poisoned, __ATOMIC_ACQUIRE ) &&
++             !protonmac_wow64_mutable_update_pending &&
++             !protonmac_wow64_mutable_update_active &&
++             protonmac_wow64_mutable_generation &&
++             !(protonmac_wow64_mutable_generation & 1);
++    pthread_mutex_unlock( &protonmac_wow64_mutable_epoch_mutex );
++    if (stable)
++    {
++        if ((uintptr_t)teb == protonmac_wow64_bootstrap_descriptor.native_teb64)
++            *guest_teb = protonmac_wow64_bootstrap_descriptor.guest_teb32;
++        else if ((teb_object = protonmac_wow64_find_object_owner_locked(
++                      PROTONMAC_WOW64_SHADOW_OBJECT_TEB32_BLOCK, teb )))
++            *guest_teb = teb_object->guest_base;
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return *guest_teb ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_STATE;
++}
++
+ 
+ static const WCHAR shared_data_nameW[] = {'\\','K','e','r','n','e','l','O','b','j','e','c','t','s',
+                                           '\\','_','_','w','i','n','e','_','u','s','e','r','_','s','h','a','r','e','d','_','d','a','t','a',0};
+@@ -11349,7 +11453,8 @@ NTSTATUS virtual_protonmac_apply_deferred_fault( void *args )
+             status = STATUS_GUARD_PAGE_VIOLATION;
+         break;
+     case PROTONMAC_DEFERRED_FAULT_WRITEWATCH:
+-        if (update_vprot_bits( plan->page, plan->page_size, 0, VPROT_WRITEWATCH ))
++        if (update_vprot_bits( plan->page, plan->page_size, 0,
++                               VPROT_WRITEWATCH | VPROT_PROTONMAC_SMC_TRAP ))
+         {
+             vprot = protonmac_shadow_host_contribution( get_page_vprot( plan->page ) );
+             status = (get_unix_prot( vprot ) & PROT_WRITE) ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+@@ -12723,7 +12828,8 @@ static SIZE_T protonmac_wow64_catalog_vprot_run( const BYTE *page_vprot,
+     *vprot = page_vprot[offset >> page_shift];
+     while (offset + run < size &&
+            !((page_vprot[(offset + run) >> page_shift] ^ *vprot) &
+-             ~VPROT_WRITEWATCH)) run += page_size;
++             ~(VPROT_WRITEWATCH | VPROT_PROTONMAC_SMC_TRAP)))
++        run += page_size;
+     return min( run, size - offset );
+ }
+ 
+@@ -12757,6 +12863,8 @@ static BOOL protonmac_wow64_mutable_vprot_locked( ULONG_PTR guest_address,
+     if (logical & PM_SHADOW_LOGICAL_EXECUTE_V1) result |= VPROT_EXEC;
+     if (logical & PM_SHADOW_LOGICAL_GUARD_V1) result |= VPROT_GUARD;
+     if (logical & PM_SHADOW_LOGICAL_WRITE_WATCH_V1) result |= VPROT_WRITEWATCH;
++    if (logical & PM_SHADOW_LOGICAL_SMC_WRITE_TRAP_V1)
++        result |= VPROT_PROTONMAC_SMC_TRAP;
+     *vprot = result;
+     return TRUE;
+ }
+@@ -12775,7 +12883,8 @@ static SIZE_T protonmac_wow64_mutable_vprot_run_locked(
+         if (!protonmac_wow64_mutable_vprot_locked(
+                 allocation_base + offset + run, &next ))
+             return 0;
+-        if ((next ^ *vprot) & ~VPROT_WRITEWATCH) break;
++        if ((next ^ *vprot) & ~(VPROT_WRITEWATCH |
++                                VPROT_PROTONMAC_SMC_TRAP)) break;
+         run += page_size;
+     }
+     return min( run, size - offset );
+@@ -12967,7 +13076,9 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
+         BYTE vprot;
+ 
+         info->AllocationBase = alloc_base;
+-        info->RegionSize = get_committed_size( view, base, ~(size_t)0, &vprot, ~VPROT_WRITEWATCH );
++        info->RegionSize = get_committed_size(
++            view, base, ~(size_t)0, &vprot,
++            (BYTE)~(VPROT_WRITEWATCH | VPROT_PROTONMAC_SMC_TRAP) );
+         info->State = (vprot & VPROT_COMMITTED) ? MEM_COMMIT : MEM_RESERVE;
+         info->Protect = (vprot & VPROT_COMMITTED) ? get_win32_prot( vprot, view->protect ) : 0;
+         info->AllocationProtect = get_win32_prot( view->protect, view->protect );
+@@ -13295,7 +13406,9 @@ static NTSTATUS get_working_set_ex( HANDLE process, LPCVOID addr,
+         while (start != (char *)view->base + view->size && r != ref + count
+                && r->addr < (char *)view->base + view->size)
+         {
+-            start += get_committed_size( view, start, end - start, &vprot, ~VPROT_WRITEWATCH );
++            start += get_committed_size(
++                view, start, end - start, &vprot,
++                (BYTE)~(VPROT_WRITEWATCH | VPROT_PROTONMAC_SMC_TRAP) );
+             i = 0;
+             while (r + i != ref + count && r[i].addr < start) ++i;
+             if (vprot & VPROT_COMMITTED) fill_working_set_info( &data, view, vprot, r, i, info );
+@@ -14196,13 +14309,35 @@ static NTSTATUS prefetch_memory( HANDLE process, ULONG_PTR count,
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS set_dirty_state_information( ULONG_PTR count, MEMORY_RANGE_ENTRY *addresses )
++static NTSTATUS set_dirty_state_information( ULONG_PTR count, MEMORY_RANGE_ENTRY *addresses,
++                                             ULONG protonmac_action )
+ {
+     ULONG_PTR i;
+     sigset_t sigset;
+     NTSTATUS ret = STATUS_SUCCESS;
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (protonmac_action)
++    {
++        /* The native FEX bridge batches exact logical pages inside one odd
++           epoch so a compiler never exposes a partially armed decode window.
++           Preflight every entry before changing any logical byte. */
++        for (i = 0; i < count; i++)
++        {
++            void *base = addresses[i].VirtualAddress;
++            SIZE_T size = addresses[i].NumberOfBytes;
++            struct file_view *view;
++
++            if ((ULONG_PTR)base & page_mask || size != page_size ||
++                !(view = find_view( base, size )) ||
++                !protonmac_is_shadow_view( view ) ||
++                !protonmac_wow64_mutable_update_owned_locked())
++            {
++                ret = STATUS_INVALID_DEVICE_STATE;
++                break;
++            }
++        }
++    }
+     for (i = 0; i < count; i++)
+     {
+         void *base = ROUND_ADDR( addresses[i].VirtualAddress, page_mask );
+@@ -14214,6 +14349,35 @@ static NTSTATUS set_dirty_state_information( ULONG_PTR count, MEMORY_RANGE_ENTRY
+             ret = STATUS_MEMORY_NOT_ALLOCATED;
+             break;
+         }
++        if (ret) break;
++        if (protonmac_action)
++        {
++            if (protonmac_action == PROTONMAC_VM_DIRTY_CLEAR_FIRST_WRITE_V1)
++            {
++                if (!update_vprot_bits( base, size, 0,
++                                        VPROT_WRITEWATCH |
++                                        VPROT_PROTONMAC_SMC_TRAP ))
++                {
++                    ret = STATUS_ACCESS_DENIED;
++                    break;
++                }
++            }
++            else if (protonmac_action ==
++                         PROTONMAC_VM_DIRTY_ARM_EXEC_WRITE_V1)
++            {
++                if (!update_exec_write_vprot( base, size ))
++                {
++                    ret = STATUS_ACCESS_DENIED;
++                    break;
++                }
++            }
++            else
++            {
++                ret = STATUS_INVALID_PARAMETER_5;
++                break;
++            }
++            continue;
++        }
+         if (view->protect & VPROT_JIT) continue;
+         if (use_kernel_writewatch)
+         {
+@@ -14255,12 +14419,20 @@ NTSTATUS WINAPI NtSetInformationVirtualMemory( HANDLE process,
+ 
+     case VmPageDirtyStateInformation:
+         if (process != GetCurrentProcess()) return STATUS_NOT_SUPPORTED;
+-        if (!enable_write_exceptions) return STATUS_NOT_SUPPORTED;
+         if (!ptr) return STATUS_INVALID_PARAMETER_5;
+         if (size != sizeof(ULONG)) return STATUS_INVALID_PARAMETER_6;
+-        if (*(ULONG *)ptr) return STATUS_INVALID_PARAMETER_5;
+         if (!count) return STATUS_INVALID_PARAMETER_3;
+-        return set_dirty_state_information( count, addresses );
++        if (*(ULONG *)ptr != 0 &&
++            *(ULONG *)ptr != PROTONMAC_VM_DIRTY_ARM_EXEC_WRITE_V1 &&
++            *(ULONG *)ptr != PROTONMAC_VM_DIRTY_CLEAR_FIRST_WRITE_V1)
++            return STATUS_INVALID_PARAMETER_5;
++        if (*(ULONG *)ptr)
++        {
++            if (!protonmac_shadow_enabled || count > 256)
++                return STATUS_NOT_SUPPORTED;
++        }
++        else if (!enable_write_exceptions) return STATUS_NOT_SUPPORTED;
++        return set_dirty_state_information( count, addresses, *(ULONG *)ptr );
+ 
+     default:
+         FIXME("(%p,info_class=%d,%lu,%p,%p,%u) Unknown information class\n",
+diff --git a/dlls/ntdll/unixlib.h b/dlls/ntdll/unixlib.h
+index 02de3444a6bc2ec952dddb54eac0106231a5927f..2dab9941d21cccfdd5fc2a80734cd67af20b2ef8 100644
+--- a/dlls/ntdll/unixlib.h
++++ b/dlls/ntdll/unixlib.h
+@@ -88,6 +88,12 @@ struct protonmac_wow64_thread_memory_params
+     PMWOW64ThreadMemoryDescriptorV2 *descriptor;
+ };
+ 
++struct protonmac_wow64_thread_guest_teb_params
++{
++    TEB *teb;
++    ULONG *guest_teb;
++};
++
+ /* Private signal-to-ARM64EC bridge.  This is deliberately an ntdll unix
+  * call, rather than a provider callback: the caller has already opened the
+  * FEX mutation epoch before native code can change the shadow mirror. */
+@@ -117,6 +123,7 @@ enum ntdll_unix_funcs
+     unix_protonmac_publish_wow64_dispatchers,
+     unix_protonmac_publish_wow64_initial_stack,
+     unix_protonmac_get_wow64_thread_staging,
++    unix_protonmac_get_wow64_thread_guest_teb,
+     unix_protonmac_release_wow64_thread_memory,
+     unix_protonmac_apply_deferred_fault,
+ };
+diff --git a/dlls/wow64/file.c b/dlls/wow64/file.c
+index 68cb706ac9ba132de655936002892ab853bf28a3..588a183cb050b4a1e39f23bf50b07255e163560c 100644
+--- a/dlls/wow64/file.c
++++ b/dlls/wow64/file.c
+@@ -266,6 +266,25 @@ NTSTATUS WINAPI wow64_NtCreateFile( UINT *args )
+     IO_STATUS_BLOCK io;
+     HANDLE handle = 0;
+     NTSTATUS status;
++    IO_STATUS_BLOCK32 *logical_io32 = io32;
++    const LARGE_INTEGER *logical_alloc_size = alloc_size;
++    void *logical_ea_buffer = ea_buffer;
++
++    if (protonmac_shadow_required)
++    {
++        handle_ptr = protonmac_wow64_guest_ptr(
++            handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        io32 = protonmac_wow64_guest_ptr_optional(
++            io32, sizeof(*io32), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        alloc_size = protonmac_wow64_guest_ptr_optional(
++            alloc_size, sizeof(*alloc_size), PROTONMAC_WOW64_GUEST_ACCESS_READ );
++        ea_buffer = ea_length ? protonmac_wow64_guest_ptr_optional(
++            ea_buffer, ea_length, PROTONMAC_WOW64_GUEST_ACCESS_READ ) : NULL;
++        if (!handle_ptr || (logical_io32 && !io32) ||
++            (logical_alloc_size && !alloc_size) ||
++            (logical_ea_buffer && ea_length && !ea_buffer))
++            return STATUS_ACCESS_VIOLATION;
++    }
+ 
+     *handle_ptr = 0;
+     status = NtCreateFile( &handle, access, objattr_32to64_redirect( &attr, attr32 ),
+@@ -452,6 +471,24 @@ NTSTATUS WINAPI wow64_NtFsControlFile( UINT *args )
+     IO_STATUS_BLOCK io;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        IO_STATUS_BLOCK32 *logical_io32 = io32;
++        void *logical_in_buf = in_buf;
++        void *logical_out_buf = out_buf;
++        if (event || apc) return STATUS_NOT_SUPPORTED;
++        io32 = protonmac_wow64_guest_ptr_optional(
++            io32, sizeof(*io32), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        in_buf = in_len ? protonmac_wow64_guest_ptr_optional(
++            in_buf, in_len, PROTONMAC_WOW64_GUEST_ACCESS_READ ) : NULL;
++        out_buf = out_len ? protonmac_wow64_guest_ptr_optional(
++            out_buf, out_len, PROTONMAC_WOW64_GUEST_ACCESS_WRITE ) : NULL;
++        if ((logical_io32 && !io32) ||
++            (logical_in_buf && in_len && !in_buf) ||
++            (logical_out_buf && out_len && !out_buf))
++            return STATUS_ACCESS_VIOLATION;
++    }
++
+     status = NtFsControlFile( handle, event, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
+                               iosb_32to64( &io, io32 ), code, in_buf, in_len, out_buf, out_len );
+     put_iosb( io32, &io );
+@@ -528,6 +565,15 @@ NTSTATUS WINAPI wow64_NtOpenFile( UINT *args )
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        handle_ptr = protonmac_wow64_guest_ptr(
++            handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        io32 = protonmac_wow64_guest_ptr_optional(
++            io32, sizeof(*io32), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!handle_ptr || !io32) return STATUS_ACCESS_VIOLATION;
++    }
++
+     *handle_ptr = 0;
+     status = NtOpenFile( &handle, access, objattr_32to64_redirect( &attr, attr32 ),
+                          iosb_32to64( &io, io32 ), sharing, options );
+@@ -547,6 +593,13 @@ NTSTATUS WINAPI wow64_NtQueryAttributesFile( UINT *args )
+ 
+     struct object_attr64 attr;
+ 
++    if (protonmac_shadow_required)
++    {
++        info = protonmac_wow64_guest_ptr(
++            info, sizeof(*info), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!info) return STATUS_ACCESS_VIOLATION;
++    }
++
+     return NtQueryAttributesFile( objattr_32to64_redirect( &attr, attr32 ), info );
+ }
+ 
+@@ -572,6 +625,20 @@ NTSTATUS WINAPI wow64_NtQueryDirectoryFile( UINT *args )
+     IO_STATUS_BLOCK io;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        IO_STATUS_BLOCK32 *logical_io32 = io32;
++        void *logical_buffer = buffer;
++        if (event || apc) return STATUS_NOT_SUPPORTED;
++        io32 = protonmac_wow64_guest_ptr_optional(
++            io32, sizeof(*io32), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        buffer = len ? protonmac_wow64_guest_ptr_optional(
++            buffer, len, PROTONMAC_WOW64_GUEST_ACCESS_WRITE ) : NULL;
++        if ((logical_io32 && !io32) ||
++            (logical_buffer && len && !buffer))
++            return STATUS_ACCESS_VIOLATION;
++    }
++
+     status = NtQueryDirectoryFile( handle, event, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
+                                    iosb_32to64( &io, io32 ), buffer, len, class, single_entry,
+                                    unicode_str_32to64( &mask, mask32 ), restart_scan );
+@@ -615,6 +682,13 @@ NTSTATUS WINAPI wow64_NtQueryFullAttributesFile( UINT *args )
+ 
+     struct object_attr64 attr;
+ 
++    if (protonmac_shadow_required)
++    {
++        info = protonmac_wow64_guest_ptr(
++            info, sizeof(*info), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!info) return STATUS_ACCESS_VIOLATION;
++    }
++
+     return NtQueryFullAttributesFile( objattr_32to64_redirect( &attr, attr32 ), info );
+ }
+ 
+@@ -633,6 +707,19 @@ NTSTATUS WINAPI wow64_NtQueryInformationFile( UINT *args )
+     IO_STATUS_BLOCK io;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        IO_STATUS_BLOCK32 *logical_io32 = io32;
++        void *logical_info = info;
++        io32 = protonmac_wow64_guest_ptr_optional(
++            io32, sizeof(*io32), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        info = len ? protonmac_wow64_guest_ptr_optional(
++            info, len, PROTONMAC_WOW64_GUEST_ACCESS_WRITE ) : NULL;
++        if ((logical_io32 && !io32) ||
++            (logical_info && len && !info))
++            return STATUS_ACCESS_VIOLATION;
++    }
++
+     status = NtQueryInformationFile( handle, iosb_32to64( &io, io32 ), info, len, class );
+     put_iosb( io32, &io );
+     return status;
+@@ -925,6 +1012,22 @@ NTSTATUS WINAPI wow64_NtWriteFile( UINT *args )
+     IO_STATUS_BLOCK io;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        /* APC addresses are guest-visible function addresses, not native data
++         * buffers.  This bridge has no callback trampoline, so reject rather
++         * than reinterpret the logical address as a host pointer. */
++        if (event || apc) return STATUS_NOT_SUPPORTED;
++        if ((io32 && !(io32 = protonmac_wow64_guest_ptr(
++                                  io32, sizeof(*io32), PROTONMAC_WOW64_GUEST_ACCESS_WRITE ))) ||
++            (buffer && len && !(buffer = protonmac_wow64_guest_ptr(
++                                           buffer, len, PROTONMAC_WOW64_GUEST_ACCESS_READ ))) ||
++            (offset && !(offset = protonmac_wow64_guest_ptr(
++                                    offset, sizeof(*offset), PROTONMAC_WOW64_GUEST_ACCESS_READ ))) ||
++            (key && !(key = protonmac_wow64_guest_ptr(
++                              key, sizeof(*key), PROTONMAC_WOW64_GUEST_ACCESS_READ ))))
++            return STATUS_ACCESS_VIOLATION;
++    }
+     status = NtWriteFile( handle, event, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
+                           iosb_32to64( &io, io32 ), buffer, len, offset, key );
+     put_iosb( io32, &io );
+diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
+index 9dd66e9395196b9632465fb84ab097ed85444c64..897379d104e156c86699d11ba6744323f9011858 100644
+--- a/dlls/wow64/process.c
++++ b/dlls/wow64/process.c
+@@ -153,9 +153,21 @@ static void put_ps_create_info( PS_CREATE_INFO32 *info32, const PS_CREATE_INFO *
+ 
+ static PS_ATTRIBUTE_LIST *ps_attributes_32to64( PS_ATTRIBUTE_LIST **attr, const PS_ATTRIBUTE_LIST32 *attr32 )
+ {
++    const PS_ATTRIBUTE_LIST32 *logical_attr32 = attr32;
+     PS_ATTRIBUTE_LIST *ret;
+-    ULONG i, count;
++    ULONG i, count, total_length;
+ 
++    *attr = NULL;
++    if (!attr32) return NULL;
++    attr32 = protonmac_wow64_native_ptr( attr32, sizeof(attr32->TotalLength),
++                                         PROTONMAC_WOW64_GUEST_ACCESS_READ );
++    if (!attr32) return NULL;
++    total_length = attr32->TotalLength;
++    if (total_length < sizeof(attr32->TotalLength) || total_length > 64 * 1024 ||
++        (total_length - sizeof(attr32->TotalLength)) % sizeof(PS_ATTRIBUTE32))
++        return NULL;
++    attr32 = protonmac_wow64_native_ptr( logical_attr32, total_length,
++                                         PROTONMAC_WOW64_GUEST_ACCESS_READ );
+     if (!attr32) return NULL;
+     count = (attr32->TotalLength - sizeof(attr32->TotalLength)) / sizeof(PS_ATTRIBUTE32);
+     ret = Wow64AllocateTemp( offsetof(PS_ATTRIBUTE_LIST, Attributes[count]) );
+@@ -166,6 +178,11 @@ static PS_ATTRIBUTE_LIST *ps_attributes_32to64( PS_ATTRIBUTE_LIST **attr, const
+         ret->Attributes[i].Size         = attr32->Attributes[i].Size;
+         ret->Attributes[i].Value        = attr32->Attributes[i].Value;
+         ret->Attributes[i].ReturnLength = NULL;
++        if (attr32->Attributes[i].ReturnLength &&
++            !protonmac_wow64_guest_ptr(
++                ULongToPtr( attr32->Attributes[i].ReturnLength ), sizeof(ULONG),
++                PROTONMAC_WOW64_GUEST_ACCESS_WRITE ))
++            return NULL;
+         switch (ret->Attributes[i].Attribute)
+         {
+         case PS_ATTRIBUTE_IMAGE_NAME:
+@@ -173,6 +190,12 @@ static PS_ATTRIBUTE_LIST *ps_attributes_32to64( PS_ATTRIBUTE_LIST **attr, const
+                 OBJECT_ATTRIBUTES attr;
+                 UNICODE_STRING path;
+ 
++                if (!ret->Attributes[i].Size ||
++                    !(ret->Attributes[i].ValuePtr = protonmac_wow64_guest_ptr(
++                        ULongToPtr( attr32->Attributes[i].Value ),
++                        ret->Attributes[i].Size,
++                        PROTONMAC_WOW64_GUEST_ACCESS_READ )))
++                    return NULL;
+                 path.Length = ret->Attributes[i].Size;
+                 path.Buffer = ret->Attributes[i].ValuePtr;
+                 InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, 0, 0 );
+@@ -187,12 +210,20 @@ static PS_ATTRIBUTE_LIST *ps_attributes_32to64( PS_ATTRIBUTE_LIST **attr, const
+         case PS_ATTRIBUTE_JOB_LIST:
+             {
+                 ULONG j, handles_count = attr32->Attributes[i].Size / sizeof(ULONG);
+-
++                const LONG *handles32 = NULL;
++
++                if (attr32->Attributes[i].Size % sizeof(ULONG) ||
++                    (attr32->Attributes[i].Size &&
++                     !(handles32 = protonmac_wow64_guest_ptr(
++                         ULongToPtr( attr32->Attributes[i].Value ),
++                         attr32->Attributes[i].Size,
++                         PROTONMAC_WOW64_GUEST_ACCESS_READ ))))
++                    return NULL;
+                 ret->Attributes[i].Size     = handles_count * sizeof(HANDLE);
+                 ret->Attributes[i].ValuePtr = Wow64AllocateTemp( ret->Attributes[i].Size );
+                 for (j = 0; j < handles_count; j++)
+                     ((HANDLE *)ret->Attributes[i].ValuePtr)[j] =
+-                        LongToHandle( ((LONG *)ULongToPtr(attr32->Attributes[i].Value))[j] );
++                        LongToHandle( handles32[j] );
+             }
+             break;
+         case PS_ATTRIBUTE_PARENT_PROCESS:
+@@ -202,14 +233,32 @@ static PS_ATTRIBUTE_LIST *ps_attributes_32to64( PS_ATTRIBUTE_LIST **attr, const
+             ret->Attributes[i].ValuePtr = LongToHandle( attr32->Attributes[i].Value );
+             break;
+         case PS_ATTRIBUTE_CLIENT_ID:
++            if (!attr32->Attributes[i].Value ||
++                !protonmac_wow64_guest_ptr(
++                    ULongToPtr( attr32->Attributes[i].Value ),
++                    min( attr32->Attributes[i].Size, sizeof(CLIENT_ID32) ),
++                    PROTONMAC_WOW64_GUEST_ACCESS_WRITE ))
++                return NULL;
+             ret->Attributes[i].Size     = sizeof(CLIENT_ID);
+             ret->Attributes[i].ValuePtr = Wow64AllocateTemp( ret->Attributes[i].Size );
+             break;
+         case PS_ATTRIBUTE_IMAGE_INFO:
++            if (!attr32->Attributes[i].Value ||
++                !protonmac_wow64_guest_ptr(
++                    ULongToPtr( attr32->Attributes[i].Value ),
++                    min( attr32->Attributes[i].Size,
++                         sizeof(SECTION_IMAGE_INFORMATION32) ),
++                    PROTONMAC_WOW64_GUEST_ACCESS_WRITE ))
++                return NULL;
+             ret->Attributes[i].Size     = sizeof(SECTION_IMAGE_INFORMATION);
+             ret->Attributes[i].ValuePtr = Wow64AllocateTemp( ret->Attributes[i].Size );
+             break;
+         case PS_ATTRIBUTE_TEB_ADDRESS:
++            if (!attr32->Attributes[i].Value ||
++                !protonmac_wow64_guest_ptr(
++                    ULongToPtr( attr32->Attributes[i].Value ), sizeof(ULONG),
++                    PROTONMAC_WOW64_GUEST_ACCESS_WRITE ))
++                return NULL;
+             ret->Attributes[i].Size     = sizeof(TEB *);
+             ret->Attributes[i].ValuePtr = Wow64AllocateTemp( ret->Attributes[i].Size );
+             break;
+@@ -222,8 +271,17 @@ static PS_ATTRIBUTE_LIST *ps_attributes_32to64( PS_ATTRIBUTE_LIST **attr, const
+ 
+ static void put_ps_attributes( PS_ATTRIBUTE_LIST32 *attr32, const PS_ATTRIBUTE_LIST *attr )
+ {
++    PS_ATTRIBUTE_LIST32 *logical_attr32 = attr32;
++    ULONG total_length;
+     ULONG i;
+ 
++    if (!attr32 || !attr) return;
++    attr32 = protonmac_wow64_native_ptr( attr32, sizeof(attr32->TotalLength),
++                                         PROTONMAC_WOW64_GUEST_ACCESS_READ );
++    if (!attr32) return;
++    total_length = attr32->TotalLength;
++    attr32 = protonmac_wow64_native_ptr( logical_attr32, total_length,
++                                         PROTONMAC_WOW64_GUEST_ACCESS_READ );
+     if (!attr32) return;
+     for (i = 0; i < (attr32->TotalLength - sizeof(attr32->TotalLength)) / sizeof(PS_ATTRIBUTE32); i++)
+     {
+@@ -233,20 +291,30 @@ static void put_ps_attributes( PS_ATTRIBUTE_LIST32 *attr32, const PS_ATTRIBUTE_L
+         {
+             CLIENT_ID32 id32;
+             ULONG size = min( attr32->Attributes[i].Size, sizeof(id32) );
++            void *value = protonmac_wow64_guest_ptr(
++                ULongToPtr( attr32->Attributes[i].Value ), size,
++                PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++            ULONG *retlen = protonmac_wow64_guest_ptr_optional(
++                ULongToPtr( attr32->Attributes[i].ReturnLength ), sizeof(ULONG),
++                PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
+             put_client_id( &id32, attr->Attributes[i].ValuePtr );
+-            memcpy( ULongToPtr( attr32->Attributes[i].Value ), &id32, size );
+-            if (attr32->Attributes[i].ReturnLength)
+-                *(ULONG *)ULongToPtr(attr32->Attributes[i].ReturnLength) = size;
++            if (value) memcpy( value, &id32, size );
++            if (retlen) *retlen = size;
+             break;
+         }
+         case PS_ATTRIBUTE_IMAGE_INFO:
+         {
+             SECTION_IMAGE_INFORMATION32 info32;
+             ULONG size = min( attr32->Attributes[i].Size, sizeof(info32) );
++            void *value = protonmac_wow64_guest_ptr(
++                ULongToPtr( attr32->Attributes[i].Value ), size,
++                PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++            ULONG *retlen = protonmac_wow64_guest_ptr_optional(
++                ULongToPtr( attr32->Attributes[i].ReturnLength ), sizeof(ULONG),
++                PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
+             put_section_image_info( &info32, attr->Attributes[i].ValuePtr );
+-            memcpy( ULongToPtr( attr32->Attributes[i].Value ), &info32, size );
+-            if (attr32->Attributes[i].ReturnLength)
+-                *(ULONG *)ULongToPtr(attr32->Attributes[i].ReturnLength) = size;
++            if (value) memcpy( value, &info32, size );
++            if (retlen) *retlen = size;
+             break;
+         }
+         case PS_ATTRIBUTE_TEB_ADDRESS:
+@@ -254,9 +322,14 @@ static void put_ps_attributes( PS_ATTRIBUTE_LIST32 *attr32, const PS_ATTRIBUTE_L
+             TEB **teb = attr->Attributes[i].ValuePtr;
+             ULONG teb32 = PtrToUlong( *teb ) + 0x2000;
+             ULONG size = min( attr->Attributes[i].Size, sizeof(teb32) );
+-            memcpy( ULongToPtr( attr32->Attributes[i].Value ), &teb32, size );
+-            if (attr32->Attributes[i].ReturnLength)
+-                *(ULONG *)ULongToPtr(attr32->Attributes[i].ReturnLength) = size;
++            void *value = protonmac_wow64_guest_ptr(
++                ULongToPtr( attr32->Attributes[i].Value ), size,
++                PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++            ULONG *retlen = protonmac_wow64_guest_ptr_optional(
++                ULongToPtr( attr32->Attributes[i].ReturnLength ), sizeof(ULONG),
++                PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++            if (value) memcpy( value, &teb32, size );
++            if (retlen) *retlen = size;
+             break;
+         }
+         }
+@@ -384,11 +457,20 @@ NTSTATUS WINAPI wow64_NtCreateThreadEx( UINT *args )
+     PS_ATTRIBUTE_LIST32 *attr_list32 = get_ptr( &args );
+ 
+     struct object_attr64 attr;
++    OBJECT_ATTRIBUTES *attr64;
+     PS_ATTRIBUTE_LIST *attr_list;
+     HANDLE handle = 0;
+     NTSTATUS status;
+     BOOL protonmac_current_shadow;
+ 
++    handle_ptr = protonmac_wow64_native_ptr(
++        handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++    if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
++    attr64 = objattr_32to64( &attr, attr32 );
++    if (attr32 && (!attr64 || attr64->Length != sizeof(*attr64)))
++        return STATUS_ACCESS_VIOLATION;
++    attr_list = ps_attributes_32to64( &attr_list, attr_list32 );
++    if (attr_list32 && !attr_list) return STATUS_ACCESS_VIOLATION;
+     *handle_ptr = 0;
+     protonmac_current_shadow = protonmac_shadow_required && process == GetCurrentProcess();
+     if (protonmac_current_shadow &&
+@@ -401,10 +483,9 @@ NTSTATUS WINAPI wow64_NtCreateThreadEx( UINT *args )
+         ;
+     else if (is_process_wow64( process ))
+     {
+-        status = NtCreateThreadEx( &handle, access, objattr_32to64( &attr, attr32 ), process,
++        status = NtCreateThreadEx( &handle, access, attr64, process,
+                                    start, param, flags, get_zero_bits( zero_bits ),
+-                                   stack_commit, stack_reserve,
+-                                   ps_attributes_32to64( &attr_list, attr_list32 ));
++                                   stack_commit, stack_reserve, attr_list );
+         put_ps_attributes( attr_list32, attr_list );
+         if (protonmac_current_shadow)
+         {
+@@ -436,8 +517,8 @@ NTSTATUS WINAPI wow64_NtCreateThreadEx( UINT *args )
+             }
+             else if (!NtQueryInformationThread( handle, ThreadBasicInformation,
+                                                 &info, sizeof(info), NULL ) &&
+-                     !__wine_protonmac_get_wow64_thread_staging_v2( info.TebBaseAddress,
+-                                                                      &descriptor ))
++                     !p__wine_protonmac_get_wow64_thread_staging_v2( info.TebBaseAddress,
++                                                                     &descriptor ))
+                 complete_status = pBTCpuProtonMacCompleteWOW64ThreadCreateV2( handle, &descriptor );
+             else
+                 complete_status = pBTCpuProtonMacCompleteWOW64ThreadCreateV2( handle, NULL );
+@@ -485,6 +566,11 @@ NTSTATUS WINAPI wow64_NtCreateUserProcess( UINT *args )
+ 
+     NTSTATUS status;
+ 
++    /* The full process-parameter environment and attribute graphs are
++     * variable-sized guest structures.  The mutable bridge deliberately
++     * refuses this operation until those graphs are copied under one bounded
++     * lease instead of returning any logical pointer to native code. */
++    if (protonmac_shadow_required) return STATUS_NOT_SUPPORTED;
+     *process_handle_ptr = *thread_handle_ptr = 0;
+     status = NtCreateUserProcess( &process_handle, &thread_handle, process_access, thread_access,
+                                   objattr_32to64( &process_attr, process_attr32 ),
+@@ -536,6 +622,9 @@ NTSTATUS WINAPI wow64_NtGetNextProcess( UINT *args )
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
++    handle_ptr = protonmac_wow64_native_ptr(
++        handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++    if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
+     *handle_ptr = 0;
+     status = NtGetNextProcess( process, access, attributes, flags, &handle );
+     put_handle( handle_ptr, handle );
+@@ -558,6 +647,9 @@ NTSTATUS WINAPI wow64_NtGetNextThread( UINT *args )
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
++    handle_ptr = protonmac_wow64_native_ptr(
++        handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++    if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
+     *handle_ptr = 0;
+     status = NtGetNextThread( process, thread, access, attributes, flags, &handle );
+     put_handle( handle_ptr, handle );
+@@ -588,12 +680,22 @@ NTSTATUS WINAPI wow64_NtOpenProcess( UINT *args )
+     CLIENT_ID32 *id32 = get_ptr( &args );
+ 
+     struct object_attr64 attr;
++    OBJECT_ATTRIBUTES *attr64;
+     HANDLE handle = 0;
+     CLIENT_ID id;
++    CLIENT_ID *id64;
+     NTSTATUS status;
+ 
++    handle_ptr = protonmac_wow64_native_ptr(
++        handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++    if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
++    attr64 = objattr_32to64( &attr, attr32 );
++    if (attr32 && (!attr64 || attr64->Length != sizeof(*attr64)))
++        return STATUS_ACCESS_VIOLATION;
++    id64 = client_id_32to64( &id, id32 );
++    if (id32 && !id64) return STATUS_ACCESS_VIOLATION;
+     *handle_ptr = 0;
+-    status = NtOpenProcess( &handle, access, objattr_32to64( &attr, attr32 ), client_id_32to64( &id, id32 ));
++    status = NtOpenProcess( &handle, access, attr64, id64 );
+     put_handle( handle_ptr, handle );
+     return status;
+ }
+@@ -610,12 +712,22 @@ NTSTATUS WINAPI wow64_NtOpenThread( UINT *args )
+     CLIENT_ID32 *id32 = get_ptr( &args );
+ 
+     struct object_attr64 attr;
++    OBJECT_ATTRIBUTES *attr64;
+     HANDLE handle = 0;
+     CLIENT_ID id;
++    CLIENT_ID *id64;
+     NTSTATUS status;
+ 
++    handle_ptr = protonmac_wow64_native_ptr(
++        handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++    if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
++    attr64 = objattr_32to64( &attr, attr32 );
++    if (attr32 && (!attr64 || attr64->Length != sizeof(*attr64)))
++        return STATUS_ACCESS_VIOLATION;
++    id64 = client_id_32to64( &id, id32 );
++    if (id32 && !id64) return STATUS_ACCESS_VIOLATION;
+     *handle_ptr = 0;
+-    status = NtOpenThread( &handle, access, objattr_32to64( &attr, attr32 ), client_id_32to64( &id, id32 ));
++    status = NtOpenThread( &handle, access, attr64, id64 );
+     put_handle( handle_ptr, handle );
+     return status;
+ }
+@@ -631,9 +743,20 @@ NTSTATUS WINAPI wow64_NtQueryInformationProcess( UINT *args )
+     void *ptr = get_ptr( &args );
+     ULONG len = get_ulong( &args );
+     ULONG *retlen = get_ptr( &args );
+-
++    void *logical_ptr = ptr;
++    ULONG *logical_retlen = retlen;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        ptr = protonmac_wow64_guest_ptr_optional(
++            ptr, len, PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        retlen = protonmac_wow64_guest_ptr_optional(
++            retlen, sizeof(*retlen), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if ((logical_ptr && !ptr) || (logical_retlen && !retlen))
++            return STATUS_ACCESS_VIOLATION;
++    }
++
+     switch (class)
+     {
+     case ProcessBasicInformation:  /* PROCESS_BASIC_INFORMATION */
+@@ -643,6 +766,7 @@ NTSTATUS WINAPI wow64_NtQueryInformationProcess( UINT *args )
+             PROCESS_BASIC_INFORMATION32 *info32 = ptr;
+ 
+             if (protonmac_wow64_bootstrap_descriptor &&
++                !protonmac_wow64_mutable_execution &&
+                 (handle != GetCurrentProcess() ||
+                  !protonmac_wow64_is_current_initial_thread()))
+                 return STATUS_NOT_SUPPORTED;
+@@ -724,8 +848,9 @@ NTSTATUS WINAPI wow64_NtQueryInformationProcess( UINT *args )
+         if (len != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+         if (protonmac_wow64_bootstrap_descriptor)
+         {
+-            if (handle != GetCurrentProcess() ||
+-                !protonmac_wow64_is_current_initial_thread())
++            if (!protonmac_wow64_mutable_execution &&
++                (handle != GetCurrentProcess() ||
++                 !protonmac_wow64_is_current_initial_thread()))
+                 return STATUS_NOT_SUPPORTED;
+             *(ULONG *)ptr = (ULONG)protonmac_wow64_bootstrap_descriptor->guest_peb32;
+             if (retlen) *retlen = sizeof(ULONG);
+@@ -825,8 +950,10 @@ NTSTATUS WINAPI wow64_NtQueryInformationThread( UINT *args )
+     {
+         THREAD_BASIC_INFORMATION32 info32;
+         THREAD_BASIC_INFORMATION info;
++        SIZE_T size;
+ 
+         if (protonmac_wow64_bootstrap_descriptor &&
++            !protonmac_wow64_mutable_execution &&
+             (handle != GetCurrentThread() ||
+              !protonmac_wow64_is_current_initial_thread()))
+             return STATUS_NOT_SUPPORTED;
+@@ -834,10 +961,33 @@ NTSTATUS WINAPI wow64_NtQueryInformationThread( UINT *args )
+         status = NtQueryInformationThread( handle, class, &info, sizeof(info), NULL );
+         if (!status)
+         {
++            size = min( len, sizeof(info32) );
++            if (protonmac_shadow_required)
++            {
++                if (size && !(ptr = protonmac_wow64_guest_ptr(
++                                ptr, size, PROTONMAC_WOW64_GUEST_ACCESS_WRITE )))
++                    return STATUS_ACCESS_VIOLATION;
++                if (retlen && !(retlen = protonmac_wow64_guest_ptr(
++                                    retlen, sizeof(*retlen),
++                                    PROTONMAC_WOW64_GUEST_ACCESS_WRITE )))
++                    return STATUS_ACCESS_VIOLATION;
++            }
+             info32.ExitStatus = info.ExitStatus;
+             if (protonmac_wow64_bootstrap_descriptor)
+-                info32.TebBaseAddress =
++            {
++                ULONG guest_teb;
++
++                if (protonmac_wow64_mutable_execution)
++                {
++                    if (!p__wine_protonmac_get_wow64_thread_guest_teb_v1 ||
++                        p__wine_protonmac_get_wow64_thread_guest_teb_v1(
++                            info.TebBaseAddress, &guest_teb ))
++                        return STATUS_NOT_SUPPORTED;
++                    info32.TebBaseAddress = guest_teb;
++                }
++                else info32.TebBaseAddress =
+                     (ULONG)protonmac_wow64_bootstrap_descriptor->guest_teb32;
++            }
+             else
+                 info32.TebBaseAddress = is_process_id_wow64( &info.ClientId ) && info.TebBaseAddress ?
+                                         PtrToUlong(info.TebBaseAddress) + 0x2000 : 0;
+@@ -846,8 +996,12 @@ NTSTATUS WINAPI wow64_NtQueryInformationThread( UINT *args )
+             info32.AffinityMask = info.AffinityMask;
+             info32.Priority = info.Priority;
+             info32.BasePriority = info.BasePriority;
+-            memcpy( ptr, &info32, min( len, sizeof(info32) ));
+-            if (retlen) *retlen = min( len, sizeof(info32) );
++            if (protonmac_shadow_required)
++            {
++                if (size) memcpy( ptr, &info32, size );
++            }
++            else memcpy( ptr, &info32, size );
++            if (retlen) *retlen = size;
+         }
+         return status;
+     }
+@@ -1279,7 +1433,7 @@ NTSTATUS WINAPI wow64_NtTerminateThread( UINT *args )
+         }
+         if (!(status = NtQueryInformationThread( mutation_handle, ThreadBasicInformation,
+                                                  &info, sizeof(info), NULL )))
+-            status = __wine_protonmac_release_wow64_thread_memory_v2( info.TebBaseAddress );
++            status = p__wine_protonmac_release_wow64_thread_memory_v2( info.TebBaseAddress );
+         {
+             NTSTATUS complete_status = pBTCpuProtonMacCompleteWOW64ThreadTeardownV2(
+                 mutation_handle, status ? NULL : info.TebBaseAddress );
+diff --git a/dlls/wow64/registry.c b/dlls/wow64/registry.c
+index 7f5a59041829bdecaa033b220b3fb82e69c57a7c..64a745845bab533b6cefaab17c5178040f744b9e 100644
+--- a/dlls/wow64/registry.c
++++ b/dlls/wow64/registry.c
+@@ -48,6 +48,17 @@ NTSTATUS WINAPI wow64_NtCreateKey( UINT *args )
+     UNICODE_STRING class;
+     HANDLE handle = 0;
+     NTSTATUS status;
++    ULONG *logical_dispos = dispos;
++
++    if (protonmac_shadow_required)
++    {
++        handle_ptr = protonmac_wow64_guest_ptr(
++            handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        dispos = protonmac_wow64_guest_ptr_optional(
++            dispos, sizeof(*dispos), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!handle_ptr || (logical_dispos && !dispos))
++            return STATUS_ACCESS_VIOLATION;
++    }
+ 
+     *handle_ptr = 0;
+     status = NtCreateKey( &handle, access, objattr_32to64( &attr, attr32 ), index,
+@@ -274,6 +285,13 @@ NTSTATUS WINAPI wow64_NtOpenKey( UINT *args )
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        handle_ptr = protonmac_wow64_guest_ptr(
++            handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
++    }
++
+     *handle_ptr = 0;
+     status = NtOpenKey( &handle, access, objattr_32to64( &attr, attr32 ));
+     put_handle( handle_ptr, handle );
+@@ -295,6 +313,13 @@ NTSTATUS WINAPI wow64_NtOpenKeyEx( UINT *args )
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        handle_ptr = protonmac_wow64_guest_ptr(
++            handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
++    }
++
+     *handle_ptr = 0;
+     status = NtOpenKeyEx( &handle, access, objattr_32to64( &attr, attr32 ), options );
+     put_handle( handle_ptr, handle );
+@@ -391,6 +416,18 @@ NTSTATUS WINAPI wow64_NtQueryValueKey( UINT *args )
+ 
+     UNICODE_STRING str;
+ 
++    if (protonmac_shadow_required)
++    {
++        void *logical_ptr = ptr;
++        ULONG *logical_retlen = retlen;
++        ptr = len ? protonmac_wow64_guest_ptr_optional(
++            ptr, len, PROTONMAC_WOW64_GUEST_ACCESS_WRITE ) : NULL;
++        retlen = protonmac_wow64_guest_ptr_optional(
++            retlen, sizeof(*retlen), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if ((logical_ptr && len && !ptr) || (logical_retlen && !retlen))
++            return STATUS_ACCESS_VIOLATION;
++    }
++
+     return NtQueryValueKey( handle, unicode_str_32to64( &str, str32 ), class, ptr, len, retlen );
+ }
+ 
+diff --git a/dlls/wow64/security.c b/dlls/wow64/security.c
+index 331e2978cdd69f67f1e880cc254227502c3298ae..bb2bce4f5d72c382b3bc0428132ea8d9255532e9 100644
+--- a/dlls/wow64/security.c
++++ b/dlls/wow64/security.c
+@@ -424,6 +424,18 @@ NTSTATUS WINAPI wow64_NtQueryInformationToken( UINT *args )
+     NTSTATUS status;
+     ULONG ret_size, sid_len;
+ 
++    if (protonmac_shadow_required)
++    {
++        void *logical_info = info;
++        ULONG *logical_retlen = retlen;
++        info = len ? protonmac_wow64_guest_ptr_optional(
++            info, len, PROTONMAC_WOW64_GUEST_ACCESS_WRITE ) : NULL;
++        retlen = protonmac_wow64_guest_ptr_optional(
++            retlen, sizeof(*retlen), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if ((logical_info && len && !info) || (logical_retlen && !retlen))
++            return STATUS_ACCESS_VIOLATION;
++    }
++
+     switch (class)
+     {
+     case TokenPrivileges: /* TOKEN_PRIVILEGES */
+diff --git a/dlls/wow64/sync.c b/dlls/wow64/sync.c
+index d5b52a5c815123ecbd817411070f7f7929e0de29..e6b41e95ff1712f725280c499f8cebe9fe589375 100644
+--- a/dlls/wow64/sync.c
++++ b/dlls/wow64/sync.c
+@@ -395,6 +395,17 @@ NTSTATUS WINAPI wow64_NtCreateSection( UINT *args )
+     struct object_attr64 attr;
+     HANDLE handle = 0;
+     NTSTATUS status;
++    const LARGE_INTEGER *logical_size = size;
++
++    if (protonmac_shadow_required)
++    {
++        handle_ptr = protonmac_wow64_guest_ptr(
++            handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        size = protonmac_wow64_guest_ptr_optional(
++            size, sizeof(*size), PROTONMAC_WOW64_GUEST_ACCESS_READ );
++        if (!handle_ptr || (logical_size && !size))
++            return STATUS_ACCESS_VIOLATION;
++    }
+ 
+     *handle_ptr = 0;
+     status = NtCreateSection( &handle, access, objattr_32to64( &attr, attr32 ), size, protect, flags, file );
+@@ -581,6 +592,13 @@ NTSTATUS WINAPI wow64_NtOpenDirectoryObject( UINT *args )
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        handle_ptr = protonmac_wow64_guest_ptr(
++            handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
++    }
++
+     *handle_ptr = 0;
+     status = NtOpenDirectoryObject( &handle, access, objattr_32to64( &attr, attr32 ));
+     put_handle( handle_ptr, handle );
+@@ -701,6 +719,13 @@ NTSTATUS WINAPI wow64_NtOpenSection( UINT *args )
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        handle_ptr = protonmac_wow64_guest_ptr(
++            handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
++    }
++
+     *handle_ptr = 0;
+     status = NtOpenSection( &handle, access, objattr_32to64( &attr, attr32 ));
+     put_handle( handle_ptr, handle );
+@@ -1121,6 +1146,19 @@ NTSTATUS WINAPI wow64_NtQuerySection( UINT *args )
+     NTSTATUS status;
+     SIZE_T ret_size = 0;
+ 
++    if (protonmac_shadow_required)
++    {
++        void *logical_ptr = ptr;
++        ULONG *logical_ret_ptr = ret_ptr;
++        ptr = size ? protonmac_wow64_guest_ptr_optional(
++            ptr, size, PROTONMAC_WOW64_GUEST_ACCESS_WRITE ) : NULL;
++        ret_ptr = protonmac_wow64_guest_ptr_optional(
++            ret_ptr, sizeof(*ret_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if ((logical_ptr && size && !ptr) ||
++            (logical_ret_ptr && !ret_ptr))
++            return STATUS_ACCESS_VIOLATION;
++    }
++
+     switch (class)
+     {
+     case SectionBasicInformation:
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+index 8198caf7300be6e7e7b16d339794111dffa126d2..f5f0cdbc459aaedac675ad79bd161d0c6b7ffb9b 100644
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -44,6 +44,10 @@ ULONG_PTR args_alignment = 0;
+ ULONG_PTR highest_user_address = 0x7ffeffff;
+ ULONG_PTR default_zero_bits = 0x7fffffff;
+ BOOL protonmac_shadow_required;
++ULONG_PTR protonmac_shadow_aperture_base;
++ULONG_PTR protonmac_shadow_identity_floor;
++const PMShadowLogicalProtectionBitsV1 *protonmac_shadow_logical_table;
++SIZE_T protonmac_shadow_logical_table_size;
+ 
+ typedef NTSTATUS (WINAPI *syscall_thunk)( UINT *args );
+ 
+@@ -98,6 +102,7 @@ SYSTEM_DLL_INIT_BLOCK *pLdrSystemDllInitBlock = NULL;
+ static WOW64INFO *wow64info;
+ static WORD ss32_sel;
+ const PMWOW64BootstrapDescriptorV1 *protonmac_wow64_bootstrap_descriptor;
++BOOL protonmac_wow64_mutable_execution;
+ static const PMWOW64BopDescriptorV1 *protonmac_wow64_bop_descriptor;
+ static void *protonmac_bop_code;
+ static void *protonmac_unix_opcode;
+@@ -174,6 +179,9 @@ NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64ThreadTeardownV2)( HANDLE ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacCompleteWOW64ThreadTeardownV2)( HANDLE, TEB * ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64InternalMutationV1)( PMWOW64InternalMutationV1 * ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacEndWOW64InternalMutationV1)( const PMWOW64InternalMutationV1 *, NTSTATUS, BOOLEAN ) = NULL;
++NTSTATUS (WINAPI *p__wine_protonmac_get_wow64_thread_staging_v2)( TEB *, PMWOW64ThreadMemoryDescriptorV2 * ) = NULL;
++NTSTATUS (WINAPI *p__wine_protonmac_get_wow64_thread_guest_teb_v1)( TEB *, ULONG * ) = NULL;
++NTSTATUS (WINAPI *p__wine_protonmac_release_wow64_thread_memory_v2)( TEB * ) = NULL;
+ 
+ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, void *reserved )
+ {
+@@ -810,6 +818,11 @@ NTSTATUS WINAPI wow64_NtQueryDefaultLocale( UINT *args )
+     BOOLEAN user = get_ulong( &args );
+     LCID *lcid = get_ptr( &args );
+ 
++    if (protonmac_shadow_required && lcid &&
++        !(lcid = protonmac_wow64_guest_ptr(
++              lcid, sizeof(*lcid), PROTONMAC_WOW64_GUEST_ACCESS_WRITE )))
++        return STATUS_ACCESS_VIOLATION;
++
+     return NtQueryDefaultLocale( user, lcid );
+ }
+ 
+@@ -1300,6 +1313,8 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     void **p__wine_protonmac_wow64_native_ntdll_handle_v1;
+     void **p__wine_protonmac_wow64_bop_descriptor_v1;
+     NTSTATUS (WINAPI *p__wine_protonmac_publish_wow64_dispatchers_v1)(PMWOW64DispatcherPublicationV1 *);
++    NTSTATUS (WINAPI *p__wine_protonmac_register_wow64_internal_mutation_v1)(
++        ULONG64, ULONG64 );
+     ULONG *p__wine_syscall_dispatcher, *p__wine_unix_call_dispatcher;
+     ULONG *pWow64Transition;
+     const SYSTEM_SERVICE_TABLE *psdwhwin32;
+@@ -1311,6 +1326,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+         protonmac_initial_stack_transaction_proof_requested();
+     BOOL dispatcher_proof = dispatcher_publication_proof ||
+                             ntquery_information_process_bop_proof;
++    BOOL mutable_execution = FALSE;
+     NTSTATUS status;
+ 
+     if ((dispatcher_publication_proof ? 1 : 0) +
+@@ -1350,6 +1366,10 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     GET_PTR( __wine_protonmac_wow64_bop_descriptor_v1 );
+     GET_PTR( __wine_protonmac_publish_wow64_dispatchers_v1 );
+     GET_PTR( __wine_protonmac_publish_wow64_initial_stack_v1 );
++    GET_PTR( __wine_protonmac_register_wow64_internal_mutation_v1 );
++    GET_PTR( __wine_protonmac_get_wow64_thread_staging_v2 );
++    GET_PTR( __wine_protonmac_get_wow64_thread_guest_teb_v1 );
++    GET_PTR( __wine_protonmac_release_wow64_thread_memory_v2 );
+     protonmac_shadow_required = p__wine_protonmac_shadow_required_v1 &&
+                                 *p__wine_protonmac_shadow_required_v1;
+ 
+@@ -1411,20 +1431,34 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+         const PMShadowLogicalProtectionDescriptorV1 *logical_protection =
+             p__wine_protonmac_wow64_shadow_logical_protection_v1 ?
+             *p__wine_protonmac_wow64_shadow_logical_protection_v1 : NULL;
++        const PMWOW64BootstrapDescriptorV1 *bootstrap_descriptor =
++            p__wine_protonmac_wow64_bootstrap_descriptor_v1 ?
++            *p__wine_protonmac_wow64_bootstrap_descriptor_v1 : NULL;
+ 
+         if (!provider || !extension || !logical_protection ||
++            !bootstrap_descriptor ||
+             !validate_protonmac_shadow_mutable_extension_v2(
+                 extension, provider ) ||
+             !validate_protonmac_shadow_logical_protection_v1(
+                 logical_protection, provider ) ||
++            !validate_protonmac_wow64_bootstrap_descriptor(
++                bootstrap_descriptor ) ||
+             !pBTCpuProtonMacConfigureShadowMutableExtensionV2 ||
++            !pBTCpuProtonMacConfigureWOW64BootstrapDescriptorV1 ||
+             !pBTCpuProtonMacBeginWOW64InternalMutationV1 ||
+             !pBTCpuProtonMacEndWOW64InternalMutationV1 ||
++            !p__wine_protonmac_register_wow64_internal_mutation_v1 ||
++            !p__wine_protonmac_get_wow64_thread_staging_v2 ||
++            !p__wine_protonmac_get_wow64_thread_guest_teb_v1 ||
++            !p__wine_protonmac_release_wow64_thread_memory_v2 ||
+             !pBTCpuProcessInit)
+             status = STATUS_NOT_SUPPORTED;
+         else
+             status = pBTCpuProtonMacConfigureShadowMutableExtensionV2(
+                 provider, extension, logical_protection );
++        if (!status)
++            status = pBTCpuProtonMacConfigureWOW64BootstrapDescriptorV1(
++                bootstrap_descriptor );
+         if (status)
+         {
+             ERR( "ProtonMac mutable-provider admission failed, status %08lx\n",
+@@ -1433,13 +1467,40 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+             return FALSE;
+         }
+ 
++        protonmac_shadow_aperture_base = provider->shadow_aperture_base;
++        protonmac_shadow_identity_floor = provider->identity_floor;
++        protonmac_shadow_logical_table =
++            (const PMShadowLogicalProtectionBitsV1 *)(ULONG_PTR)
++                logical_protection->table_address;
++        protonmac_shadow_logical_table_size = logical_protection->table_size;
++        if (!protonmac_shadow_aperture_base ||
++            protonmac_shadow_identity_floor != PM_SHADOW_IDENTITY_FLOOR_V1 ||
++            !protonmac_shadow_logical_table ||
++            protonmac_shadow_logical_table_size !=
++                PM_SHADOW_LOGICAL_PROTECTION_TABLE_SIZE_V1)
++        {
++            NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_PARAMETER );
++            return FALSE;
++        }
++
+         pBTCpuProcessInit();
+-        ERR( "ProtonMac zero-capability execution terminal unexpectedly returned\n" );
+-        NtTerminateProcess( GetCurrentProcess(), STATUS_NOT_SUPPORTED );
+-        return FALSE;
++        status = p__wine_protonmac_register_wow64_internal_mutation_v1(
++            (ULONG_PTR)pBTCpuProtonMacBeginWOW64InternalMutationV1,
++            (ULONG_PTR)pBTCpuProtonMacEndWOW64InternalMutationV1 );
++        if (status)
++        {
++            ERR( "ProtonMac WoW64 internal-mutation registration failed, status %08lx\n",
++                 status );
++            NtTerminateProcess( GetCurrentProcess(), status );
++            return FALSE;
++        }
++        protonmac_wow64_bootstrap_descriptor = bootstrap_descriptor;
++        protonmac_wow64_mutable_execution = TRUE;
++        mutable_execution = TRUE;
+     }
+ 
+-    if (p__wine_protonmac_shadow_required_v1 && *p__wine_protonmac_shadow_required_v1)
++    if (p__wine_protonmac_shadow_required_v1 &&
++        *p__wine_protonmac_shadow_required_v1 && !mutable_execution)
+     {
+         if (!p__wine_protonmac_wow64_shadow_address_provider_v1 ||
+             !*p__wine_protonmac_wow64_shadow_address_provider_v1 ||
+@@ -1513,10 +1574,23 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+         NtTerminateProcess( GetCurrentProcess(), STATUS_NOT_SUPPORTED );
+         return FALSE;
+     }
+-    pBTCpuProcessInit();
++    if (!mutable_execution) pBTCpuProcessInit();
+ 
+     module = (HMODULE)(ULONG_PTR)pLdrSystemDllInitBlock->ntdll_handle;
+-    if (p__wine_protonmac_shadow_required_v1 && *p__wine_protonmac_shadow_required_v1)
++    if (mutable_execution)
++    {
++        if (!p__wine_protonmac_wow64_native_ntdll_handle_v1 ||
++            !*p__wine_protonmac_wow64_native_ntdll_handle_v1 ||
++            (uintptr_t)*p__wine_protonmac_wow64_native_ntdll_handle_v1 <
++                protonmac_shadow_identity_floor)
++        {
++            NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_DEVICE_STATE );
++            return FALSE;
++        }
++        module = *p__wine_protonmac_wow64_native_ntdll_handle_v1;
++    }
++    else if (p__wine_protonmac_shadow_required_v1 &&
++             *p__wine_protonmac_shadow_required_v1)
+     {
+         const uint64_t generation = __atomic_load_n(
+             &protonmac_wow64_bootstrap_descriptor->catalog_generation,
+@@ -1904,6 +1978,23 @@ NTSTATUS WINAPI Wow64SystemServiceEx( UINT num, UINT *args )
+     return status;
+ }
+ 
++/**********************************************************************
++ * ProtonMacWow64SystemServiceArgumentsSize  (wow64.@)
++ *
++ * Return the authoritative 32-bit word-vector size for a service.  FEX uses
++ * this before copying a logical stack vector; do not infer it from a thunk.
++ */
++NTSTATUS WINAPI ProtonMacWow64SystemServiceArgumentsSize( UINT num, ULONG *size )
++{
++    UINT id = num & 0xfff;
++    const SYSTEM_SERVICE_TABLE *table = &syscall_tables[(num >> 12) & 3];
++
++    if (!size || id >= table->ServiceLimit || !table->ArgumentTable)
++        return STATUS_INVALID_SYSTEM_SERVICE;
++    *size = table->ArgumentTable[id];
++    return STATUS_SUCCESS;
++}
++
+ 
+ /**********************************************************************
+  *           cpu_simulate
+diff --git a/dlls/wow64/system.c b/dlls/wow64/system.c
+index 644c3ae99456a929f03396b8a4744ea81d4e38ae..a5f845aebbf2729c81d83ac1fcff57988606802d 100644
+--- a/dlls/wow64/system.c
++++ b/dlls/wow64/system.c
+@@ -315,6 +315,19 @@ NTSTATUS WINAPI wow64_NtQuerySystemInformation( UINT *args )
+ 
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        void *logical_ptr = ptr;
++        ULONG *logical_retlen = retlen;
++        ptr = len ? protonmac_wow64_guest_ptr_optional(
++            ptr, len, PROTONMAC_WOW64_GUEST_ACCESS_READ |
++                      PROTONMAC_WOW64_GUEST_ACCESS_WRITE ) : NULL;
++        retlen = protonmac_wow64_guest_ptr_optional(
++            retlen, sizeof(*retlen), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if ((logical_ptr && len && !ptr) || (logical_retlen && !retlen))
++            return STATUS_ACCESS_VIOLATION;
++    }
++
+     switch (class)
+     {
+     case SystemPerformanceInformation:  /* SYSTEM_PERFORMANCE_INFORMATION */
+@@ -699,6 +712,11 @@ NTSTATUS WINAPI wow64_NtQuerySystemTime( UINT *args )
+ {
+     LARGE_INTEGER *time = get_ptr( &args );
+ 
++    if (protonmac_shadow_required &&
++        !(time = protonmac_wow64_guest_ptr( time, sizeof(*time),
++                                            PROTONMAC_WOW64_GUEST_ACCESS_WRITE )))
++        return STATUS_ACCESS_VIOLATION;
++
+     return NtQuerySystemTime( time );
+ }
+ 
+diff --git a/dlls/wow64/virtual.c b/dlls/wow64/virtual.c
+index dcb0e9efcb3d15b51d3448ff7462a5a1884ce6ba..859a67b811fab2e6eb225deb961580d210bfca4e 100644
+--- a/dlls/wow64/virtual.c
++++ b/dlls/wow64/virtual.c
+@@ -65,9 +65,20 @@ static BOOL WINAPIV send_cross_process_notification( HANDLE process, UINT id, co
+ static MEMORY_RANGE_ENTRY *memory_range_entry_array_32to64( const MEMORY_RANGE_ENTRY32 *addresses32,
+                                                             ULONG count )
+ {
+-    MEMORY_RANGE_ENTRY *addresses = Wow64AllocateTemp( sizeof(MEMORY_RANGE_ENTRY) * count );
++    MEMORY_RANGE_ENTRY *addresses;
+     ULONG i;
+ 
++    if (protonmac_shadow_required)
++    {
++        SIZE_T bytes;
++
++        bytes = sizeof(*addresses32) * count;
++        if (!(addresses32 = protonmac_wow64_guest_ptr(
++                  addresses32, bytes, PROTONMAC_WOW64_GUEST_ACCESS_READ )))
++            return NULL;
++    }
++    addresses = Wow64AllocateTemp( sizeof(MEMORY_RANGE_ENTRY) * count );
++
+     for (i = 0; i < count; i++)
+     {
+         addresses[i].VirtualAddress = ULongToPtr( addresses32[i].VirtualAddress );
+@@ -106,6 +117,16 @@ static NTSTATUS mem_extended_parameters_32to64( MEM_EXTENDED_PARAMETER **ret_par
+     MEM_ADDRESS_REQUIREMENTS32 *req32 = NULL;
+ 
+     if (*count && !params32) return STATUS_INVALID_PARAMETER;
++    if (*count > 64 ||
++        *count > (MAXDWORD - sizeof(*req)) / sizeof(*params))
++        return STATUS_INVALID_PARAMETER;
++    if (protonmac_shadow_required && *count)
++    {
++        params32 = protonmac_wow64_guest_ptr(
++            params32, *count * sizeof(*params32),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ );
++        if (!params32) return STATUS_ACCESS_VIOLATION;
++    }
+ 
+     params = Wow64AllocateTemp( (*count + 1) * sizeof(*params) + sizeof(*req) );
+     req = (MEM_ADDRESS_REQUIREMENTS *)(params + *count + 1);
+@@ -118,6 +139,13 @@ static NTSTATUS mem_extended_parameters_32to64( MEM_EXTENDED_PARAMETER **ret_par
+         {
+         case MemExtendedParameterAddressRequirements:
+             req32 = ULongToPtr( params32[i].Pointer );
++            if (protonmac_shadow_required && req32)
++            {
++                req32 = protonmac_wow64_guest_ptr(
++                    req32, sizeof(*req32),
++                    PROTONMAC_WOW64_GUEST_ACCESS_READ );
++                if (!req32) return STATUS_ACCESS_VIOLATION;
++            }
+             params[i].Pointer = req;
+             break;
+         case MemExtendedParameterAttributeFlags:
+@@ -165,12 +193,24 @@ NTSTATUS WINAPI wow64_NtAllocateVirtualMemory( UINT *args )
+     ULONG *size32 = get_ptr( &args );
+     ULONG type = get_ulong( &args );
+     ULONG protect = get_ulong( &args );
+-
+-    void *addr = ULongToPtr( *addr32 );
+-    SIZE_T size = *size32;
+-    BOOL is_current = RtlIsCurrentProcess( process );
++    void *addr;
++    SIZE_T size;
++    BOOL is_current;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        addr32 = protonmac_wow64_guest_ptr( addr32, sizeof(*addr32),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ | PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        size32 = protonmac_wow64_guest_ptr( size32, sizeof(*size32),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ | PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!addr32 || !size32) return STATUS_ACCESS_VIOLATION;
++    }
++
++    addr = ULongToPtr( *addr32 );
++    size = *size32;
++    is_current = RtlIsCurrentProcess( process );
++
+     /* The legacy work-list notifications are asynchronous and therefore
+        cannot hold a target-local odd epoch across the remote VM operation.
+        Shadow mode rejects that unsafe path before changing target state; a
+@@ -210,12 +250,26 @@ NTSTATUS WINAPI wow64_NtAllocateVirtualMemoryEx( UINT *args )
+     MEM_EXTENDED_PARAMETER32 *params32 = get_ptr( &args );
+     ULONG count = get_ulong( &args );
+ 
+-    void *addr = ULongToPtr( *addr32 );
+-    SIZE_T size = *size32;
++    void *addr;
++    SIZE_T size;
+     NTSTATUS status;
+     MEM_EXTENDED_PARAMETER *params64;
+-    BOOL is_current = RtlIsCurrentProcess( process );
+-    BOOL set_limit = (!*addr32 && is_current);
++    BOOL is_current;
++    BOOL set_limit;
++
++    if (protonmac_shadow_required)
++    {
++        addr32 = protonmac_wow64_guest_ptr( addr32, sizeof(*addr32),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ | PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        size32 = protonmac_wow64_guest_ptr( size32, sizeof(*size32),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ | PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!addr32 || !size32) return STATUS_ACCESS_VIOLATION;
++    }
++
++    addr = ULongToPtr( *addr32 );
++    size = *size32;
++    is_current = RtlIsCurrentProcess( process );
++    set_limit = (!*addr32 && is_current);
+ 
+     if (!is_current && protonmac_shadow_required) return STATUS_NOT_SUPPORTED;
+     if (!addr) type |= MEM_RESERVE;
+@@ -272,6 +326,17 @@ NTSTATUS WINAPI wow64_NtCreateSectionEx( UINT *args )
+     struct object_attr64 attr;
+     HANDLE handle = 0;
+     NTSTATUS status;
++    const LARGE_INTEGER *logical_size = size;
++
++    if (protonmac_shadow_required)
++    {
++        handle_ptr = protonmac_wow64_guest_ptr(
++            handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        size = protonmac_wow64_guest_ptr_optional(
++            size, sizeof(*size), PROTONMAC_WOW64_GUEST_ACCESS_READ );
++        if (!handle_ptr || (logical_size && !size))
++            return STATUS_ACCESS_VIOLATION;
++    }
+ 
+     if ((status = mem_extended_parameters_32to64( &params64, params32, &count, FALSE ))) return status;
+ 
+@@ -337,12 +402,24 @@ NTSTATUS WINAPI wow64_NtFreeVirtualMemory( UINT *args )
+     ULONG *addr32 = get_ptr( &args );
+     ULONG *size32 = get_ptr( &args );
+     ULONG type = get_ulong( &args );
+-
+-    void *addr = ULongToPtr( *addr32 );
+-    SIZE_T size = *size32;
+-    BOOL is_current = RtlIsCurrentProcess( process );
++    void *addr;
++    SIZE_T size;
++    BOOL is_current;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        addr32 = protonmac_wow64_guest_ptr( addr32, sizeof(*addr32),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ | PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        size32 = protonmac_wow64_guest_ptr( size32, sizeof(*size32),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ | PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!addr32 || !size32) return STATUS_ACCESS_VIOLATION;
++    }
++
++    addr = ULongToPtr( *addr32 );
++    size = *size32;
++    is_current = RtlIsCurrentProcess( process );
++
+     if (!is_current && protonmac_shadow_required) return STATUS_NOT_SUPPORTED;
+     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualFree,
+                                                       addr, size, 2, type, 0 );
+@@ -374,14 +451,37 @@ NTSTATUS WINAPI wow64_NtGetNlsSectionPtr( UINT *args )
+     ULONG *addr32 = get_ptr( &args );
+     ULONG *size32 = get_ptr( &args );
+ 
+-    void *addr;
+-    SIZE_T size;
++    ULONG *logical_addr32 = addr32;
++    ULONG *logical_size32 = size32;
++    void *addr = NULL;
++    SIZE_T size = 0;
++    struct protonmac_wow64_internal_mutation mutation;
+     NTSTATUS status;
+ 
+-    status = NtGetNlsSectionPtr( type, id, unknown, addr_32to64( &addr, addr32 ),
+-                                 size_32to64( &size, size32 ));
++    if (protonmac_shadow_required)
++    {
++        addr32 = protonmac_wow64_guest_ptr(
++            addr32, sizeof(*addr32), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        size32 = protonmac_wow64_guest_ptr(
++            size32, sizeof(*size32), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!addr32 || !size32) return STATUS_ACCESS_VIOLATION;
++        if ((status = protonmac_wow64_internal_mutation_begin( &mutation )))
++            return status;
++    }
++
++    status = NtGetNlsSectionPtr( type, id, unknown, &addr, &size );
++    if (protonmac_shadow_required)
++        status = protonmac_wow64_internal_mutation_end( &mutation, status );
+     if (!status)
+     {
++        if (protonmac_shadow_required)
++        {
++            addr32 = protonmac_wow64_guest_ptr(
++                logical_addr32, sizeof(*addr32), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++            size32 = protonmac_wow64_guest_ptr(
++                logical_size32, sizeof(*size32), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++            if (!addr32 || !size32) return STATUS_ACCESS_VIOLATION;
++        }
+         put_addr( addr32, addr );
+         put_size( size32, size );
+     }
+@@ -437,11 +537,48 @@ NTSTATUS WINAPI wow64_NtInitializeNlsFiles( UINT *args )
+     LCID *lcid = get_ptr( &args );
+     LARGE_INTEGER *size = get_ptr( &args );
+ 
+-    void *addr;
++    ULONG *logical_addr32 = addr32;
++    LCID *logical_lcid = lcid;
++    LARGE_INTEGER *logical_size = size;
++    void *addr = NULL;
++    LCID native_lcid = 0;
++    LARGE_INTEGER native_size = {0};
++    struct protonmac_wow64_internal_mutation mutation;
+     NTSTATUS status;
+ 
+-    status = NtInitializeNlsFiles( addr_32to64( &addr, addr32 ), lcid, size );
+-    if (!status) put_addr( addr32, addr );
++    if (protonmac_shadow_required)
++    {
++        addr32 = protonmac_wow64_guest_ptr(
++            addr32, sizeof(*addr32), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        lcid = protonmac_wow64_guest_ptr(
++            lcid, sizeof(*lcid), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        size = protonmac_wow64_guest_ptr(
++            size, sizeof(*size), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!addr32 || !lcid || !size) return STATUS_ACCESS_VIOLATION;
++        if ((status = protonmac_wow64_internal_mutation_begin( &mutation )))
++            return status;
++    }
++    else native_size = *size;
++
++    status = NtInitializeNlsFiles( &addr, &native_lcid, &native_size );
++    if (protonmac_shadow_required)
++        status = protonmac_wow64_internal_mutation_end( &mutation, status );
++    if (!status)
++    {
++        if (protonmac_shadow_required)
++        {
++            addr32 = protonmac_wow64_guest_ptr(
++                logical_addr32, sizeof(*addr32), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++            lcid = protonmac_wow64_guest_ptr(
++                logical_lcid, sizeof(*lcid), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++            size = protonmac_wow64_guest_ptr(
++                logical_size, sizeof(*size), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++            if (!addr32 || !lcid || !size) return STATUS_ACCESS_VIOLATION;
++        }
++        put_addr( addr32, addr );
++        *lcid = native_lcid;
++        *size = native_size;
++    }
+     return status;
+ }
+ 
+@@ -579,14 +716,33 @@ NTSTATUS WINAPI wow64_NtMapViewOfSection( UINT *args )
+     ULONG alloc = get_ulong( &args );
+     ULONG protect = get_ulong( &args );
+ 
+-    void *addr = ULongToPtr( *addr32 );
+-    void *notify_addr = addr;
+-    SIZE_T size = *size32;
++    const LARGE_INTEGER *logical_offset = offset;
++    void *addr;
++    void *notify_addr;
++    SIZE_T size;
+     NTSTATUS status;
+     void *prev = NtCurrentTeb()->Tib.ArbitraryUserPointer;
+     BOOL is_current = RtlIsCurrentProcess( process );
+     ULONG notify_type = alloc | MEM_RESERVE | MEM_COMMIT | MEM_MAPPED;
+ 
++    if (protonmac_shadow_required)
++    {
++        addr32 = protonmac_wow64_guest_ptr( addr32, sizeof(*addr32),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ | PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        size32 = protonmac_wow64_guest_ptr( size32, sizeof(*size32),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ | PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        offset = protonmac_wow64_guest_ptr_optional(
++            offset, sizeof(*offset), PROTONMAC_WOW64_GUEST_ACCESS_READ );
++        if (!addr32 || !size32 || (logical_offset && !offset))
++            return STATUS_ACCESS_VIOLATION;
++    }
++
++    if (!addr32 || !size32) return STATUS_ACCESS_VIOLATION;
++    addr = ULongToPtr( *addr32 );
++    notify_addr = addr;
++    size = *size32;
++    if (protonmac_shadow_required && !is_current) return STATUS_NOT_SUPPORTED;
++
+     NtCurrentTeb()->Tib.ArbitraryUserPointer = ULongToPtr( NtCurrentTeb32()->Tib.ArbitraryUserPointer );
+     if (is_current && pBTCpuNotifyMemoryAlloc)
+         pBTCpuNotifyMemoryAlloc( addr, size, notify_type, protect, FALSE, 0 );
+@@ -628,16 +784,34 @@ NTSTATUS WINAPI wow64_NtMapViewOfSectionEx( UINT *args )
+     MEM_EXTENDED_PARAMETER32 *params32 = get_ptr( &args );
+     ULONG count = get_ulong( &args );
+ 
+-    void *addr = ULongToPtr( *addr32 );
+-    void *notify_addr = addr;
+-    SIZE_T size = *size32;
++    const LARGE_INTEGER *logical_offset = offset;
++    void *addr;
++    void *notify_addr;
++    SIZE_T size;
+     NTSTATUS status;
+     MEM_EXTENDED_PARAMETER *params64;
+     BOOL is_current = RtlIsCurrentProcess( process );
+-    BOOL set_limit = (!*addr32 && is_current);
++    BOOL set_limit;
+     void *prev = NtCurrentTeb()->Tib.ArbitraryUserPointer;
+     ULONG notify_type = alloc | MEM_RESERVE | MEM_COMMIT | MEM_MAPPED;
+ 
++    if (protonmac_shadow_required)
++    {
++        addr32 = protonmac_wow64_guest_ptr( addr32, sizeof(*addr32),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ | PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        size32 = protonmac_wow64_guest_ptr( size32, sizeof(*size32),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ | PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        offset = protonmac_wow64_guest_ptr_optional(
++            offset, sizeof(*offset), PROTONMAC_WOW64_GUEST_ACCESS_READ );
++        if (!addr32 || !size32 || (logical_offset && !offset))
++            return STATUS_ACCESS_VIOLATION;
++    }
++    addr = ULongToPtr( *addr32 );
++    notify_addr = addr;
++    size = *size32;
++    set_limit = (!*addr32 && is_current);
++    if (protonmac_shadow_required && !is_current) return STATUS_NOT_SUPPORTED;
++
+     if ((status = mem_extended_parameters_32to64( &params64, params32, &count, set_limit ))) return status;
+ 
+     NtCurrentTeb()->Tib.ArbitraryUserPointer = ULongToPtr( NtCurrentTeb32()->Tib.ArbitraryUserPointer );
+@@ -672,12 +846,28 @@ NTSTATUS WINAPI wow64_NtProtectVirtualMemory( UINT *args )
+     ULONG *size32 = get_ptr( &args );
+     ULONG new_prot = get_ulong( &args );
+     ULONG *old_prot = get_ptr( &args );
+-
+-    void *addr = ULongToPtr( *addr32 );
+-    SIZE_T size = *size32;
+-    BOOL is_current = RtlIsCurrentProcess( process );
++    ULONG *logical_old_prot = old_prot;
++    void *addr;
++    SIZE_T size;
++    BOOL is_current;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        addr32 = protonmac_wow64_guest_ptr( addr32, sizeof(*addr32),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ | PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        size32 = protonmac_wow64_guest_ptr( size32, sizeof(*size32),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ | PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        old_prot = protonmac_wow64_guest_ptr_optional(
++            old_prot, sizeof(*old_prot), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!addr32 || !size32 || (logical_old_prot && !old_prot))
++            return STATUS_ACCESS_VIOLATION;
++    }
++
++    addr = ULongToPtr( *addr32 );
++    size = *size32;
++    is_current = RtlIsCurrentProcess( process );
++
+     if (!is_current && protonmac_shadow_required) return STATUS_NOT_SUPPORTED;
+     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualProtect,
+                                                       addr, size, 2, new_prot, 0 );
+@@ -709,10 +899,21 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
+     void *ptr = get_ptr( &args );
+     ULONG len = get_ulong( &args );
+     ULONG *retlen = get_ptr( &args );
+-
++    void *logical_ptr = ptr;
++    ULONG *logical_retlen = retlen;
+     SIZE_T res_len = 0;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        ptr = protonmac_wow64_guest_ptr_optional(
++            ptr, len, PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        retlen = protonmac_wow64_guest_ptr_optional(
++            retlen, sizeof(*retlen), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if ((logical_ptr && !ptr) || (logical_retlen && !retlen))
++            return STATUS_ACCESS_VIOLATION;
++    }
++
+     switch (class)
+     {
+     case MemoryBasicInformation:  /* MEMORY_BASIC_INFORMATION */
+@@ -917,12 +1118,24 @@ NTSTATUS WINAPI wow64_NtSetInformationVirtualMemory( UINT *args )
+ 
+     if (!count) return STATUS_INVALID_PARAMETER_3;
+     addresses = memory_range_entry_array_32to64( addresses32, count );
++    if (!addresses) return STATUS_ACCESS_VIOLATION;
+ 
+     switch (info_class)
+     {
+     case VmPrefetchInformation:
+         break;
+     case VmPageDirtyStateInformation:
++        if (protonmac_shadow_required)
++        {
++            if (len != sizeof(ULONG) ||
++                !(ptr = protonmac_wow64_guest_ptr(
++                      ptr, sizeof(ULONG), PROTONMAC_WOW64_GUEST_ACCESS_READ )))
++                return STATUS_ACCESS_VIOLATION;
++            /* Values in the 0x504dxxxx namespace are a native-only bridge
++               protocol.  A guest syscall may request only Wine's public
++               dirty-state operation. */
++            if (*(ULONG *)ptr != 0) return STATUS_INVALID_PARAMETER_5;
++        }
+         break;
+     default:
+         FIXME( "(%p,info_class=%u,%lu,%p,%p,%lu): not implemented\n",
+diff --git a/dlls/wow64/wow64.spec b/dlls/wow64/wow64.spec
+index 5b4e565e59369bba650082b656ef7261b013779b..4efe4763de32e33efeb23f87fe8a310c134760cb 100644
+--- a/dlls/wow64/wow64.spec
++++ b/dlls/wow64/wow64.spec
+@@ -24,5 +24,6 @@
+ @ stub Wow64ShallowThunkSIZE_T64TO32
+ @ stub Wow64SuspendLocalThread
+ @ stdcall -norelay Wow64SystemServiceEx(long ptr)
++@ stdcall ProtonMacWow64SystemServiceArgumentsSize(long ptr)
+ @ stub Wow64ValidateUserCallTarget
+ @ stub Wow64ValidateUserCallTargetFilter
+diff --git a/dlls/wow64/wow64_private.h b/dlls/wow64/wow64_private.h
+index ee5b2beb09bc7bffee1ade809d6f81ee62c71475..8f0dd6664dba6b548712a90f33ceba868a4765e2 100644
+--- a/dlls/wow64/wow64_private.h
++++ b/dlls/wow64/wow64_private.h
+@@ -24,6 +24,7 @@
+ #include "../ntdll/ntsyscalls.h"
+ #include "struct32.h"
+ #include "wine/protonmac_shadow_copy_v2.h"
++#include "wine/protonmac_shadow_logical_protection_v1.h"
+ #include "wine/protonmac_wow64_bootstrap_v1.h"
+ #include "wine/protonmac_wow64_thread_memory_v2.h"
+ #include "wine/protonmac_wow64_internal_mutation_v1.h"
+@@ -42,8 +43,13 @@ extern ULONG_PTR args_alignment;
+ extern ULONG_PTR highest_user_address;
+ extern ULONG_PTR default_zero_bits;
+ extern BOOL protonmac_shadow_required;
++extern ULONG_PTR protonmac_shadow_aperture_base;
++extern ULONG_PTR protonmac_shadow_identity_floor;
++extern const PMShadowLogicalProtectionBitsV1 *protonmac_shadow_logical_table;
++extern SIZE_T protonmac_shadow_logical_table_size;
+ extern SYSTEM_DLL_INIT_BLOCK *pLdrSystemDllInitBlock;
+ extern const PMWOW64BootstrapDescriptorV1 *protonmac_wow64_bootstrap_descriptor;
++extern BOOL protonmac_wow64_mutable_execution;
+ 
+ extern void     (WINAPI *pBTCpuFlushInstructionCache2)( const void *, SIZE_T );
+ extern void     (WINAPI *pBTCpuFlushInstructionCacheHeavy)( const void *, SIZE_T );
+@@ -64,8 +70,9 @@ extern NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64ThreadTeardownV2)( HANDLE );
+ extern NTSTATUS (WINAPI *pBTCpuProtonMacCompleteWOW64ThreadTeardownV2)( HANDLE, TEB * );
+ extern NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64InternalMutationV1)( PMWOW64InternalMutationV1 * );
+ extern NTSTATUS (WINAPI *pBTCpuProtonMacEndWOW64InternalMutationV1)( const PMWOW64InternalMutationV1 *, NTSTATUS, BOOLEAN );
+-extern NTSTATUS WINAPI __wine_protonmac_get_wow64_thread_staging_v2( TEB *, PMWOW64ThreadMemoryDescriptorV2 * );
+-extern NTSTATUS WINAPI __wine_protonmac_release_wow64_thread_memory_v2( TEB * );
++extern NTSTATUS (WINAPI *p__wine_protonmac_get_wow64_thread_staging_v2)( TEB *, PMWOW64ThreadMemoryDescriptorV2 * );
++extern NTSTATUS (WINAPI *p__wine_protonmac_get_wow64_thread_guest_teb_v1)( TEB *, ULONG * );
++extern NTSTATUS (WINAPI *p__wine_protonmac_release_wow64_thread_memory_v2)( TEB * );
+ 
+ struct protonmac_wow64_internal_mutation
+ {
+@@ -136,6 +143,69 @@ static inline ULONG get_ulong( UINT **args ) { return *(*args)++; }
+ static inline HANDLE get_handle( UINT **args ) { return LongToHandle( *(*args)++ ); }
+ static inline void *get_ptr( UINT **args ) { return ULongToPtr( *(*args)++ ); }
+ 
++/* Syscall argument words deliberately retain their guest-visible logical
++ * values.  Thunks must opt in at the actual native dereference boundary. */
++#define PROTONMAC_WOW64_GUEST_ACCESS_READ  0x01
++#define PROTONMAC_WOW64_GUEST_ACCESS_WRITE 0x02
++
++static inline void *protonmac_wow64_guest_ptr( const void *guest, SIZE_T size,
++                                               unsigned int access )
++{
++    ULONG_PTR logical = (ULONG_PTR)guest;
++    ULONG_PTR first_page, last_page, page;
++    PMShadowLogicalProtectionBitsV1 required = PM_SHADOW_LOGICAL_MAPPED_V1;
++
++    if (!guest) return NULL;
++    if (!protonmac_shadow_required) return (void *)guest;
++    if (!protonmac_shadow_aperture_base || !protonmac_shadow_identity_floor ||
++        !protonmac_shadow_logical_table ||
++        protonmac_shadow_logical_table_size !=
++            PM_SHADOW_LOGICAL_PROTECTION_TABLE_SIZE_V1 ||
++        !size || !access ||
++        (access & ~(PROTONMAC_WOW64_GUEST_ACCESS_READ |
++                    PROTONMAC_WOW64_GUEST_ACCESS_WRITE)) ||
++        logical > UINT32_MAX || size > protonmac_shadow_identity_floor ||
++        logical > protonmac_shadow_identity_floor - size)
++        return NULL;
++
++    if (access & PROTONMAC_WOW64_GUEST_ACCESS_READ)
++        required |= PM_SHADOW_LOGICAL_READ_V1;
++    if (access & PROTONMAC_WOW64_GUEST_ACCESS_WRITE)
++        required |= PM_SHADOW_LOGICAL_WRITE_V1;
++    first_page = logical >> PM_SHADOW_LOGICAL_PROTECTION_PAGE_SHIFT_V1;
++    last_page = (logical + size - 1) >>
++        PM_SHADOW_LOGICAL_PROTECTION_PAGE_SHIFT_V1;
++    for (page = first_page; page <= last_page; ++page)
++    {
++        PMShadowLogicalProtectionBitsV1 bits =
++            protonmac_shadow_logical_table[page];
++        if ((bits & ~PM_SHADOW_LOGICAL_KNOWN_BITS_V1) ||
++            (bits & required) != required ||
++            (bits & PM_SHADOW_LOGICAL_GUARD_V1))
++            return NULL;
++    }
++    return (void *)(protonmac_shadow_aperture_base + logical);
++}
++
++static inline void *protonmac_wow64_guest_ptr_optional( const void *guest,
++                                                        SIZE_T size,
++                                                        unsigned int access )
++{
++    return guest ? protonmac_wow64_guest_ptr( guest, size, access ) : NULL;
++}
++
++/* Conversion helpers are also called with addresses of native temporary
++ * structures.  Preserve those high pointers, but translate every 32-bit
++ * logical pointer before its first native dereference. */
++static inline void *protonmac_wow64_native_ptr( const void *ptr, SIZE_T size,
++                                                unsigned int access )
++{
++    if (!ptr || !protonmac_shadow_required ||
++        (ULONG_PTR)ptr >= protonmac_shadow_identity_floor)
++        return (void *)ptr;
++    return protonmac_wow64_guest_ptr( ptr, size, access );
++}
++
+ static inline ULONG64 get_ulong64( UINT **args )
+ {
+     ULONG64 ret;
+@@ -185,16 +255,30 @@ static inline IO_STATUS_BLOCK *iosb_32to64( IO_STATUS_BLOCK *io, IO_STATUS_BLOCK
+ 
+ static inline UNICODE_STRING *unicode_str_32to64( UNICODE_STRING *str, const UNICODE_STRING32 *str32 )
+ {
++    ULONG buffer;
++
+     if (!str32) return NULL;
++    str32 = protonmac_wow64_native_ptr( str32, sizeof(*str32),
++                                        PROTONMAC_WOW64_GUEST_ACCESS_READ );
++    if (!str32 || str32->Length > str32->MaximumLength ||
++        (str32->Length & (sizeof(WCHAR) - 1)))
++        return NULL;
++    buffer = str32->Buffer;
+     str->Length = str32->Length;
+     str->MaximumLength = str32->MaximumLength;
+-    str->Buffer = ULongToPtr( str32->Buffer );
++    str->Buffer = buffer ? protonmac_wow64_guest_ptr(
++        ULongToPtr( buffer ), str32->Length ? str32->Length : sizeof(WCHAR),
++        PROTONMAC_WOW64_GUEST_ACCESS_READ ) : NULL;
++    if (buffer && !str->Buffer) return NULL;
+     return str;
+ }
+ 
+ static inline CLIENT_ID *client_id_32to64( CLIENT_ID *id, const CLIENT_ID32 *id32 )
+ {
+     if (!id32) return NULL;
++    id32 = protonmac_wow64_native_ptr( id32, sizeof(*id32),
++                                       PROTONMAC_WOW64_GUEST_ACCESS_READ );
++    if (!id32) return NULL;
+     id->UniqueProcess = LongToHandle( id32->UniqueProcess );
+     id->UniqueThread = LongToHandle( id32->UniqueThread );
+     return id;
+@@ -228,16 +312,43 @@ static inline SECURITY_DESCRIPTOR *secdesc_32to64( SECURITY_DESCRIPTOR *out, con
+ 
+ static inline OBJECT_ATTRIBUTES *objattr_32to64( struct object_attr64 *out, const OBJECT_ATTRIBUTES32 *in )
+ {
++    ULONG object_name, security_qos, security_descriptor;
++
+     memset( out, 0, sizeof(*out) );
+     if (!in) return NULL;
++    in = protonmac_wow64_native_ptr( in, sizeof(*in),
++                                     PROTONMAC_WOW64_GUEST_ACCESS_READ );
++    if (!in) return &out->attr;
+     if (in->Length != sizeof(*in)) return &out->attr;
+ 
++    object_name = in->ObjectName;
++    security_qos = in->SecurityQualityOfService;
++    security_descriptor = in->SecurityDescriptor;
+     out->attr.Length = sizeof(out->attr);
+     out->attr.RootDirectory = LongToHandle( in->RootDirectory );
+     out->attr.Attributes = in->Attributes;
+-    out->attr.ObjectName = unicode_str_32to64( &out->str, ULongToPtr( in->ObjectName ));
+-    out->attr.SecurityQualityOfService = ULongToPtr( in->SecurityQualityOfService );
+-    out->attr.SecurityDescriptor = secdesc_32to64( &out->sd, ULongToPtr( in->SecurityDescriptor ));
++    out->attr.ObjectName = unicode_str_32to64( &out->str, ULongToPtr( object_name ));
++    if (protonmac_shadow_required && (security_qos || security_descriptor))
++    {
++        /* The tiny activation slice does not yet walk variable-length SID,
++         * ACL, or QoS graphs.  Reject them instead of allowing a low nested
++         * pointer to reach a native dereference. */
++        out->attr.Length = 0;
++        return &out->attr;
++    }
++    out->attr.SecurityQualityOfService = security_qos ?
++        protonmac_wow64_guest_ptr( ULongToPtr( security_qos ),
++            sizeof(SECURITY_QUALITY_OF_SERVICE),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ ) : NULL;
++    out->attr.SecurityDescriptor = security_descriptor ?
++        secdesc_32to64( &out->sd, protonmac_wow64_guest_ptr(
++            ULongToPtr( security_descriptor ),
++            sizeof(SECURITY_DESCRIPTOR_RELATIVE),
++            PROTONMAC_WOW64_GUEST_ACCESS_READ )) : NULL;
++    if ((object_name && !out->attr.ObjectName) ||
++        (security_qos && !out->attr.SecurityQualityOfService) ||
++        (security_descriptor && !out->attr.SecurityDescriptor))
++        out->attr.Length = 0;
+     return &out->attr;
+ }
+ 
+@@ -246,7 +357,8 @@ static inline OBJECT_ATTRIBUTES *objattr_32to64_redirect( struct object_attr64 *
+ {
+     OBJECT_ATTRIBUTES *attr = objattr_32to64( out, in );
+ 
+-    if (attr) get_file_redirect( attr );
++    if (attr && attr->Length == sizeof(*attr) && attr->ObjectName)
++        get_file_redirect( attr );
+     return attr;
+ }
+ 
+@@ -570,22 +682,35 @@ static inline TOKEN_DEFAULT_DACL *token_default_dacl_32to64( TOKEN_DEFAULT_DACL
+ 
+ static inline void put_handle( ULONG *handle32, HANDLE handle )
+ {
++    if (!handle32) return;
++    handle32 = protonmac_wow64_native_ptr( handle32, sizeof(*handle32),
++                                           PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++    if (!handle32) return;
+     *handle32 = HandleToULong( handle );
+ }
+ 
+ static inline void put_addr( ULONG *addr32, void *addr )
+ {
++    if (!addr32) return;
++    addr32 = protonmac_wow64_native_ptr( addr32, sizeof(*addr32),
++                                         PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
+     if (addr32) *addr32 = PtrToUlong( addr );
+ }
+ 
+ static inline void put_size( ULONG *size32, SIZE_T size )
+ {
++    if (!size32) return;
++    size32 = protonmac_wow64_native_ptr( size32, sizeof(*size32),
++                                         PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
+     if (size32) *size32 = min( size, MAXDWORD );
+ }
+ 
+ static inline void put_client_id( CLIENT_ID32 *id32, const CLIENT_ID *id )
+ {
+     if (!id32) return;
++    id32 = protonmac_wow64_native_ptr( id32, sizeof(*id32),
++                                       PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++    if (!id32) return;
+     id32->UniqueProcess = HandleToLong( id->UniqueProcess );
+     id32->UniqueThread = HandleToLong( id->UniqueThread );
+ }

@@ -1,0 +1,63 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: Native4K unbounded non-image views stay above 4 GiB
+
+  core0247's games gate on the Mac mini (macOS 27.2) failed Resident Evil 6
+  Benchmark three times with exit c0000018: "failed to create main module"
+  for RE6.exe (ImageBase 0x400000, SizeOfImage 0x146b000, relocations
+  stripped) and for its vcredist_x86.exe (0x1000000).  A host map of a live
+  Native4K WoW64 process showed the low 32-bit range in use before the main
+  executable is mapped: Wine/wow64/FEX views filled the loader's reserve
+  bottom-up (and the loader itself was slid into it; see 0634).
+
+  Wine maps the main executable only after ntdll, wow64 and FEX have
+  allocated, and map_view served their unbounded requests from the reserved
+  area first.  Extend 0631's 4 GiB floor from x64 MEM_TOP_DOWN views to every
+  unbounded non-image view of the native layout.  WoW64 guest requests always
+  carry a 32-bit ceiling, so the low range stays the guest's, as the shadow
+  layout keeps host allocations above PROTONMAC_HOST_ALLOCATION_FLOOR.  x64
+  top-down views search from that floor up to the 111 TiB ceiling, clear of
+  the x64 fixed-image window at 0x140000000.  Images, explicit ceilings and
+  the shadow layout are unchanged.
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 6a06537..34ede29 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -10801,14 +10801,32 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+          * the top of the user range filled every such window and the renderer
+          * crashed (EXCEPTION_BREAKPOINT).  This mirrors the shadow layout,
+          * which keeps ordinary reservations below its image-map pool.  Image
+-         * views and explicit ceilings are unchanged. */
+-        if (!(vprot & SEC_IMAGE) && top_down && !limit_high && !is_wow64() && !protonmac_shadow_enabled &&
++         * views and explicit ceilings are unchanged.
++         *
++         * ProtonMac (Wine 0633): the same holds for every unbounded non-image
++         * view of the native layout, bottom-up or top-down, x64 or WoW64.
++         * Wine, wow64 and FEX allocate before ntdll maps the main executable,
++         * and Wine's reserved area served those requests first.  In a WoW64
++         * process they filled the loader's low reserve, so fixed-base PE32
++         * executables (relocations stripped: Resident Evil 6 at
++         * 0x400000-0x186b000, vcredist_x86 at 0x1000000) failed with
++         * STATUS_CONFLICTING_ADDRESSES.  WoW64 guest requests always carry a
++         * 32-bit ceiling and keep the low range to themselves, as the shadow
++         * layout keeps its host allocations above PROTONMAC_HOST_ALLOCATION_FLOOR.
++         * x64 top-down views start at that floor too, clear of the x64
++         * fixed-image window at 0x140000000. */
++        if (!(vprot & SEC_IMAGE) && !limit_high && !protonmac_shadow_enabled &&
+             host_page_size == 4096 && start < (void *)limit_4g && end > (void *)limit_4g)
+         {
+             start = (void *)limit_4g;
+-            if (end > (void *)PROTONMAC_NATIVE4K_X64_PRIVATE_TOP_V1 &&
+-                (void *)PROTONMAC_NATIVE4K_X64_PRIVATE_TOP_V1 > start)
+-                end = (void *)PROTONMAC_NATIVE4K_X64_PRIVATE_TOP_V1;
++            if (top_down && !is_wow64())
++            {
++                if (end > (void *)PROTONMAC_HOST_ALLOCATION_FLOOR)
++                    start = (void *)PROTONMAC_HOST_ALLOCATION_FLOOR;
++                if (end > (void *)PROTONMAC_NATIVE4K_X64_PRIVATE_TOP_V1 &&
++                    (void *)PROTONMAC_NATIVE4K_X64_PRIVATE_TOP_V1 > start)
++                    end = (void *)PROTONMAC_NATIVE4K_X64_PRIVATE_TOP_V1;
++            }
+         }
+ #endif
+         if (start >= end)

@@ -1,0 +1,66 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] gdiplus: find private-collection families by name
+
+  Age of Empires II HD's MFC launcher (Steam 221380) painted its buttons with
+  no labels, the long-standing WineHQ 43758 symptom.  On core0257 a 32-bit
+  GDI/GDI+ probe in a throwaway prefix showed that GDI text and GDI+
+  DrawString both draw.  It also showed that after GdipPrivateAddFontFile()
+  loads one of the game's bundled fonts (resources\_common\fonts\centbd_.ttf),
+  the family "Centaur MT" can be enumerated from the collection and can draw,
+  yet GdipCreateFontFamilyFromName(L"Centaur MT", collection) returns
+  FontFamilyNotFound (14).  An app that draws text with its own bundled fonts
+  looks its family up exactly that way, gets no font and draws no text.
+
+  GdipCreateFontFamilyFromName() matched collection families only against
+  the name that is_font_installed_proc() resolves, which is the face's full
+  name: for this single-style file GDI enumerates face "Centaur MT" with full
+  name "Centaur MT Bold" (probe on the Mac mini, 2026-11-01), so the family
+  never matched.  Fonts that GDI does not enumerate resolved to nothing.
+  Match the requested name against the collection first, then GDI's
+  resolution of it (substitutes and aliases keep working).
+---
+diff --git a/dlls/gdiplus/font.c b/dlls/gdiplus/font.c
+index 5daa910..0aa5ffe 100644
+--- a/dlls/gdiplus/font.c
++++ b/dlls/gdiplus/font.c
+@@ -705,6 +705,7 @@ GpStatus WINGDIPAPI GdipCreateFontFamilyFromName(GDIPCONST WCHAR *name,
+     HDC hdc;
+     LOGFONTW lf;
+     GpStatus status;
++    BOOL resolved;
+     int i;
+ 
+     TRACE("%s, %p %p\n", debugstr_w(name), collection, family);
+@@ -722,16 +723,24 @@ GpStatus WINGDIPAPI GdipCreateFontFamilyFromName(GDIPCONST WCHAR *name,
+ 
+     hdc = CreateCompatibleDC(0);
+ 
+-    if (!EnumFontFamiliesW(hdc, name, is_font_installed_proc, (LPARAM)&lf))
++    /* ProtonMac: is_font_installed_proc() resolves the name to the face's full
++     * name, which for a single-style font file is not the family name
++     * ("Centaur MT Bold" for the family "Centaur MT"), and fonts that GDI does
++     * not enumerate resolve to nothing.  Either way a family in a private
++     * collection (GdipPrivateAddFontFile) was never found by its own name, and
++     * apps that draw with their bundled fonts drew no text.  Match the requested
++     * name first, then GDI's resolution of it (substitutes, aliases). */
++    resolved = !EnumFontFamiliesW(hdc, name, is_font_installed_proc, (LPARAM)&lf);
++
++    for (i = 0; i < collection->count; i++)
+     {
+-        for (i = 0; i < collection->count; i++)
++        const WCHAR *family_name = collection->FontFamilies[i]->FamilyName;
++
++        if (!wcsicmp(name, family_name) || (resolved && !wcsicmp(lf.lfFaceName, family_name)))
+         {
+-            if (!wcsicmp(lf.lfFaceName, collection->FontFamilies[i]->FamilyName))
+-            {
+-                status = GdipCloneFontFamily(collection->FontFamilies[i], family);
+-                TRACE("<-- %p\n", *family);
+-                break;
+-            }
++            status = GdipCloneFontFamily(collection->FontFamilies[i], family);
++            TRACE("<-- %p\n", *family);
++            break;
+         }
+     }
+ 

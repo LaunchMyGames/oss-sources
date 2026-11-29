@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] d3d12: translate fragment positions for fixed single-sample depth
+
+The default single sample is at the pixel centre. Elide the redundant
+translated correction in conservative-depth pixel shaders. Preserve the
+pipeline's indirect draw support and all output attachment rules.
+
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -536,26 +536,37 @@
+ // only RG or RGB. Preserve the cache key for every ordinary full-width shader.
+ static uint32_t
+ PixelOutputOptions(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, bool dual_source) {
+-  if (dual_source)
+-    return WMTDXILPipelineDualSourceBlending;
+-  if (desc->NumRenderTargets != 1 || desc->BlendState.AlphaToCoverageEnable)
+-    return 0;
++  uint32_t options = dual_source ? WMTDXILPipelineDualSourceBlending : 0;
+   const auto &target = desc->BlendState.RenderTarget[0];
+-  if (target.BlendEnable || target.LogicOpEnable ||
+-      (desc->RTVFormats[0] != DXGI_FORMAT_R16G16B16A16_FLOAT && desc->RTVFormats[0] != DXGI_FORMAT_R8G8B8A8_UNORM))
+-    return 0;
+-
++  const bool may_pad = !dual_source && desc->NumRenderTargets == 1 && !desc->BlendState.AlphaToCoverageEnable &&
++      !target.BlendEnable && !target.LogicOpEnable &&
++      (desc->RTVFormats[0] == DXGI_FORMAT_R16G16B16A16_FLOAT || desc->RTVFormats[0] == DXGI_FORMAT_R8G8B8A8_UNORM);
++  const bool fixed_single_sample = desc->SampleDesc.Count == 1 && desc->SampleDesc.Quality == 0 &&
++      desc->RasterizerState.ForcedSampleCount == 0;
++  if ((!may_pad && !fixed_single_sample) || !desc->PS.pShaderBytecode || !desc->PS.BytecodeLength)
++    return options;
+   microsoft::CSignatureParser signature;
+   if (FAILED(microsoft::DXBCGetOutputSignature(desc->PS.pShaderBytecode, &signature)))
+-    return 0;
++    return options;
+   const microsoft::D3D11_SIGNATURE_PARAMETER *outputs;
+-  if (signature.GetParameters(&outputs) != 1)
+-    return 0;
++  const UINT count = signature.GetParameters(&outputs);
++  if (fixed_single_sample) {
++    for (UINT i = 0; i < count; ++i) {
++      const char *semantic = outputs[i].SemanticName;
++      if (semantic && (!strcasecmp(semantic, "SV_DepthLessEqual") || !strcasecmp(semantic, "SV_DepthGreaterEqual"))) {
++        options |= WMTDXILPipelineFixedSingleSampleFragCoord;
++        break;
++      }
++    }
++  }
++  if (!may_pad || count != 1)
++    return options;
+   const auto &color = outputs[0];
+-  return color.SemanticName && !strcasecmp(color.SemanticName, "SV_Target") && color.SemanticIndex == 0 &&
++  if (color.SemanticName && !strcasecmp(color.SemanticName, "SV_Target") && color.SemanticIndex == 0 &&
+              color.Register == 0 && static_cast<unsigned>(color.ComponentType) == D3D_REGISTER_COMPONENT_FLOAT32 &&
+-             (color.Mask == 3 || color.Mask == 7)
+-      ? WMTDXILPipelinePadRGBAOutput0 : 0;
++             (color.Mask == 3 || color.Mask == 7))
++    options |= WMTDXILPipelinePadRGBAOutput0;
++  return options;
+ }
+ 
+ /* Logs how many GS and tessellation pipelines were created (at 1, 2, 4, 8, ...), for game triage. */
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2359,7 +2359,11 @@
+ WINEMETAL_API void WMTFrameStatsFlush(void);
+ 
+ WINEMETAL_API int DXILCompile(const struct DXIL2MSL_ARGS *args, struct DXIL2MSL_RESULT *result);
+-enum { WMTDXILPipelineDualSourceBlending = 1u, WMTDXILPipelinePadRGBAOutput0 = 2u };
++enum {
++  WMTDXILPipelineDualSourceBlending = 1u,
++  WMTDXILPipelinePadRGBAOutput0 = 2u,
++  WMTDXILPipelineFixedSingleSampleFragCoord = 8u,
++};
+ WINEMETAL_API int DXILCompileWithOptions(const struct DXIL2MSL_ARGS *args, uint32_t pipeline_options,
+                                          struct DXIL2MSL_RESULT *result);
+ WINEMETAL_API void DXILFree(struct DXIL2MSL_RESULT *result);
+diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1576,7 +1576,8 @@
+ DXILCompileWithOptions(const struct DXIL2MSL_ARGS *args, uint32_t options, struct DXIL2MSL_RESULT *result) {
+   if (!options)
+     return DXILCompile(args, result);
+-  if (options != WMTDXILPipelineDualSourceBlending && options != WMTDXILPipelinePadRGBAOutput0)
++  const uint32_t output_mask = WMTDXILPipelineDualSourceBlending | WMTDXILPipelinePadRGBAOutput0;
++  if ((options & ~(output_mask | WMTDXILPipelineFixedSingleSampleFragCoord)) || (options & output_mask) == output_mask)
+     return -1;
+   struct unixcall_dxil_compile probe = {NULL, NULL, WMT_DXIL_OPTIONS_REQUEST};
+   if (UNIX_CALL(146, &probe) || probe.ret != WMT_DXIL_OPTIONS_SUPPORTED)

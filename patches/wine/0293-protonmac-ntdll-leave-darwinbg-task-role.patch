@@ -1,0 +1,114 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: leave the DARWINBG task role macOS Game Mode assigns to helper processes
+
+  macOS Game Mode turns on when a game takes the screen.  A Wine
+  full-screen window does that: the loader application is in the games
+  category.  While Game Mode is on, macOS moves every other
+  LaunchServices-registered application into the DARWINBG task role
+  (TASK_CATEGORY_POLICY role 8), and a task in that role runs on the
+  efficiency cores only.
+
+  Every Wine process that initialises the Mac driver registers as an
+  application of the loader bundle (LSBackgroundOnly).  The windowless
+  ones are therefore "other applications" to Game Mode.  With Steam's Big
+  Picture full screen on a Mac mini M1 (core0297, 2026-11-18):
+  - the CEF renderer process, which runs the interface's JavaScript and
+    style code, spent 0 % of its CPU time on performance cores, and so
+    did steam.exe; the browser process, which owns the window, 98-99 %;
+  - wineserver and Steam's network helper, which never register, were
+    not demoted, nor were native command-line processes;
+  - a Home-screen move took 463-478 ms from key press to the first
+    changed frame (medians of seven sessions, 16 warmed moves each),
+    against 236 and 240 ms with Game Mode forced off.
+
+  A task may set its own role.  A registered background-only test
+  application that set TASK_DEFAULT_APPLICATION (or FOREGROUND, or
+  BACKGROUND) on itself ran 99-100 % on performance cores with Game Mode
+  on; NSProcessInfo activities and disabling App Nap did not help, and
+  neither did Chromium's --disable-renderer-backgrounding.
+
+  A timer on the main run loop, which every Wine process has, reads the
+  task's role about once a second and puts a DARWINBG role back to
+  TASK_DEFAULT_APPLICATION.  Any other role is left alone, so the process
+  that owns the full-screen window keeps its foreground role and Game
+  Mode itself stays on.  PROTONMAC_KEEP_DARWINBG_ROLE=1 leaves the role
+  as macOS set it.
+
+  With this ntdll.so in a core0297 clone and Game Mode on, three sessions
+  in one job: 238 ms (renderer 92 % on performance cores, steam.exe
+  89 %), 464 ms with PROTONMAC_KEEP_DARWINBG_ROLE=1 (renderer 0 %), then
+  240 ms again (renderer 95 %).
+
+---
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -59,6 +59,8 @@
+ # include <sys/sysctl.h>
+ #endif
+ #ifdef __APPLE__
++# include <mach/mach.h>
++# include <mach/task_policy.h>
+ # include <CoreFoundation/CoreFoundation.h>
+ # define LoadResource MacLoadResource
+ # define GetCurrentThread MacGetCurrentThread
+@@ -2309,6 +2311,52 @@
+  * distributed notifications.  Spin off a new thread for the rest of the
+  * Wine initialization.
+  */
++/* ProtonMac (Wine 0666): keep helper processes off the efficiency cores while macOS Game Mode is on.
++ *
++ * Game Mode turns on when a game takes the screen, which a Wine full-screen window does (the loader app is in the
++ * games category).  While it is on, macOS moves every other LaunchServices-registered application into the
++ * DARWINBG task role, and a task in that role runs on the efficiency cores only.  Every Wine process that
++ * initialises the Mac driver registers as an application of the loader bundle, so the windowless ones are
++ * "other applications": Steam's CEF renderer (the process that runs the Big Picture interface) and steam.exe
++ * got 0 % of their CPU time on performance cores, and a Big Picture menu move took 466 ms against 240 ms with
++ * Game Mode off (Mac mini M1, 2026-11-18).  Processes that never register (wineserver, command-line tools) are
++ * not demoted, and a task may set its own role: a registered background-only test application that set
++ * TASK_DEFAULT_APPLICATION on itself ran 100 % on performance cores with Game Mode on.
++ *
++ * A timer on the main run loop, which every Wine process has, looks at the task's role about once a second and
++ * puts a DARWINBG role back to TASK_DEFAULT_APPLICATION.  Other roles are left alone, so the process that owns
++ * the full-screen window keeps its foreground role and Game Mode itself stays on.
++ * PROTONMAC_KEEP_DARWINBG_ROLE=1 leaves the role as macOS set it. */
++#ifndef TASK_DARWINBG_APPLICATION
++#define TASK_DARWINBG_APPLICATION 8
++#endif
++
++static void protonmac_task_role_timer( CFRunLoopTimerRef timer, void *info )
++{
++    struct task_category_policy policy;
++    mach_msg_type_number_t count = TASK_CATEGORY_POLICY_COUNT;
++    boolean_t get_default = FALSE;
++
++    if (task_policy_get( mach_task_self(), TASK_CATEGORY_POLICY, (task_policy_t)&policy, &count, &get_default ))
++        return;
++    if (policy.role != TASK_DARWINBG_APPLICATION) return;
++    policy.role = TASK_DEFAULT_APPLICATION;
++    task_policy_set( mach_task_self(), TASK_CATEGORY_POLICY, (task_policy_t)&policy, TASK_CATEGORY_POLICY_COUNT );
++}
++
++static void protonmac_watch_task_role(void)
++{
++    CFRunLoopTimerRef timer;
++    const char *keep = getenv( "PROTONMAC_KEEP_DARWINBG_ROLE" );
++
++    if (keep && keep[0] == '1' && !keep[1]) return;
++    timer = CFRunLoopTimerCreate( NULL, CFAbsoluteTimeGetCurrent() + 0.25, 1.0, 0, 0, protonmac_task_role_timer, NULL );
++    if (!timer) return;
++    CFRunLoopTimerSetTolerance( timer, 0.25 );
++    CFRunLoopAddTimer( CFRunLoopGetCurrent(), timer, kCFRunLoopCommonModes );
++    CFRelease( timer );
++}
++
+ static void apple_main_thread(void)
+ {
+     CFRunLoopSourceContext source_context = { 0 };
+@@ -2340,6 +2388,7 @@
+     CFRunLoopAddSource( CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes );
+     CFRunLoopSourceSignal( source );
+     CFRelease( source );
++    protonmac_watch_task_role();
+     CFRunLoopRun(); /* Should never return, except on error. */
+ }
+ #endif  /* __APPLE__ */

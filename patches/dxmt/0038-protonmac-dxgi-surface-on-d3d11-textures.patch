@@ -1,0 +1,627 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac d3d11 helper <noreply@anthropic.com>
+Date: Thu, 12 Nov 2026 18:30:00 +0000
+Subject: [PATCH] d3d11: implement IDXGISurface/IDXGISurface1/IDXGISurface2 on
+ textures
+
+DXMT textures implemented no IDXGISurface: QueryInterface on a texture
+(and IDXGIResource, and swapchain GetBuffer, which asks the back buffer)
+returned E_NOINTERFACE.  Wine's d2d1 needs the surface for its DXGI
+surface, HWND and WIC render targets, which failed to create, and for its
+DC render target, which presents at EndDraw through IDXGISurface1::GetDC on
+its GDI-compatible target texture: with no surface it read address 0
+(GTA V's Rockstar Games Launcher, after 0066).
+
+Textures with a single subresource (one mip level, array size 1; 1D and
+2D, as in Wine's d3d11 and DXVK) now answer IDXGISurface, IDXGISurface1
+and IDXGISurface2 with an object aggregated into the texture, like
+MTLDXGIResource: QueryInterface, reference counts and private data go to
+the texture.  Textures with mips or arrays still return E_NOINTERFACE.
+
+- GetDesc: width, height (1 for 1D), format and sample description.
+- GetDevice/GetParent: the device, as IDXGIResource does.
+- Map/Unmap: the immediate context's Map/Unmap of subresource 0 for
+  textures with CPU access; DXGI_ERROR_INVALID_CALL without CPU access or
+  when the access flags don't allow the requested map, so a DEFAULT
+  texture never reaches the map-on-default abort.
+- GetDC/ReleaseDC, for GDI_COMPATIBLE B8G8R8A8 (UNORM, TYPELESS, SRGB)
+  single-sample DEFAULT textures; DXGI_ERROR_INVALID_CALL otherwise, when
+  already acquired, or ReleaseDC without GetDC.  GetDC makes a DC over a
+  system-memory DIB with gdi32's D3DKMTCreateDCFromMemory.  Unless
+  discarding, it copies the texture in first: CopySubresourceRegion into a
+  cached staging texture and a Map for reading, the readback path apps use.
+  ReleaseDC uploads the dirty rectangle (clamped; NULL is the whole
+  surface, an empty one nothing) with UpdateSubresource and destroys the
+  DC with D3DKMTDestroyDCFromMemory.
+- GetResource: the texture, subresource 0.
+
+A swapchain created with DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE now makes its
+back buffer GDI_COMPATIBLE, so d2d1's GDI-compatible HWND render targets
+(and ID2D1GdiInteropRenderTarget on them) work.  Only d3d11.dll changes;
+d3d10core.dll and dxgi.dll build byte-identical.
+
+Support/Repro/d2d-on-dxmt on a core0288 clone (Apple M3 Max), x86_64 under
+FEX, with 0066.  Before this patch: the launcher's path (CreateDCRenderTarget,
+BindDC, Clear + FillRectangle + DrawTextLayout, EndDraw) faults reading
+address 0 at the first EndDraw; texture surfaces, CreateHwndRenderTarget and
+CreateWicBitmapRenderTarget give E_NOINTERFACE.  With it: surface 58/58
+(interfaces, Map/Unmap, DXGI surface render targets on D3D11 and D3D10.1
+textures, CreateBitmapFromDxgiSurface, WIC render target, read back), getdc
+39/39 (GetDC shows initial data and GPU clears, GDI drawing and dirty
+rectangles reach the texture, invalid calls as on Windows), dcrt 28/28 (the
+DIB holds the picture and text; GDI interop mid-frame; BindDC sub-rectangle;
+window DC), hwnd 33/33 (back buffer read back mid-frame, Present, Resize,
+GDI-compatible HWND target with GDI interop), and 0066's groups unchanged
+(12, 41, 174).  The 64-bit D3D11 draw probe stays green, d3d12probe 19 + 1
+and dxilprobe 54 + 1, cold and warm, as without it.
+---
+ src/d3d11/d3d11_dxgi_surface.cpp | 356 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/d3d11/d3d11_dxgi_surface.hpp | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/d3d11/d3d11_resource.hpp     | 15 +++++++++++++++
+ src/d3d11/d3d11_swapchain.cpp    | 3 +++
+ src/d3d11/meson.build            | 1 +
+ src/util/util_d3dkmt.h           | 38 ++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 473 insertions(+), 0 deletions(-)
+
+diff --git a/src/d3d11/d3d11_dxgi_surface.cpp b/src/d3d11/d3d11_dxgi_surface.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/d3d11/d3d11_dxgi_surface.cpp
+@@ -0,0 +1,356 @@
++#include "d3d11_dxgi_surface.hpp"
++#include "d3d11_resource.hpp"
++#include "com/com_pointer.hpp"
++#include "log/log.hpp"
++#include "util_d3dkmt.h"
++#include <algorithm>
++#include <cstring>
++#include <utility>
++#include <vector>
++
++namespace dxmt {
++
++struct D3D11GDISurfaceState {
++  std::vector<uint8_t> memory; // B8G8R8A8 rows, pitch = width * 4: the DIB GDI draws into
++  UINT width = 0;
++  UINT height = 0;
++  Com<ID3D11Texture2D> readback; // staging copy target for GetDC(Discard = FALSE)
++  HDC hdc = nullptr;
++  HANDLE hbitmap = nullptr;
++
++  void
++  destroyDC() {
++    if (!hdc)
++      return;
++    D3DKMT_DESTROYDCFROMMEMORY desc = {};
++    desc.hDc = hdc;
++    desc.hBitmap = hbitmap;
++    if (D3DKMTDestroyDCFromMemory(&desc))
++      ERR("DXGISurface: failed to destroy GDI DC");
++    hdc = nullptr;
++    hbitmap = nullptr;
++  }
++
++  ~D3D11GDISurfaceState() {
++    destroyDC();
++  }
++};
++
++namespace {
++
++struct SurfaceTextureDesc {
++  D3D11_RESOURCE_DIMENSION dimension;
++  UINT width;
++  UINT height;
++  DXGI_FORMAT format;
++  DXGI_SAMPLE_DESC sample_desc;
++  D3D11_USAGE usage;
++  UINT cpu_access_flags;
++  UINT misc_flags;
++};
++
++bool
++GetSurfaceTextureDesc(D3D11ResourceCommon *resource, SurfaceTextureDesc &out) {
++  resource->GetType(&out.dimension);
++  if (out.dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
++    D3D11_TEXTURE2D_DESC1 desc;
++    resource->GetDesc1(&desc);
++    out.width = desc.Width;
++    out.height = desc.Height;
++    out.format = desc.Format;
++    out.sample_desc = desc.SampleDesc;
++    out.usage = desc.Usage;
++    out.cpu_access_flags = desc.CPUAccessFlags;
++    out.misc_flags = desc.MiscFlags;
++    return true;
++  }
++  if (out.dimension == D3D11_RESOURCE_DIMENSION_TEXTURE1D) {
++    D3D11_TEXTURE1D_DESC desc;
++    resource->GetDesc1(&desc);
++    out.width = desc.Width;
++    out.height = 1;
++    out.format = desc.Format;
++    out.sample_desc = {1, 0};
++    out.usage = desc.Usage;
++    out.cpu_access_flags = desc.CPUAccessFlags;
++    out.misc_flags = desc.MiscFlags;
++    return true;
++  }
++  return false;
++}
++
++/* what IDXGISurface1::GetDC accepts on Windows (Wine's d3d11 test_getdc): a GDI_COMPATIBLE B8G8R8A8 texture,
++   which D3D11 only creates with DEFAULT usage */
++bool
++IsGDICompatible(const SurfaceTextureDesc &desc) {
++  if (desc.dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
++    return false;
++  if (!(desc.misc_flags & D3D11_RESOURCE_MISC_GDI_COMPATIBLE))
++    return false;
++  if (desc.usage != D3D11_USAGE_DEFAULT || desc.sample_desc.Count != 1)
++    return false;
++  switch (desc.format) {
++  case DXGI_FORMAT_B8G8R8A8_UNORM:
++  case DXGI_FORMAT_B8G8R8A8_TYPELESS:
++  case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
++    return true;
++  default:
++    return false;
++  }
++}
++
++void
++GetImmediateContext(D3D11ResourceCommon *resource, Com<ID3D11Device> &device, Com<ID3D11DeviceContext> &context) {
++  resource->GetDevice(&device);
++  device->GetImmediateContext(&context);
++}
++
++} // namespace
++
++MTLD3D11DXGISurface::MTLD3D11DXGISurface(D3D11ResourceCommon *pResource) : resource_(pResource) {}
++
++MTLD3D11DXGISurface::~MTLD3D11DXGISurface() {}
++
++HRESULT STDMETHODCALLTYPE
++MTLD3D11DXGISurface::QueryInterface(REFIID riid, void **ppvObject) {
++  return resource_->QueryInterface(riid, ppvObject);
++}
++
++ULONG STDMETHODCALLTYPE
++MTLD3D11DXGISurface::AddRef() {
++  return resource_->AddRef();
++}
++
++ULONG STDMETHODCALLTYPE
++MTLD3D11DXGISurface::Release() {
++  return resource_->Release();
++}
++
++HRESULT STDMETHODCALLTYPE
++MTLD3D11DXGISurface::SetPrivateData(REFGUID guid, UINT data_size, const void *data) {
++  return resource_->SetPrivateData(guid, data_size, data);
++}
++
++HRESULT STDMETHODCALLTYPE
++MTLD3D11DXGISurface::SetPrivateDataInterface(REFGUID guid, const IUnknown *object) {
++  return resource_->SetPrivateDataInterface(guid, object);
++}
++
++HRESULT STDMETHODCALLTYPE
++MTLD3D11DXGISurface::GetPrivateData(REFGUID guid, UINT *data_size, void *data) {
++  return resource_->GetPrivateData(guid, data_size, data);
++}
++
++HRESULT STDMETHODCALLTYPE
++MTLD3D11DXGISurface::GetParent(REFIID riid, void **parent) {
++  return GetDevice(riid, parent);
++}
++
++HRESULT STDMETHODCALLTYPE
++MTLD3D11DXGISurface::GetDevice(REFIID riid, void **ppDevice) {
++  Com<ID3D11Device> device;
++  resource_->GetDevice(&device);
++  return device->QueryInterface(riid, ppDevice);
++}
++
++HRESULT STDMETHODCALLTYPE
++MTLD3D11DXGISurface::GetDesc(DXGI_SURFACE_DESC *pDesc) {
++  SurfaceTextureDesc desc;
++  if (!pDesc)
++    return E_INVALIDARG;
++  if (!GetSurfaceTextureDesc(resource_, desc))
++    return DXGI_ERROR_INVALID_CALL;
++  pDesc->Width = desc.width;
++  pDesc->Height = desc.height;
++  pDesc->Format = desc.format;
++  pDesc->SampleDesc = desc.sample_desc;
++  return S_OK;
++}
++
++HRESULT STDMETHODCALLTYPE
++MTLD3D11DXGISurface::Map(DXGI_MAPPED_RECT *pLockedRect, UINT MapFlags) {
++  SurfaceTextureDesc desc;
++  if (pLockedRect) {
++    pLockedRect->Pitch = 0;
++    pLockedRect->pBits = nullptr;
++  }
++  if (!GetSurfaceTextureDesc(resource_, desc))
++    return DXGI_ERROR_INVALID_CALL;
++  /* only CPU-accessible (staging/dynamic) textures can be mapped; DXMT's map of a texture without CPU access
++     is unimplemented, so never pass one to the context */
++  if (!desc.cpu_access_flags)
++    return DXGI_ERROR_INVALID_CALL;
++  if ((MapFlags & DXGI_MAP_READ) && !(desc.cpu_access_flags & D3D11_CPU_ACCESS_READ))
++    return DXGI_ERROR_INVALID_CALL;
++  if ((MapFlags & DXGI_MAP_WRITE) && !(desc.cpu_access_flags & D3D11_CPU_ACCESS_WRITE))
++    return DXGI_ERROR_INVALID_CALL;
++
++  D3D11_MAP map_type;
++  if ((MapFlags & DXGI_MAP_READ) && (MapFlags & DXGI_MAP_WRITE))
++    map_type = D3D11_MAP_READ_WRITE;
++  else if (MapFlags & DXGI_MAP_READ)
++    map_type = D3D11_MAP_READ;
++  else if ((MapFlags & DXGI_MAP_WRITE) && (MapFlags & DXGI_MAP_DISCARD))
++    map_type = D3D11_MAP_WRITE_DISCARD;
++  else if (MapFlags & DXGI_MAP_WRITE)
++    map_type = D3D11_MAP_WRITE;
++  else
++    return DXGI_ERROR_INVALID_CALL;
++  if (!pLockedRect)
++    return E_INVALIDARG;
++
++  Com<ID3D11Device> device;
++  Com<ID3D11DeviceContext> context;
++  GetImmediateContext(resource_, device, context);
++  D3D11_MAPPED_SUBRESOURCE mapped;
++  HRESULT hr = context->Map(resource_, 0, map_type, 0, &mapped);
++  if (FAILED(hr))
++    return hr;
++  pLockedRect->Pitch = mapped.RowPitch;
++  pLockedRect->pBits = reinterpret_cast<BYTE *>(mapped.pData);
++  return S_OK;
++}
++
++HRESULT STDMETHODCALLTYPE
++MTLD3D11DXGISurface::Unmap() {
++  SurfaceTextureDesc desc;
++  if (!GetSurfaceTextureDesc(resource_, desc) || !desc.cpu_access_flags)
++    return DXGI_ERROR_INVALID_CALL;
++  Com<ID3D11Device> device;
++  Com<ID3D11DeviceContext> context;
++  GetImmediateContext(resource_, device, context);
++  context->Unmap(resource_, 0);
++  return S_OK;
++}
++
++HRESULT STDMETHODCALLTYPE
++MTLD3D11DXGISurface::GetDC(BOOL Discard, HDC *phdc) {
++  SurfaceTextureDesc desc = {};
++  if (!phdc)
++    return E_INVALIDARG;
++  *phdc = nullptr;
++  if (!GetSurfaceTextureDesc(resource_, desc) || !IsGDICompatible(desc)) {
++    static bool s_warned = false;
++    if (!std::exchange(s_warned, true))
++      WARN("DXGISurface::GetDC: texture is not GDI compatible (format ", desc.format, ", usage ", desc.usage,
++           ", misc flags ", desc.misc_flags, ")");
++    return DXGI_ERROR_INVALID_CALL;
++  }
++
++  std::lock_guard<dxmt::mutex> lock(gdi_mutex_);
++  if (!gdi_)
++    gdi_ = std::make_unique<D3D11GDISurfaceState>();
++  auto &gdi = *gdi_;
++  if (gdi.hdc)
++    return DXGI_ERROR_INVALID_CALL; // already acquired
++
++  UINT pitch = desc.width * 4;
++  if (gdi.width != desc.width || gdi.height != desc.height) {
++    gdi.memory.assign(size_t(pitch) * desc.height, 0);
++    gdi.width = desc.width;
++    gdi.height = desc.height;
++    gdi.readback = nullptr;
++  }
++
++  Com<ID3D11Device> device;
++  Com<ID3D11DeviceContext> context;
++  GetImmediateContext(resource_, device, context);
++
++  if (!Discard) {
++    /* the texture's current contents: a copy into a staging texture, mapped for reading (waits for the GPU) */
++    if (!gdi.readback) {
++      D3D11_TEXTURE2D_DESC staging_desc = {};
++      staging_desc.Width = desc.width;
++      staging_desc.Height = desc.height;
++      staging_desc.MipLevels = 1;
++      staging_desc.ArraySize = 1;
++      staging_desc.Format = desc.format;
++      staging_desc.SampleDesc = {1, 0};
++      staging_desc.Usage = D3D11_USAGE_STAGING;
++      staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++      HRESULT hr = device->CreateTexture2D(&staging_desc, nullptr, &gdi.readback);
++      if (FAILED(hr)) {
++        ERR("DXGISurface::GetDC: failed to create readback texture, hr ", hr);
++        gdi.readback = nullptr;
++        return E_FAIL;
++      }
++    }
++    context->CopySubresourceRegion(gdi.readback.ptr(), 0, 0, 0, 0, resource_, 0, nullptr);
++    D3D11_MAPPED_SUBRESOURCE mapped;
++    HRESULT hr = context->Map(gdi.readback.ptr(), 0, D3D11_MAP_READ, 0, &mapped);
++    if (FAILED(hr)) {
++      ERR("DXGISurface::GetDC: failed to map readback texture, hr ", hr);
++      return E_FAIL;
++    }
++    auto src = reinterpret_cast<const uint8_t *>(mapped.pData);
++    for (UINT row = 0; row < desc.height; row++)
++      std::memcpy(gdi.memory.data() + size_t(row) * pitch, src + size_t(row) * mapped.RowPitch, pitch);
++    context->Unmap(gdi.readback.ptr(), 0);
++  }
++
++  D3DKMT_CREATEDCFROMMEMORY create = {};
++  create.pMemory = gdi.memory.data();
++  create.Format = D3DDDIFMT_A8R8G8B8;
++  create.Width = desc.width;
++  create.Height = desc.height;
++  create.Pitch = pitch;
++  create.hDeviceDc = CreateCompatibleDC(nullptr);
++  NTSTATUS status = D3DKMTCreateDCFromMemory(&create);
++  if (create.hDeviceDc)
++    DeleteDC(create.hDeviceDc);
++  if (status || !create.hDc) {
++    ERR("DXGISurface::GetDC: D3DKMTCreateDCFromMemory failed, status ", status);
++    return E_FAIL;
++  }
++
++  gdi.hdc = create.hDc;
++  gdi.hbitmap = create.hBitmap;
++  *phdc = gdi.hdc;
++  return S_OK;
++}
++
++HRESULT STDMETHODCALLTYPE
++MTLD3D11DXGISurface::ReleaseDC(RECT *pDirtyRect) {
++  std::lock_guard<dxmt::mutex> lock(gdi_mutex_);
++  if (!gdi_ || !gdi_->hdc)
++    return DXGI_ERROR_INVALID_CALL;
++  auto &gdi = *gdi_;
++
++  /* GDI may still batch drawing to the DIB */
++  GdiFlush();
++
++  RECT rect = {0, 0, LONG(gdi.width), LONG(gdi.height)};
++  if (pDirtyRect) {
++    rect.left = std::max<LONG>(pDirtyRect->left, 0);
++    rect.top = std::max<LONG>(pDirtyRect->top, 0);
++    rect.right = std::min<LONG>(pDirtyRect->right, gdi.width);
++    rect.bottom = std::min<LONG>(pDirtyRect->bottom, gdi.height);
++  }
++  if (rect.left < rect.right && rect.top < rect.bottom) {
++    Com<ID3D11Device> device;
++    Com<ID3D11DeviceContext> context;
++    GetImmediateContext(resource_, device, context);
++    UINT pitch = gdi.width * 4;
++    D3D11_BOX box = {UINT(rect.left), UINT(rect.top), 0, UINT(rect.right), UINT(rect.bottom), 1};
++    context->UpdateSubresource(
++        resource_, 0, &box, gdi.memory.data() + size_t(rect.top) * pitch + size_t(rect.left) * 4, pitch,
++        pitch * gdi.height
++    );
++  }
++
++  gdi.destroyDC();
++  return S_OK;
++}
++
++HRESULT STDMETHODCALLTYPE
++MTLD3D11DXGISurface::GetResource(REFIID riid, void **ppParentResource, UINT *pSubresourceIndex) {
++  if (!ppParentResource)
++    return E_POINTER;
++  *ppParentResource = nullptr;
++  HRESULT hr = resource_->QueryInterface(riid, ppParentResource);
++  if (SUCCEEDED(hr) && pSubresourceIndex)
++    *pSubresourceIndex = 0;
++  return hr;
++}
++
++} // namespace dxmt
+diff --git a/src/d3d11/d3d11_dxgi_surface.hpp b/src/d3d11/d3d11_dxgi_surface.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/d3d11/d3d11_dxgi_surface.hpp
+@@ -0,0 +1,60 @@
++#pragma once
++
++/* declarations only: the implementation is in d3d11_dxgi_surface.cpp */
++
++#include "dxgi1_2.h"
++#include "thread.hpp"
++#include <memory>
++
++namespace dxmt {
++
++struct D3D11ResourceCommon;
++struct D3D11GDISurfaceState;
++
++/**
++IDXGISurface/IDXGISurface1/IDXGISurface2 of a texture with a single subresource. Designed to be used as an
++aggregated object (like MTLDXGIResource): it lives inside the texture object and forwards QueryInterface,
++reference counting and private data to it.
++
++GetDC/ReleaseDC (GDI_COMPATIBLE B8G8R8A8 2D textures only) give GDI a DC over a system-memory DIB
++(D3DKMTCreateDCFromMemory): GetDC copies the texture into it through a staging texture unless discarding,
++ReleaseDC uploads the dirty rectangle back with UpdateSubresource and destroys the DC.
++ */
++class MTLD3D11DXGISurface final : public IDXGISurface2 {
++public:
++  MTLD3D11DXGISurface(D3D11ResourceCommon *pResource);
++  ~MTLD3D11DXGISurface();
++
++  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) final;
++  ULONG STDMETHODCALLTYPE AddRef() final;
++  ULONG STDMETHODCALLTYPE Release() final;
++
++  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT data_size, const void *data) final;
++  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown *object) final;
++  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *data_size, void *data) final;
++  HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void **parent) final;
++
++  HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **ppDevice) final;
++
++  HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SURFACE_DESC *pDesc) final;
++  HRESULT STDMETHODCALLTYPE Map(DXGI_MAPPED_RECT *pLockedRect, UINT MapFlags) final;
++  HRESULT STDMETHODCALLTYPE Unmap() final;
++
++  HRESULT STDMETHODCALLTYPE GetDC(BOOL Discard, HDC *phdc) final;
++  HRESULT STDMETHODCALLTYPE ReleaseDC(RECT *pDirtyRect) final;
++
++  HRESULT STDMETHODCALLTYPE GetResource(REFIID riid, void **ppParentResource, UINT *pSubresourceIndex) final;
++
++  /* the textures QueryInterface hands out this object for: one subresource (Wine's d3d11 and DXVK do the same) */
++  template <typename DESC> static bool
++  IsSurfaceCompatible(const DESC &desc) {
++    return desc.MipLevels == 1 && desc.ArraySize == 1;
++  }
++
++private:
++  D3D11ResourceCommon *resource_; // aggregated: no extra reference
++  dxmt::mutex gdi_mutex_;
++  std::unique_ptr<D3D11GDISurfaceState> gdi_; // created by the first GetDC
++};
++
++} // namespace dxmt
+diff --git a/src/d3d11/d3d11_resource.hpp b/src/d3d11/d3d11_resource.hpp
+--- a/src/d3d11/d3d11_resource.hpp
++++ b/src/d3d11/d3d11_resource.hpp
+@@ -9,6 +9,7 @@
+ #include "com/com_guid.hpp"
+ #include "d3d11_view.hpp"
+ #include "dxgi_resource.hpp"
++#include "d3d11_dxgi_surface.hpp"
+ #include "log/log.hpp"
+ #include "../d3d10/d3d10_buffer.hpp"
+ #include "../d3d10/d3d10_texture.hpp"
+@@ -192,6 +193,7 @@
+       MTLD3D11DeviceChild<D3D11ResourceCommon, Base...>(device),
+       desc(desc),
+       dxgi_resource(this),
++      dxgi_surface(this),
+       keyed_mutex(this, device->GetImmediateContextPrivate()),
+       d3d10(reinterpret_cast<tag::COM *>(this), device->GetImmediateContextPrivate()) {
+     // D3D11ResourceCommonß::bind_flags_
+@@ -243,6 +245,18 @@
+       *ppvObject = ref(&dxgi_resource);
+       return S_OK;
+     }
++
++    if constexpr (tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D ||
++                  tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE1D) {
++      if (riid == __uuidof(IDXGISurface) || riid == __uuidof(IDXGISurface1) ||
++          riid == __uuidof(IDXGISurface2)) {
++        // as on Windows: only a texture with a single subresource is a surface
++        if (!MTLD3D11DXGISurface::IsSurfaceCompatible(this->desc))
++          return E_NOINTERFACE;
++        *ppvObject = ref(&dxgi_surface);
++        return S_OK;
++      }
++    }
+   
+     if (riid == __uuidof(IDXGIKeyedMutex)) {
+       if (!(this->desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))
+@@ -320,6 +334,7 @@
+ protected:
+   tag::DESC1 desc;
+   MTLDXGIResource<TResourceBase<tag, Base...>> dxgi_resource;
++  MTLD3D11DXGISurface dxgi_surface;
+   MTLDXGIKeyedMutex<TResourceBase<tag, Base...>, IMTLD3D11DeviceContext> keyed_mutex;
+   tag::D3D10_IMPL d3d10;
+ };
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -199,6 +199,9 @@
+       backbuffer_desc_.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+     if (desc_.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS)
+       backbuffer_desc_.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
++    // IDXGISurface1::GetDC on the back buffer (Direct2D's GDI-compatible HWND render targets)
++    if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE)
++      backbuffer_desc_.MiscFlags |= D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
+ 
+     // FIXME: check HRESULT!
+     ResizeBuffers(0, desc_.Width, desc_.Height, DXGI_FORMAT_UNKNOWN, desc_.Flags);
+diff --git a/src/d3d11/meson.build b/src/d3d11/meson.build
+--- a/src/d3d11/meson.build
++++ b/src/d3d11/meson.build
+@@ -18,6 +18,7 @@
+   'd3d11_texture_linear.cpp',
+   'd3d11_texture_dynamic.cpp',
+   'd3d11_resource_staging.cpp',
++  'd3d11_dxgi_surface.cpp',
+   'd3d11_pipeline.cpp',
+   'd3d11_pipeline_gs.cpp',
+   'd3d11_pipeline_ts.cpp',
+diff --git a/src/util/util_d3dkmt.h b/src/util/util_d3dkmt.h
+--- a/src/util/util_d3dkmt.h
++++ b/src/util/util_d3dkmt.h
+@@ -514,6 +514,32 @@
+   UINT64 FenceValue;
+ } D3DKMT_RELEASEKEYEDMUTEX;
+ 
++typedef enum _D3DDDIFORMAT
++{
++  D3DDDIFMT_UNKNOWN = 0,
++  D3DDDIFMT_A8R8G8B8 = 21,
++  D3DDDIFMT_X8R8G8B8 = 22,
++} D3DDDIFORMAT;
++
++typedef struct _D3DKMT_CREATEDCFROMMEMORY
++{
++  void *pMemory;
++  D3DDDIFORMAT Format;
++  UINT Width;
++  UINT Height;
++  UINT Pitch;
++  HDC hDeviceDc;
++  PALETTEENTRY *pColorTable;
++  HDC hDc;
++  HANDLE hBitmap;
++} D3DKMT_CREATEDCFROMMEMORY;
++
++typedef struct _D3DKMT_DESTROYDCFROMMEMORY
++{
++  HDC hDc;
++  HANDLE hBitmap;
++} D3DKMT_DESTROYDCFROMMEMORY;
++
+ #ifdef _WIN32
+ 
+ extern "C"
+@@ -539,6 +565,8 @@
+   DECLSPEC_IMPORT NTSTATUS WINAPI D3DKMTOpenKeyedMutex2(D3DKMT_OPENKEYEDMUTEX2 *desc);
+   DECLSPEC_IMPORT NTSTATUS WINAPI D3DKMTAcquireKeyedMutex(D3DKMT_ACQUIREKEYEDMUTEX *desc);
+   DECLSPEC_IMPORT NTSTATUS WINAPI D3DKMTReleaseKeyedMutex(D3DKMT_RELEASEKEYEDMUTEX *desc);
++  DECLSPEC_IMPORT NTSTATUS WINAPI D3DKMTCreateDCFromMemory(D3DKMT_CREATEDCFROMMEMORY *desc);
++  DECLSPEC_IMPORT NTSTATUS WINAPI D3DKMTDestroyDCFromMemory(const D3DKMT_DESTROYDCFROMMEMORY *desc);
+ }
+ 
+ #else
+@@ -651,6 +679,16 @@
+     dxmt::Logger::warn("D3DKMTReleaseKeyedMutex not implemented.");
+     return -1;
+   }
++
++  inline NTSTATUS WINAPI D3DKMTCreateDCFromMemory(D3DKMT_CREATEDCFROMMEMORY *desc) {
++    dxmt::Logger::warn("D3DKMTCreateDCFromMemory not implemented.");
++    return -1;
++  }
++
++  inline NTSTATUS WINAPI D3DKMTDestroyDCFromMemory(const D3DKMT_DESTROYDCFROMMEMORY *desc) {
++    dxmt::Logger::warn("D3DKMTDestroyDCFromMemory not implemented.");
++    return -1;
++  }
+ }
+ 
+ #endif
+\ No newline at end of file
+-- 
+2.50.1 (Apple Git-155)
+

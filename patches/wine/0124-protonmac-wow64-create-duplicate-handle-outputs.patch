@@ -1,0 +1,610 @@
+--- a/dlls/wow64/sync.c
++++ b/dlls/wow64/sync.c
+@@ -128,572 +128,607 @@
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtAcceptConnectPort
+  */
+ NTSTATUS WINAPI wow64_NtAcceptConnectPort( UINT *args )
+ {
+     ULONG *handle_ptr = get_ptr( &args );
+     ULONG id = get_ulong( &args );
+     LPC_MESSAGE *msg = get_ptr( &args );
+     BOOLEAN accept = get_ulong( &args );
+     LPC_SECTION_WRITE *write = get_ptr( &args );
+     LPC_SECTION_READ *read = get_ptr( &args );
+ 
+     FIXME( "%p %lu %p %u %p %p: stub\n", handle_ptr, id, msg, accept, write, read );
+     return STATUS_NOT_IMPLEMENTED;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtCancelTimer
+  */
+ NTSTATUS WINAPI wow64_NtCancelTimer( UINT *args )
+ {
+     HANDLE handle = get_handle( &args );
+     BOOLEAN *state = get_ptr( &args );
+ 
+     return NtCancelTimer( handle, state );
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtClearEvent
+  */
+ NTSTATUS WINAPI wow64_NtClearEvent( UINT *args )
+ {
+     HANDLE handle = get_handle( &args );
+ 
+     return NtClearEvent( handle );
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtCompareObjects
+  */
+ NTSTATUS WINAPI wow64_NtCompareObjects( UINT *args )
+ {
+     HANDLE first = get_handle( &args );
+     HANDLE second = get_handle( &args );
+ 
+     return NtCompareObjects( first, second );
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtCompleteConnectPort
+  */
+ NTSTATUS WINAPI wow64_NtCompleteConnectPort( UINT *args )
+ {
+     HANDLE handle = get_handle( &args );
+ 
+     return NtCompleteConnectPort( handle );
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtConnectPort
+  */
+ NTSTATUS WINAPI wow64_NtConnectPort( UINT *args )
+ {
+     ULONG *handle_ptr = get_ptr( &args );
+     UNICODE_STRING32 *name32 = get_ptr( &args );
+     SECURITY_QUALITY_OF_SERVICE *qos = get_ptr( &args );
+     LPC_SECTION_WRITE *write = get_ptr( &args );
+     LPC_SECTION_READ *read = get_ptr( &args );
+     ULONG *max_len = get_ptr( &args );
+     void *info = get_ptr( &args );
+     ULONG *info_len = get_ptr( &args );
+ 
+     FIXME( "%p %p %p %p %p %p %p %p: stub\n",
+            handle_ptr, name32, qos, write, read, max_len, info, info_len );
+     return STATUS_NOT_IMPLEMENTED;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtCreateDebugObject
+  */
+ NTSTATUS WINAPI wow64_NtCreateDebugObject( UINT *args )
+ {
+     ULONG *handle_ptr = get_ptr( &args );
+     ACCESS_MASK access = get_ulong( &args );
+     OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+     ULONG flags = get_ulong( &args );
+ 
+     struct object_attr64 attr;
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        handle_ptr = protonmac_wow64_guest_ptr( handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
++    }
++
+     *handle_ptr = 0;
+     status = NtCreateDebugObject( &handle, access, objattr_32to64( &attr, attr32 ), flags );
+     put_handle( handle_ptr, handle );
+     return status;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtCreateDirectoryObject
+  */
+ NTSTATUS WINAPI wow64_NtCreateDirectoryObject( UINT *args )
+ {
+     ULONG *handle_ptr = get_ptr( &args );
+     ACCESS_MASK access = get_ulong( &args );
+     OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+ 
+     struct object_attr64 attr;
+     HANDLE handle = 0;
+     NTSTATUS status;
++
++    if (protonmac_shadow_required)
++    {
++        handle_ptr = protonmac_wow64_guest_ptr( handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
++    }
+ 
+     *handle_ptr = 0;
+     status = NtCreateDirectoryObject( &handle, access, objattr_32to64( &attr, attr32 ));
+     put_handle( handle_ptr, handle );
+     return status;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtCreateEvent
+  */
+ NTSTATUS WINAPI wow64_NtCreateEvent( UINT *args )
+ {
+     ULONG *handle_ptr = get_ptr( &args );
+     ACCESS_MASK access = get_ulong( &args );
+     OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+     EVENT_TYPE type = get_ulong( &args );
+     BOOLEAN state = get_ulong( &args );
+ 
+     struct object_attr64 attr;
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
+     if (protonmac_shadow_required)
+     {
+         handle_ptr = protonmac_wow64_guest_ptr(
+             handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
+         if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
+     }
+ 
+     *handle_ptr = 0;
+     status = NtCreateEvent( &handle, access, objattr_32to64( &attr, attr32 ), type, state );
+     put_handle( handle_ptr, handle );
+     return status;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtCreateIoCompletion
+  */
+ NTSTATUS WINAPI wow64_NtCreateIoCompletion( UINT *args )
+ {
+     ULONG *handle_ptr = get_ptr( &args );
+     ACCESS_MASK access = get_ulong( &args );
+     OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+     ULONG threads = get_ulong( &args );
+ 
+     struct object_attr64 attr;
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
+     if (protonmac_shadow_required)
+     {
+         handle_ptr = protonmac_wow64_guest_ptr(
+             handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
+         if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
+     }
+ 
+     *handle_ptr = 0;
+     status = NtCreateIoCompletion( &handle, access, objattr_32to64( &attr, attr32 ), threads );
+     put_handle( handle_ptr, handle );
+     return status;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtCreateJobObject
+  */
+ NTSTATUS WINAPI wow64_NtCreateJobObject( UINT *args )
+ {
+     ULONG *handle_ptr = get_ptr( &args );
+     ACCESS_MASK access = get_ulong( &args );
+     OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+ 
+     struct object_attr64 attr;
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        handle_ptr = protonmac_wow64_guest_ptr( handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
++    }
++
+     *handle_ptr = 0;
+     status = NtCreateJobObject( &handle, access, objattr_32to64( &attr, attr32 ));
+     put_handle( handle_ptr, handle );
+     return status;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtCreateKeyedEvent
+  */
+ NTSTATUS WINAPI wow64_NtCreateKeyedEvent( UINT *args )
+ {
+     ULONG *handle_ptr = get_ptr( &args );
+     ACCESS_MASK access = get_ulong( &args );
+     OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+     ULONG flags = get_ulong( &args );
+ 
+     struct object_attr64 attr;
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        handle_ptr = protonmac_wow64_guest_ptr( handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
++    }
++
+     *handle_ptr = 0;
+     status = NtCreateKeyedEvent( &handle, access, objattr_32to64( &attr, attr32 ), flags );
+     put_handle( handle_ptr, handle );
+     return status;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtCreateMutant
+  */
+ NTSTATUS WINAPI wow64_NtCreateMutant( UINT *args )
+ {
+     ULONG *handle_ptr = get_ptr( &args );
+     ACCESS_MASK access = get_ulong( &args );
+     OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+     BOOLEAN owned = get_ulong( &args );
+ 
+     struct object_attr64 attr;
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
+     if (protonmac_shadow_required)
+     {
+         handle_ptr = protonmac_wow64_guest_ptr(
+             handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
+         if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
+     }
+ 
+     *handle_ptr = 0;
+     status = NtCreateMutant( &handle, access, objattr_32to64( &attr, attr32 ), owned );
+     put_handle( handle_ptr, handle );
+     return status;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtCreatePort
+  */
+ NTSTATUS WINAPI wow64_NtCreatePort( UINT *args )
+ {
+     ULONG *handle_ptr = get_ptr( &args );
+     OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+     ULONG info_len = get_ulong( &args );
+     ULONG data_len = get_ulong( &args );
+     ULONG *reserved = get_ptr( &args );
+ 
+     struct object_attr64 attr;
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
+     *handle_ptr = 0;
+     status = NtCreatePort( &handle, objattr_32to64( &attr, attr32 ), info_len, data_len, reserved );
+     put_handle( handle_ptr, handle );
+     return status;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtCreateSection
+  */
+ NTSTATUS WINAPI wow64_NtCreateSection( UINT *args )
+ {
+     ULONG *handle_ptr = get_ptr( &args );
+     ACCESS_MASK access = get_ulong( &args );
+     OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+     const LARGE_INTEGER *size = get_ptr( &args );
+     ULONG protect = get_ulong( &args );
+     ULONG flags = get_ulong( &args );
+     HANDLE file = get_handle( &args );
+ 
+     struct object_attr64 attr;
+     HANDLE handle = 0;
+     NTSTATUS status;
+     const LARGE_INTEGER *logical_size = size;
+ 
+     if (protonmac_shadow_required)
+     {
+         handle_ptr = protonmac_wow64_guest_ptr(
+             handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
+         size = protonmac_wow64_guest_ptr_optional(
+             size, sizeof(*size), PROTONMAC_WOW64_GUEST_ACCESS_READ );
+         if (!handle_ptr || (logical_size && !size))
+             return STATUS_ACCESS_VIOLATION;
+     }
+ 
+     *handle_ptr = 0;
+     status = NtCreateSection( &handle, access, objattr_32to64( &attr, attr32 ), size, protect, flags, file );
+     put_handle( handle_ptr, handle );
+     return status;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtCreateSemaphore
+  */
+ NTSTATUS WINAPI wow64_NtCreateSemaphore( UINT *args )
+ {
+     ULONG *handle_ptr = get_ptr( &args );
+     ACCESS_MASK access = get_ulong( &args );
+     OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+     LONG initial = get_ulong( &args );
+     LONG max = get_ulong( &args );
+ 
+     struct object_attr64 attr;
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
+     if (protonmac_shadow_required)
+     {
+         handle_ptr = protonmac_wow64_guest_ptr(
+             handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
+         if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
+     }
+ 
+     *handle_ptr = 0;
+     status = NtCreateSemaphore( &handle, access, objattr_32to64( &attr, attr32 ), initial, max );
+     put_handle( handle_ptr, handle );
+     return status;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtCreateSymbolicLinkObject
+  */
+ NTSTATUS WINAPI wow64_NtCreateSymbolicLinkObject( UINT *args )
+ {
+     ULONG *handle_ptr = get_ptr( &args );
+     ACCESS_MASK access = get_ulong( &args );
+     OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+     UNICODE_STRING32 *target32 = get_ptr( &args );
+ 
+     struct object_attr64 attr;
+     UNICODE_STRING target;
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
+     *handle_ptr = 0;
+     status = NtCreateSymbolicLinkObject( &handle, access, objattr_32to64( &attr, attr32 ),
+                                          unicode_str_32to64( &target, target32 ));
+     put_handle( handle_ptr, handle );
+     return status;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtCreateTimer
+  */
+ NTSTATUS WINAPI wow64_NtCreateTimer( UINT *args )
+ {
+     ULONG *handle_ptr = get_ptr( &args );
+     ACCESS_MASK access = get_ulong( &args );
+     OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+     TIMER_TYPE type = get_ulong( &args );
+ 
+     struct object_attr64 attr;
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        handle_ptr = protonmac_wow64_guest_ptr( handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
++    }
++
+     *handle_ptr = 0;
+     status = NtCreateTimer( &handle, access, objattr_32to64( &attr, attr32 ), type );
+     put_handle( handle_ptr, handle );
+     return status;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtDebugContinue
+  */
+ NTSTATUS WINAPI wow64_NtDebugContinue( UINT *args )
+ {
+     HANDLE handle = get_handle( &args );
+     CLIENT_ID32 *id32 = get_ptr( &args );
+     NTSTATUS status = get_ulong( &args );
+ 
+     CLIENT_ID id;
+ 
+     return NtDebugContinue( handle, client_id_32to64( &id, id32 ), status );
+ }
+ 
+ 
+ 
+ /* ProtonMac shadow: a 32-bit timeout pointer is a logical guest address.  Copy
+  * the value through the bounded aperture into native storage before the
+  * native wait; the stock thunks passed the raw low pointer, which the native
+  * service read as zero or faulted on (handle_syscall_fault ->
+  * STATUS_ACCESS_VIOLATION), so every Sleep/SleepEx returned immediately and
+  * no alertable wait ever reached the server. */
+ static NTSTATUS protonmac_wow64_copy_timeout( const LARGE_INTEGER **timeout,
+                                               LARGE_INTEGER *storage )
+ {
+     const LARGE_INTEGER *logical_timeout;
+ 
+     if (!protonmac_shadow_required || !*timeout) return STATUS_SUCCESS;
+     logical_timeout = protonmac_wow64_guest_ptr_optional(
+         *timeout, sizeof(**timeout), PROTONMAC_WOW64_GUEST_ACCESS_READ );
+     if (!logical_timeout) return STATUS_ACCESS_VIOLATION;
+     *storage = *logical_timeout;
+     *timeout = storage;
+     return STATUS_SUCCESS;
+ }
+ 
+ /**********************************************************************
+  *           wow64_NtDelayExecution
+  */
+ NTSTATUS WINAPI wow64_NtDelayExecution( UINT *args )
+ {
+     BOOLEAN alertable = get_ulong( &args );
+     const LARGE_INTEGER *timeout = get_ptr( &args );
+     LARGE_INTEGER native_timeout;
+     NTSTATUS status;
+ 
+     if ((status = protonmac_wow64_copy_timeout( &timeout, &native_timeout ))) return status;
+     if (protonmac_shadow_required && protonmac_wow64_mutable_execution && !alertable)
+     {
+         PMWOW64DelayExecutionScopeV1 scope = {
+             sizeof(scope), PM_WOW64_DELAY_EXECUTION_ABI_VERSION_V1
+         };
+ 
+         if (!pBTCpuProtonMacBeginWOW64DelayExecutionV1 ||
+             !pBTCpuProtonMacEndWOW64DelayExecutionV1)
+             return STATUS_NOT_SUPPORTED;
+         if ((status = pBTCpuProtonMacBeginWOW64DelayExecutionV1( &scope ))) return status;
+         status = NtDelayExecution( FALSE, timeout );
+         {
+             NTSTATUS end_status = pBTCpuProtonMacEndWOW64DelayExecutionV1( &scope );
+             if (end_status)
+             {
+                 NtTerminateProcess( GetCurrentProcess(), end_status );
+                 RtlRaiseStatus( end_status );
+                 return end_status;
+             }
+         }
+         return status;
+     }
+     return NtDelayExecution( alertable, timeout );
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtDuplicateObject
+  */
+ NTSTATUS WINAPI wow64_NtDuplicateObject( UINT *args )
+ {
+     HANDLE source_process = get_handle( &args );
+     HANDLE source_handle = get_handle( &args );
+     HANDLE dest_process = get_handle( &args );
+     ULONG *handle_ptr = get_ptr( &args );
+     ACCESS_MASK access = get_ulong( &args );
+     ULONG attributes = get_ulong( &args );
+     ULONG options = get_ulong( &args );
+ 
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required && handle_ptr)
++    {
++        handle_ptr = protonmac_wow64_guest_ptr( handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
++    }
+     if (handle_ptr) *handle_ptr = 0;
+     status = NtDuplicateObject( source_process, source_handle, dest_process, &handle,
+                                 access, attributes, options );
+     if (handle_ptr) put_handle( handle_ptr, handle );
+     return status;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtImpersonateClientOfPort
+  */
+ NTSTATUS WINAPI wow64_NtImpersonateClientOfPort( UINT *args )
+ {
+     HANDLE handle = get_handle( &args );
+     LPC_MESSAGE *msg = get_ptr( &args );
+ 
+     FIXME( "%p %p: stub\n", handle, msg );
+     return STATUS_NOT_IMPLEMENTED;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtListenPort
+  */
+ NTSTATUS WINAPI wow64_NtListenPort( UINT *args )
+ {
+     HANDLE handle = get_handle( &args );
+     LPC_MESSAGE *msg = get_ptr( &args );
+ 
+     FIXME( "%p %p: stub\n", handle, msg );
+     return STATUS_NOT_IMPLEMENTED;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtMakePermanentObject
+  */
+ NTSTATUS WINAPI wow64_NtMakePermanentObject( UINT *args )
+ {
+     HANDLE handle = get_handle( &args );
+ 
+     return NtMakePermanentObject( handle );
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtMakeTemporaryObject
+  */
+ NTSTATUS WINAPI wow64_NtMakeTemporaryObject( UINT *args )
+ {
+     HANDLE handle = get_handle( &args );
+ 
+     return NtMakeTemporaryObject( handle );
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtOpenDirectoryObject
+  */
+ NTSTATUS WINAPI wow64_NtOpenDirectoryObject( UINT *args )
+ {
+     ULONG *handle_ptr = get_ptr( &args );
+     ACCESS_MASK access = get_ulong( &args );
+     OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+ 
+     struct object_attr64 attr;
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
+     if (protonmac_shadow_required)
+     {
+         handle_ptr = protonmac_wow64_guest_ptr(
+             handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
+         if (!handle_ptr) return STATUS_ACCESS_VIOLATION;
+     }
+ 
+     *handle_ptr = 0;
+     status = NtOpenDirectoryObject( &handle, access, objattr_32to64( &attr, attr32 ));
+     put_handle( handle_ptr, handle );
+     return status;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtOpenEvent
+  */
+ NTSTATUS WINAPI wow64_NtOpenEvent( UINT *args )
+ {
+     ULONG *handle_ptr = get_ptr( &args );
+     ACCESS_MASK access = get_ulong( &args );
+     OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+ 
+     struct object_attr64 attr;
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
+     if (protonmac_shadow_required)
+     {
+         handle_ptr = protonmac_wow64_guest_ptr( handle_ptr, sizeof(*handle_ptr), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
+         if (!handle_ptr) return STATUS_ACCESS_VIOLATION;

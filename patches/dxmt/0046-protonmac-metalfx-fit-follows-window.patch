@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac dxmt helper <noreply@anthropic.com>
+Date: Thu, 19 Nov 2026 10:20:00 +0000
+Subject: [PATCH] d3d11, d3d12: MetalFX fit follows the window after the swap
+ chain is created
+
+The fit target (the layer's pixel size) was evaluated only when the swap
+chain was created or resized. A game that enters exclusive fullscreen at
+a mode below the desktop gets its window grown to the monitor without
+calling ResizeBuffers, so the decision made while the window was still
+mode-sized ("back buffer 1280x720, layer 1280x720 -> no upscaling")
+stood, and the frame reached the screen through the present pass's
+bilinear stretch instead of MetalFX.
+
+Present now re-evaluates the fit target every 16 frames and rebuilds
+the scaler and its output texture when it moved. Scaler creation moves
+into SetupUpscaler() in both swap chains.
+
+Grand Theft Auto V Legacy (D3D11), Mac mini M1 on a 1920x1080 display,
+settings 1280x720 fullscreen: before, only the creation-time "no
+upscaling" line; after, "back buffer 1280x720, layer 1920x1080 ->
+upscaling", the display left at 1920x1080 and the window covering it.
+The D3D12 swap chain has the same change and has not been run yet.
+
+---
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 27c961a..7be20c8 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -526,6 +526,12 @@ public:
+     backbuffer_->AddRefPrivate();
+     backbuffer_->Release();
+ 
++    return SetupUpscaler();
++  };
++
++  /* ProtonMac: (re)create the MetalFX scaler and its output texture for output_width_ x output_height_
++     (0 = present the back buffer as is). */
++  HRESULT SetupUpscaler() {
+     if constexpr (EnableMetalFX) {
+       metalfx_scaler = nullptr;
+       upscaled_backbuffer_ = nullptr;
+@@ -553,6 +559,29 @@ public:
+     return S_OK;
+   };
+ 
++  /* ProtonMac: the window can change size without ResizeBuffers (SetFullscreenState grows it to the monitor while
++     the back buffer keeps the game's mode), so re-evaluate the fit target now and then and rebuild the scaler
++     when it moved.  Called from Present with the device mutex held. */
++  void RefitToLayer() {
++    if constexpr (EnableMetalFX) {
++      if (!fit_mode_ || !backbuffer_ || (++refit_counter_ & 15))
++        return;
++      uint32_t old_width = output_width_, old_height = output_height_;
++      FitOutputSize();
++      if (output_width_ == old_width && output_height_ == old_height)
++        return;
++      device_context_->WaitUntilGPUIdle();
++      ApplyLayerProps();
++      if (FAILED(SetupUpscaler())) {
++        metalfx_scaler = nullptr;
++        upscaled_backbuffer_ = nullptr;
++        output_width_ = output_height_ = 0;
++        ApplyLayerProps();
++      }
++    }
++  };
++
++
+   DXMT_HOTPATCHABLE
+   HRESULT
+   STDMETHODCALLTYPE
+@@ -818,6 +847,8 @@ public:
+ 
+     std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
+ 
++    RefitToLayer();
++
+     device_context_->PrepareFlush();
+     if (hr == DXGI_STATUS_OCCLUDED) {
+       // flush commands without presenting
+@@ -1189,6 +1220,7 @@ private:
+   std::conditional<EnableMetalFX, Com<D3D11ResourceCommon>, std::monostate>::type upscaled_backbuffer_;
+   float scale_factor = 1.0;
+   bool fit_mode_ = false, native_mode_ = false;
++  uint32_t refit_counter_ = 0;
+   uint32_t output_width_ = 0, output_height_ = 0;
+   uint32_t last_logged_output_width_ = ~0u, last_logged_output_height_ = ~0u;
+ };
+diff --git a/src/d3d12/d3d12_swapchain.cpp b/src/d3d12/d3d12_swapchain.cpp
+index 6792a20..8637d81 100644
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -147,6 +147,7 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
+   bool fit_mode_ = false, native_mode_ = false;
+   uint32_t output_width_ = 0, output_height_ = 0;
+   uint32_t last_logged_output_width_ = ~0u, last_logged_output_height_ = ~0u;
++  uint32_t refit_counter_ = 0;
+   Rc<SpatialScaler> metalfx_scaler_;
+   WMT::Reference<WMT::Texture> upscaled_;
+   HUDState hud;
+@@ -555,6 +556,16 @@ public:
+       backbuffers_.push_back(reinterpret_cast<MTLD3D12Resource *>(backbuffer.ptr()));
+     }
+ 
++    SetupUpscaler();
++
++    return S_OK;
++  };
++
++  /* ProtonMac: (re)create the MetalFX scaler and its output texture for output_width_ x output_height_. */
++  void
++  SetupUpscaler() {
++    metalfx_scaler_ = nullptr;
++    upscaled_ = {};
+     if (output_width_ && !backbuffers_.empty()) {
+       auto format = backbuffers_[0]->texture->pixelFormat();
+       WMTTextureInfo texture_info{};
+@@ -585,8 +596,21 @@ public:
+         ApplyLayerProps();
+       }
+     }
++  };
+ 
+-    return S_OK;
++  /* ProtonMac: the window can change size without ResizeBuffers (fullscreen grows it to the monitor while the back
++     buffers keep the game's mode), so re-evaluate the fit target every 16 presents and rebuild the scaler when
++     it moved. */
++  void
++  RefitToLayer() {
++    if (!fit_mode_ || backbuffers_.empty() || (++refit_counter_ & 15))
++      return;
++    uint32_t old_width = output_width_, old_height = output_height_;
++    FitOutputSize();
++    if (output_width_ == old_width && output_height_ == old_height)
++      return;
++    ApplyLayerProps();
++    SetupUpscaler();
+   };
+ 
+   /* ProtonMac: the MetalFX output size for the current back buffer: the layer's pixel size (bounds x contents
+@@ -791,6 +815,8 @@ public:
+         preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0
+     );
+ 
++    RefitToLayer();
++
+     auto &backbuffer = backbuffers_[presentation_count_ % backbuffers_.size()];
+     hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, vsync_duration,
+                          metalfx_scaler_.ptr(), upscaled_);
+-- 
+2.50.1
+

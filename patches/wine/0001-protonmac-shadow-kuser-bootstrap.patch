@@ -1,0 +1,674 @@
+diff --git a/dlls/kernel32/process.c b/dlls/kernel32/process.c
+index 98313f4634c7b0750714fbb400be11e07c202e77..2e975a77b5f1843ec995fc9eceb18020d662c41d 100644
+--- a/dlls/kernel32/process.c
++++ b/dlls/kernel32/process.c
+@@ -39,7 +39,12 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(process);
+ 
++#if defined(__aarch64__) || defined(__arm64ec__)
++extern DECLSPEC_IMPORT const struct _KUSER_SHARED_DATA *__wine_protonmac_kuser_shared_data_v1;
++#define user_shared_data __wine_protonmac_kuser_shared_data_v1
++#else
+ static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
++#endif
+ 
+ typedef struct
+ {
+diff --git a/dlls/kernel32/sync.c b/dlls/kernel32/sync.c
+index 5b2a8489a010f751519c723afddd483af2e1289d..f81d9bc98d18301beea9bedd268c98724ca30c92 100644
+--- a/dlls/kernel32/sync.c
++++ b/dlls/kernel32/sync.c
+@@ -42,7 +42,12 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(sync);
+ 
++#if defined(__aarch64__) || defined(__arm64ec__)
++extern DECLSPEC_IMPORT const struct _KUSER_SHARED_DATA *__wine_protonmac_kuser_shared_data_v1;
++#define user_shared_data __wine_protonmac_kuser_shared_data_v1
++#else
+ static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
++#endif
+ 
+ 
+ static void get_create_object_attributes( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nameW,
+diff --git a/dlls/kernelbase/sync.c b/dlls/kernelbase/sync.c
+index 94036acfad4b71decf00c5872f3240c9fc7dd690..c341f469ec8cf52e682a0253bae922a1556c6ac4 100644
+--- a/dlls/kernelbase/sync.c
++++ b/dlls/kernelbase/sync.c
+@@ -39,7 +39,12 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(sync);
+ 
++#if defined(__aarch64__) || defined(__arm64ec__)
++extern DECLSPEC_IMPORT const struct _KUSER_SHARED_DATA *__wine_protonmac_kuser_shared_data_v1;
++#define user_shared_data __wine_protonmac_kuser_shared_data_v1
++#else
+ static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
++#endif
+ 
+ /* check if current version is NT or Win95 */
+ static inline BOOL is_version_nt(void)
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 443b9841170728711ce19549df7ef729dca7fc0f..f14c45daf592d0ce04328bd0702bb44c835805e2 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -78,6 +78,7 @@ SYSTEM_DLL_INIT_BLOCK LdrSystemDllInitBlock = { 0xf0 };
+ 
+ void *__wine_syscall_dispatcher = NULL;
+ unixlib_handle_t __wine_unixlib_handle = 0;
++void *__wine_protonmac_shadow_address_provider_v1 = NULL;
+ 
+ /* windows directory */
+ const WCHAR windows_dir[] = L"C:\\windows";
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index 0b6d9b2cbf45277ab9acc454433045a60b27f8dd..cf08ead567b6c361eb972d8f322127f500b517b0 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1768,6 +1768,8 @@
+ @ extern -private __wine_unix_call_dispatcher
+ @ extern -private -arch=arm64ec __wine_unix_call_dispatcher_arm64ec
+ @ extern -private __wine_unixlib_handle
++@ extern __wine_protonmac_kuser_shared_data_v1 user_shared_data
++@ extern -private -arch=arm64ec __wine_protonmac_shadow_address_provider_v1
+ 
+ # Debugging
+ @ stdcall -norelay __wine_dbg_write(ptr long)
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+index 1ac221bf156a14e595822b35e6dc338351fa0261..b453ba3aed909a6952340ab54abb91bc70585cc2 100644
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -162,6 +162,7 @@ extern void heap_thread_detach(void);
+ 
+ #ifdef __arm64ec__
+ 
++extern void *__wine_protonmac_shadow_address_provider_v1;
+ extern NTSTATUS arm64ec_process_init( HMODULE module );
+ extern NTSTATUS arm64ec_thread_init(void);
+ extern IMAGE_ARM64EC_METADATA *arm64ec_get_module_metadata( HMODULE module );
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index 140775d1a72420b5d69ced4c26d00c23aca8231e..288ea0111c37333664e1c997d5369f4c9bd5dd2b 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -50,6 +50,7 @@ static void     (WINAPI *pNotifyMemoryAlloc)(void*,SIZE_T,ULONG,ULONG,BOOL,NTSTA
+ static void     (WINAPI *pNotifyMemoryFree)(void*,SIZE_T,ULONG,BOOL,NTSTATUS);
+ static void     (WINAPI *pNotifyMemoryProtect)(void*,SIZE_T,ULONG,BOOL,NTSTATUS);
+ static void     (WINAPI *pNotifyUnmapViewOfSection)(void*,BOOL,NTSTATUS);
++static NTSTATUS (WINAPI *pProtonMacConfigureShadowAddressProviderV1)(const void*);
+ static NTSTATUS (WINAPI *pProcessInit)(void);
+ static void     (WINAPI *pProcessTerm)(HANDLE,BOOL,NTSTATUS);
+ static void     (WINAPI *pResetToConsistentState)(EXCEPTION_RECORD*,CONTEXT*,ARM64_NT_CONTEXT*);
+@@ -208,6 +209,7 @@ NTSTATUS arm64ec_process_init( HMODULE module )
+     GET_PTR( NotifyMemoryFree );
+     GET_PTR( NotifyMemoryProtect );
+     GET_PTR( NotifyUnmapViewOfSection );
++    GET_PTR( ProtonMacConfigureShadowAddressProviderV1 );
+     GET_PTR( ProcessInit );
+     GET_PTR( ProcessTerm );
+     GET_PTR( ResetToConsistentState );
+@@ -222,7 +224,16 @@ NTSTATUS arm64ec_process_init( HMODULE module )
+     memcpy( KiUserExceptionDispatcher_orig, KiUserExceptionDispatcher_thunk, sizeof(KiUserExceptionDispatcher_orig) );
+ 
+     enter_syscall_callback();
+-    if (pProcessInit) status = pProcessInit();
++    if (__wine_protonmac_shadow_address_provider_v1)
++    {
++        /* The configure entry must copy immutable scalar layout data and pass
++         * the provider to FEX's native Unix library through __wine_unix_call.
++         * PE code must never call Mach-O provider callback addresses. */
++        if (!pProtonMacConfigureShadowAddressProviderV1) status = STATUS_NOT_SUPPORTED;
++        else status = pProtonMacConfigureShadowAddressProviderV1(
++            __wine_protonmac_shadow_address_provider_v1 );
++    }
++    if (!status && pProcessInit) status = pProcessInit();
+     if (!status)
+     {
+         for (unsigned int i = 0; i < PROCESSOR_FEATURE_MAX; i++)
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+index f7060b82d23a0bc815b7b832d29de6cac7236071..59ef05c6bd1dc459148deedeaa560607bb4d118e 100644
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -350,6 +350,7 @@ static BOOL is_special_env_var( const char *var )
+ static BOOL is_ignored_env_var( const char *var )
+ {
+     return (STARTS_WITH( var, "NIXPKGS_" ) ||
++            STARTS_WITH( var, "PROTONMAC_SHADOW_ADDRESS_V1=" ) ||
+             STARTS_WITH( var, "QT_" ) ||
+             STARTS_WITH( var, "SDL_AUDIODRIVER=" ) ||
+             STARTS_WITH( var, "SDL_AUDIO_DRIVER=" ) ||
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index c1321ce679dd780258e5416ca2e16ef25a43d1ea..b094e020c9fefe1783e59ccd19755075631d9b67 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1552,6 +1552,7 @@ static const void *get_module_data_dir( HMODULE module, ULONG dir, ULONG *size )
+  */
+ static void load_ntdll_functions( HMODULE module )
+ {
++    const void *shadow_provider = protonmac_get_shadow_address_provider_v1();
+     void **p__wine_syscall_dispatcher;
+     void **p__wine_unix_call_dispatcher;
+     void **p__wine_unix_call_dispatcher_arm64ec = NULL;
+@@ -1591,6 +1592,24 @@ static void load_ntdll_functions( HMODULE module )
+         *p__wine_unix_call_dispatcher_arm64ec = __wine_unix_call_dispatcher;
+     }
+     else *p__wine_unix_call_dispatcher = __wine_unix_call_dispatcher;
++    if (shadow_provider)
++    {
++        void **kuser = (void *)find_named_export( module, exports,
++                                                  "__wine_protonmac_kuser_shared_data_v1" );
++
++        if (!kuser)
++            fatal_error( "ntdll is missing the ProtonMac KUSER alias export\n" );
++        *kuser = user_shared_data;
++        if (is_arm64ec())
++        {
++            void **provider = (void *)find_named_export(
++                module, exports, "__wine_protonmac_shadow_address_provider_v1" );
++
++            if (!provider)
++                fatal_error( "ARM64EC ntdll is missing the ProtonMac shadow provider export\n" );
++            *provider = (void *)shadow_provider;
++        }
++    }
+ #undef GET_FUNC
+ }
+ 
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index c8ca97d21a0163099dcba8a0dc7a8b10b8aa31bc..62834f20da361eff7e7df63bb5e6fb5b6d7ba47c 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -223,6 +223,8 @@ extern pthread_mutex_t fd_cache_mutex;
+ extern struct _KUSER_SHARED_DATA *user_shared_data;
+ extern ULONG process_cookie;
+ 
++extern const void *protonmac_get_shadow_address_provider_v1(void);
++
+ extern void init_environment(void);
+ extern void init_startup_info(void);
+ extern void *create_startup_info( const UNICODE_STRING *nt_image, ULONG process_flags,
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index f6173f0d1e8484f161e243c35256760e3919be27..aa671d36b8ffcc48d18a8e60e8d5993049f5fcb9 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -87,6 +87,7 @@
+ #include "winternl.h"
+ #include "ddk/wdm.h"
+ #include "wine/list.h"
++#include "wine/protonmac_shadow_address_v1.h"
+ #include "wine/rbtree.h"
+ #include "unix_private.h"
+ #include "wine/debug.h"
+@@ -204,6 +205,16 @@ static struct file_view *arm64ec_view;
+ ULONG_PTR user_space_wow_limit = 0;
+ struct _KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
+ 
++#define PROTONMAC_SHADOW_ENV "PROTONMAC_SHADOW_ADDRESS_V1"
++#define PROTONMAC_KUSER_SHARED_DATA UINT64_C(0x000000007ffe0000)
++#define PROTONMAC_SHADOW_GENERATION UINT64_C(2)
++
++static BOOL protonmac_shadow_enabled;
++static BOOL protonmac_shadow_published;
++static uintptr_t protonmac_shadow_aperture_base;
++static uintptr_t protonmac_shadow_kuser_host;
++static PMShadowProviderV1 protonmac_shadow_provider;
++
+ /* TEB allocation blocks */
+ static void *teb_block;
+ static void **next_free_teb;
+@@ -626,6 +637,286 @@ static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
+     return ptr;
+ }
+ 
++static BOOL protonmac_shadow_range_end( uintptr_t start, uint64_t size, uintptr_t *end )
++{
++    if (!size || size > UINTPTR_MAX - start) return FALSE;
++    *end = start + size;
++    return TRUE;
++}
++
++static BOOL protonmac_shadow_overlaps_aperture( uintptr_t start, uintptr_t end )
++{
++    const uintptr_t aperture_end = protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1;
++    return start < aperture_end && end > protonmac_shadow_aperture_base;
++}
++
++static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_shadow_begin_update( void *opaque, uint64_t expected_generation,
++                                                       uint64_t *update_token )
++{
++    (void)opaque;
++    (void)expected_generation;
++    (void)update_token;
++    return PM_SHADOW_STATUS_UNSUPPORTED_V1;
++}
++
++static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_shadow_end_update( void *opaque, uint64_t update_token,
++                                                     uint64_t *new_generation )
++{
++    (void)opaque;
++    (void)update_token;
++    (void)new_generation;
++    return PM_SHADOW_STATUS_UNSUPPORTED_V1;
++}
++
++static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_shadow_map( void *opaque, uint64_t update_token,
++                                              uint64_t guest_base, uint64_t size,
++                                              uint32_t protection, uint32_t flags,
++                                              uint64_t *new_generation )
++{
++    (void)opaque;
++    (void)update_token;
++    (void)guest_base;
++    (void)size;
++    (void)protection;
++    (void)flags;
++    (void)new_generation;
++    return PM_SHADOW_STATUS_UNSUPPORTED_V1;
++}
++
++static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_shadow_protect( void *opaque, uint64_t update_token,
++                                                  uint64_t guest_base, uint64_t size,
++                                                  uint32_t protection, uint64_t *new_generation )
++{
++    (void)opaque;
++    (void)update_token;
++    (void)guest_base;
++    (void)size;
++    (void)protection;
++    (void)new_generation;
++    return PM_SHADOW_STATUS_UNSUPPORTED_V1;
++}
++
++static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_shadow_unmap( void *opaque, uint64_t update_token,
++                                                uint64_t guest_base, uint64_t size,
++                                                uint64_t *new_generation )
++{
++    (void)opaque;
++    (void)update_token;
++    (void)guest_base;
++    (void)size;
++    (void)new_generation;
++    return PM_SHADOW_STATUS_UNSUPPORTED_V1;
++}
++
++static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_shadow_translate_guest( void *opaque, uint64_t guest_address,
++                                                          uint64_t requested_size,
++                                                          uint32_t required_access,
++                                                          PMShadowSpanV1 *span )
++{
++    const uint32_t known_access = PM_SHADOW_PROTECTION_READ_V1 | PM_SHADOW_PROTECTION_WRITE_V1 |
++                                  PM_SHADOW_PROTECTION_EXECUTE_V1;
++    uintptr_t end;
++
++    (void)opaque;
++    if (!span || (required_access & ~known_access) ||
++        !protonmac_shadow_range_end( guest_address, requested_size, &end ))
++        return PM_SHADOW_STATUS_INVALID_ARGUMENT_V1;
++
++    if (guest_address >= PM_SHADOW_IDENTITY_FLOOR_V1)
++    {
++        if (protonmac_shadow_overlaps_aperture( guest_address, end ))
++            return PM_SHADOW_STATUS_CONFLICT_V1;
++        span->guest_address = guest_address;
++        span->host_address = guest_address;
++        span->length = requested_size;
++        span->generation = PROTONMAC_SHADOW_GENERATION;
++        span->protection = PM_SHADOW_PROTECTION_UNKNOWN_V1;
++        span->disposition = PM_SHADOW_DISPOSITION_IDENTITY_V1;
++        return PM_SHADOW_STATUS_OK_V1;
++    }
++
++    if (guest_address < PROTONMAC_KUSER_SHARED_DATA ||
++        guest_address >= PROTONMAC_KUSER_SHARED_DATA + PM_SHADOW_GUEST_PAGE_SIZE_V1)
++        return PM_SHADOW_STATUS_UNMAPPED_V1;
++    if (required_access & ~PM_SHADOW_PROTECTION_READ_V1)
++        return PM_SHADOW_STATUS_ACCESS_DENIED_V1;
++
++    span->guest_address = guest_address;
++    span->host_address = protonmac_shadow_kuser_host +
++                         (guest_address - PROTONMAC_KUSER_SHARED_DATA);
++    span->length = min( requested_size, PROTONMAC_KUSER_SHARED_DATA +
++                        PM_SHADOW_GUEST_PAGE_SIZE_V1 - guest_address );
++    span->generation = PROTONMAC_SHADOW_GENERATION;
++    span->protection = PM_SHADOW_PROTECTION_READ_V1;
++    span->disposition = PM_SHADOW_DISPOSITION_TRANSLATED_V1;
++    return PM_SHADOW_STATUS_OK_V1;
++}
++
++static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_shadow_reverse_host( void *opaque, uintptr_t host_address,
++                                                       uint64_t requested_size, uint32_t fault_access,
++                                                       PMShadowFaultV1 *fault )
++{
++    const uint32_t known_access = PM_SHADOW_PROTECTION_READ_V1 | PM_SHADOW_PROTECTION_WRITE_V1 |
++                                  PM_SHADOW_PROTECTION_EXECUTE_V1;
++    uintptr_t end;
++
++    (void)opaque;
++    if (!fault || (fault_access & ~known_access) ||
++        !protonmac_shadow_range_end( host_address, requested_size, &end ))
++        return PM_SHADOW_STATUS_INVALID_ARGUMENT_V1;
++
++    if (host_address >= protonmac_shadow_kuser_host &&
++        end <= protonmac_shadow_kuser_host + PM_SHADOW_GUEST_PAGE_SIZE_V1)
++    {
++        fault->host_address = host_address;
++        fault->guest_address = PROTONMAC_KUSER_SHARED_DATA +
++                               (host_address - protonmac_shadow_kuser_host);
++        fault->generation = PROTONMAC_SHADOW_GENERATION;
++        fault->access = fault_access;
++        fault->disposition = PM_SHADOW_DISPOSITION_TRANSLATED_V1;
++        return PM_SHADOW_STATUS_OK_V1;
++    }
++    if (protonmac_shadow_overlaps_aperture( host_address, end ))
++        return PM_SHADOW_STATUS_UNMAPPED_V1;
++    if (host_address < PM_SHADOW_IDENTITY_FLOOR_V1)
++        return PM_SHADOW_STATUS_NATIVE_LOW_POINTER_V1;
++
++    fault->host_address = host_address;
++    fault->guest_address = host_address;
++    fault->generation = PROTONMAC_SHADOW_GENERATION;
++    fault->access = fault_access;
++    fault->disposition = PM_SHADOW_DISPOSITION_IDENTITY_V1;
++    return PM_SHADOW_STATUS_OK_V1;
++}
++
++static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_shadow_validate_native_pointer( void *opaque, uintptr_t pointer,
++                                                                  uint64_t size, uint32_t boundary )
++{
++    uintptr_t end;
++
++    (void)opaque;
++    if (boundary < PM_SHADOW_BOUNDARY_X64_TO_ARM64EC_V1 ||
++        boundary > PM_SHADOW_BOUNDARY_SIGNAL_OR_EXCEPTION_V1 ||
++        !protonmac_shadow_range_end( pointer, size, &end ))
++        return PM_SHADOW_STATUS_INVALID_ARGUMENT_V1;
++    if (pointer < PM_SHADOW_IDENTITY_FLOOR_V1)
++        return PM_SHADOW_STATUS_NATIVE_LOW_POINTER_V1;
++    if (pointer >= protonmac_shadow_kuser_host &&
++        end <= protonmac_shadow_kuser_host + PM_SHADOW_GUEST_PAGE_SIZE_V1)
++        return PM_SHADOW_STATUS_OK_V1;
++    if (protonmac_shadow_overlaps_aperture( pointer, end ))
++        return PM_SHADOW_STATUS_CONFLICT_V1;
++    return PM_SHADOW_STATUS_OK_V1;
++}
++
++static PMShadowStatusV1 PM_SHADOW_CALL_V1 protonmac_shadow_invalidate( void *opaque, uint64_t update_token,
++                                                     uint64_t guest_base, uint64_t size,
++                                                     uint64_t *new_generation )
++{
++    (void)opaque;
++    (void)update_token;
++    (void)guest_base;
++    (void)size;
++    (void)new_generation;
++    return PM_SHADOW_STATUS_UNSUPPORTED_V1;
++}
++
++static uint64_t PM_SHADOW_CALL_V1 protonmac_shadow_generation( void *opaque )
++{
++    (void)opaque;
++    return PROTONMAC_SHADOW_GENERATION;
++}
++
++static void protonmac_shadow_init(void)
++{
++    const char *value = getenv( PROTONMAC_SHADOW_ENV );
++    uintptr_t limit;
++
++    if (!value) return;
++    if (strcmp( value, "1" ))
++    {
++        ERR( "%s must be exactly 1\n", PROTONMAC_SHADOW_ENV );
++        exit(1);
++    }
++#if defined(__APPLE__) && defined(__aarch64__) && defined(_WIN64)
++    if (host_page_size != PM_SHADOW_HOST_SLOT_SIZE_V1 ||
++        page_size != PM_SHADOW_GUEST_PAGE_SIZE_V1)
++    {
++        ERR( "ProtonMac shadow mode requires 4 KiB Windows pages over 16 KiB host pages\n" );
++        exit(1);
++    }
++    limit = (uintptr_t)address_space_limit;
++    if (limit <= PM_SHADOW_APERTURE_SIZE_V1)
++    {
++        ERR( "Wine user address limit cannot contain the ProtonMac shadow aperture\n" );
++        exit(1);
++    }
++    protonmac_shadow_aperture_base = limit - PM_SHADOW_APERTURE_SIZE_V1;
++    if (protonmac_shadow_aperture_base & (PM_SHADOW_HOST_SLOT_SIZE_V1 - 1))
++    {
++        ERR( "ProtonMac shadow aperture base is not host-page aligned\n" );
++        exit(1);
++    }
++    if (anon_mmap_tryfixed( (void *)protonmac_shadow_aperture_base,
++                            PM_SHADOW_APERTURE_SIZE_V1, PROT_NONE,
++                            MAP_NORESERVE ) == MAP_FAILED)
++    {
++        ERR( "failed to reserve ProtonMac shadow aperture at %p: %s\n",
++             (void *)protonmac_shadow_aperture_base, strerror(errno) );
++        exit(1);
++    }
++    protonmac_shadow_kuser_host = protonmac_shadow_aperture_base +
++                                  ((PROTONMAC_KUSER_SHARED_DATA >> 12) << 14);
++    address_space_start = (void *)PM_SHADOW_IDENTITY_FLOOR_V1;
++    address_space_limit = user_space_limit = working_set_limit =
++        (void *)protonmac_shadow_aperture_base;
++    protonmac_shadow_enabled = TRUE;
++
++    protonmac_shadow_provider.struct_size = sizeof(protonmac_shadow_provider);
++    protonmac_shadow_provider.abi_version = PM_SHADOW_ABI_VERSION_V1;
++    protonmac_shadow_provider.flags = PM_SHADOW_PROVIDER_SPARSE_SLOT_APERTURE_V1 |
++                                      PM_SHADOW_PROVIDER_KUSER_ONLY_V1 |
++                                      PM_SHADOW_PROVIDER_RESERVED_HOST_RANGE_V1 |
++                                      PM_SHADOW_PROVIDER_HOST_CALLBACKS_ONLY_V1 |
++                                      PM_SHADOW_PROVIDER_IMMUTABLE_V1;
++    protonmac_shadow_provider.guest_page_shift = 12;
++    protonmac_shadow_provider.host_slot_shift = 14;
++    protonmac_shadow_provider.identity_floor = PM_SHADOW_IDENTITY_FLOOR_V1;
++    protonmac_shadow_provider.shadow_aperture_base = protonmac_shadow_aperture_base;
++    protonmac_shadow_provider.shadow_aperture_size = PM_SHADOW_APERTURE_SIZE_V1;
++    protonmac_shadow_provider.begin_update = protonmac_shadow_begin_update;
++    protonmac_shadow_provider.end_update = protonmac_shadow_end_update;
++    protonmac_shadow_provider.map = protonmac_shadow_map;
++    protonmac_shadow_provider.protect = protonmac_shadow_protect;
++    protonmac_shadow_provider.unmap = protonmac_shadow_unmap;
++    protonmac_shadow_provider.translate_guest = protonmac_shadow_translate_guest;
++    protonmac_shadow_provider.reverse_host = protonmac_shadow_reverse_host;
++    protonmac_shadow_provider.validate_native_pointer = protonmac_shadow_validate_native_pointer;
++    protonmac_shadow_provider.invalidate = protonmac_shadow_invalidate;
++    protonmac_shadow_provider.generation = protonmac_shadow_generation;
++    TRACE( "reserved ProtonMac shadow aperture %p-%p, KUSER host alias %p\n",
++           (void *)protonmac_shadow_aperture_base,
++           (void *)(protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1),
++           (void *)protonmac_shadow_kuser_host );
++#else
++    (void)limit;
++    ERR( "ProtonMac shadow mode requires a 64-bit Darwin ARM64 Wine build\n" );
++    exit(1);
++#endif
++}
++
++const void *protonmac_get_shadow_address_provider_v1(void)
++{
++    if (!protonmac_shadow_enabled || !protonmac_shadow_published) return NULL;
++    return &protonmac_shadow_provider;
++}
++
++__attribute__((visibility("default")))
++const struct _KUSER_SHARED_DATA *protonmac_get_kuser_shared_data_v1(void)
++{
++    return user_shared_data;
++}
++
+ static void reserve_area( void *addr, void *end )
+ {
+ #ifdef __APPLE__
+@@ -3627,7 +3918,10 @@ static void *alloc_virtual_heap( SIZE_T size )
+         void *end = (char *)base + area->size;
+ 
+         if (is_beyond_limit( base, area->size, address_space_limit ))
++        {
++            if (protonmac_shadow_enabled) continue;
+             address_space_limit = host_addr_space_limit = end;
++        }
+         if (is_win64 && base < (void *)0x80000000) break;
+         if (preload_reserve_end >= end)
+         {
+@@ -3678,6 +3972,8 @@ void virtual_init(void)
+     host_addr_space_limit = address_space_limit;
+ #endif
+ 
++    protonmac_shadow_init();
++
+     kernel_writewatch_init();
+ 
+     if (preload_info && *preload_info)
+@@ -3699,6 +3995,8 @@ void virtual_init(void)
+         }
+         unsetenv( "WINEPRELOADRESERVE" );
+     }
++    if (protonmac_shadow_enabled)
++        address_space_start = (void *)PM_SHADOW_IDENTITY_FLOOR_V1;
+ 
+     /* try to find space in a reserved area for the views and pages protection table */
+ #ifdef _WIN64
+@@ -4053,21 +4351,47 @@ TEB *virtual_alloc_first_teb(void)
+     SIZE_T total = 32 * block_size;
+     struct thread_data *thread_data;
+ 
+-    /* reserve space for shared user data */
+-    status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&user_shared_data, 0, &data_size,
+-                                      MEM_RESERVE | MEM_COMMIT, PAGE_READONLY );
++    /* Reserve KUSER logically at 0x7ffe0000, but back it from the owned high
++     * sparse slot when Darwin's hard __PAGEZERO makes the low host address
++     * illegal. The immutable provider publishes the logical alias to FEX. */
++    if (protonmac_shadow_enabled)
++    {
++        user_shared_data = (void *)protonmac_shadow_kuser_host;
++        if (mprotect( user_shared_data, PM_SHADOW_HOST_SLOT_SIZE_V1, PROT_READ ))
++        {
++            ERR( "wine: failed to commit the high KUSER shadow slot: %s\n", strerror(errno) );
++            exit(1);
++        }
++    }
++    else
++    {
++        status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&user_shared_data, 0, &data_size,
++                                          MEM_RESERVE | MEM_COMMIT, PAGE_READONLY );
++        if (status)
++        {
++            ERR( "wine: failed to map the shared user data: %08x\n", status );
++            exit(1);
++        }
++    }
++
++    status = NtAllocateVirtualMemory( NtCurrentProcess(), &teb_block,
++                                      is_win64 && !protonmac_shadow_enabled ? limit_2g - 1 : 0,
++                                      &total, MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE );
+     if (status)
+     {
+-        ERR( "wine: failed to map the shared user data: %08x\n", status );
++        ERR( "wine: failed to reserve the first TEB block: %08x\n", status );
+         exit(1);
+     }
+-
+-    NtAllocateVirtualMemory( NtCurrentProcess(), &teb_block, is_win64 ? limit_2g - 1 : 0, &total,
+-                             MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE );
+     teb_block_pos = 30;
+     ptr = (char *)teb_block + 30 * block_size;
+     data_size = 2 * block_size;
+-    NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&ptr, 0, &data_size, MEM_COMMIT, PAGE_READWRITE );
++    status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&ptr, 0, &data_size,
++                                      MEM_COMMIT, PAGE_READWRITE );
++    if (status)
++    {
++        ERR( "wine: failed to commit the first TEB and PEB: %08x\n", status );
++        exit(1);
++    }
+     peb = (PEB *)((char *)teb_block + 31 * block_size + (is_win64 ? 0 : page_size));
+     teb = init_teb( ptr, FALSE );
+ 
+@@ -4470,6 +4794,7 @@ void virtual_map_user_shared_data(void)
+     }
+     if (needs_close) close( fd );
+     NtClose( section );
++    if (protonmac_shadow_enabled) protonmac_shadow_published = TRUE;
+ }
+ 
+ 
+@@ -5085,7 +5410,7 @@ void virtual_set_large_address_space(void)
+     {
+         if (!is_wow64())
+         {
+-            address_space_start = (void *)0x10000;
++            if (!protonmac_shadow_enabled) address_space_start = (void *)0x10000;
+ #ifndef __APPLE__  /* don't free the zerofill section on macOS */
+             if ((main_image_info.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA) &&
+                 (main_image_info.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE))
+@@ -5685,6 +6010,34 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
+ 
+     if (is_beyond_limit( base, 1, working_set_limit )) return STATUS_INVALID_PARAMETER;
+ 
++    if (protonmac_shadow_enabled && base < (char *)PM_SHADOW_IDENTITY_FLOOR_V1)
++    {
++        info->BaseAddress = base;
++        if (base == (void *)PROTONMAC_KUSER_SHARED_DATA)
++        {
++            info->AllocationBase = base;
++            info->AllocationProtect = PAGE_READONLY;
++            info->RegionSize = PM_SHADOW_GUEST_PAGE_SIZE_V1;
++            info->State = MEM_COMMIT;
++            info->Protect = PAGE_READONLY;
++        }
++        else
++        {
++            const uintptr_t low_region = base < (char *)PROTONMAC_KUSER_SHARED_DATA ? 0 :
++                PROTONMAC_KUSER_SHARED_DATA + PM_SHADOW_GUEST_PAGE_SIZE_V1;
++            const uintptr_t low_end = base < (char *)PROTONMAC_KUSER_SHARED_DATA ?
++                PROTONMAC_KUSER_SHARED_DATA : PM_SHADOW_IDENTITY_FLOOR_V1;
++
++            info->AllocationBase = (void *)low_region;
++            info->AllocationProtect = PAGE_NOACCESS;
++            info->RegionSize = low_end - (uintptr_t)base;
++            info->State = MEM_RESERVE;
++            info->Protect = PAGE_NOACCESS;
++        }
++        info->Type = MEM_PRIVATE;
++        return STATUS_SUCCESS;
++    }
++
+     /* Find the view containing the address */
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index b6cdd3efa0eafc535d89f7ea427f3e7935a3c94b..43e4af27b357447a27a7133d6dfd0ee2f6ee82be 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -45,7 +45,7 @@ WINE_DECLARE_DEBUG_CHANNEL(relay);
+ #define QS_HARDWARE     0x40000000
+ #define QS_INTERNAL     (QS_DRIVER | QS_HARDWARE)
+ 
+-static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
++extern const struct _KUSER_SHARED_DATA *protonmac_get_kuser_shared_data_v1(void);
+ 
+ static LONG atomic_load_long( const volatile LONG *ptr )
+ {
+@@ -67,6 +67,7 @@ static ULONG atomic_load_ulong( const volatile ULONG *ptr )
+ 
+ static UINT64 get_tick_count(void)
+ {
++    const struct _KUSER_SHARED_DATA *user_shared_data = protonmac_get_kuser_shared_data_v1();
+     ULONG high, low;
+ 
+     do
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 47df75fb59e1ffae8180f2d39398eb22eda93ea0..fca6e976c4d3201dae777b928eda8b63b357b700 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1135,6 +1135,7 @@ SOURCES = \
+ 	wine/opengl_driver.h \
+ 	wine/orpc.idl \
+ 	wine/plugplay.idl \
++	wine/protonmac_shadow_address_v1.h \
+ 	wine/rbtree.h \
+ 	wine/schrpc.idl \
+ 	wine/server.h \

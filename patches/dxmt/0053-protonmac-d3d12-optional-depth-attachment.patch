@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac contributors <noreply@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:15:00 +0000
+Subject: [PATCH] d3d12: handle empty attachments when setting up a draw
+
+A game can bind a descriptor for an optional depth buffer while the
+resource is absent. Read the single depth descriptor once and configure
+the Metal pass when it has a backing texture. Count colour and depth
+attachments only when they contribute a texture to the pass. This keeps
+the attachmentless raster sample count available for empty descriptors.
+
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -634,11 +634,11 @@
+       for (unsigned i = 0; i < num_rtvs; i++) {
+         if (!rtvs[i].ptr)
+           continue;
+-        effective_rtvs++;
+         auto [Heap, Index] = GetRenderTargetHeap(device_, rtvs[i]);
+         auto AttachmentDesc = Heap->GetRenderTarget(Index);
+         if (!AttachmentDesc.Texture)
+           continue;
++        effective_rtvs++;
+         auto &rt = render->colors[i];
+         rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
+         rt.depth_plane = AttachmentDesc.DepthPlane;
+@@ -648,32 +648,31 @@
+         render_target_height = std::min(render_target_height, AttachmentDesc.Height);
+         render_target_array_length = std::max(render_target_array_length, AttachmentDesc.RenderTargetArrayLength);
+       }
+-      while (dsv.ptr) {
+-        effective_rtvs++;
++      if (dsv.ptr) {
+         auto [Heap, Index] = GetRenderTargetHeap(device_, dsv);
+         auto AttachmentDesc = Heap->GetRenderTarget(Index);
+-        if (!AttachmentDesc.Texture)
+-          continue;
+-        auto dsv_planar_flags = DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View));
+-        if (dsv_planar_flags & 1) {
+-          auto &rt = render->depth;
+-          rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
+-          rt.depth_plane = 0; // DSV cannot be 3D
+-          rt.load_action = WMTLoadActionLoad;
+-          rt.store_action = WMTStoreActionStore;
+-        }
+-        if (dsv_planar_flags & 2) {
+-          auto &rt = render->stencil;
+-          rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
+-          rt.depth_plane = 0; // DSV cannot be 3D
+-          rt.load_action = WMTLoadActionLoad;
+-          rt.store_action = WMTStoreActionStore;
++        if (AttachmentDesc.Texture) {
++          effective_rtvs++;
++          auto dsv_planar_flags = DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View));
++          if (dsv_planar_flags & 1) {
++            auto &rt = render->depth;
++            rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
++            rt.depth_plane = 0; // DSV cannot be 3D
++            rt.load_action = WMTLoadActionLoad;
++            rt.store_action = WMTStoreActionStore;
++          }
++          if (dsv_planar_flags & 2) {
++            auto &rt = render->stencil;
++            rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
++            rt.depth_plane = 0; // DSV cannot be 3D
++            rt.load_action = WMTLoadActionLoad;
++            rt.store_action = WMTStoreActionStore;
++          }
++          render->dsv_planar_flags = dsv_planar_flags;
++          render_target_width = std::min(render_target_width, AttachmentDesc.Width);
++          render_target_height = std::min(render_target_height, AttachmentDesc.Height);
++          render_target_array_length = std::max(render_target_array_length, AttachmentDesc.RenderTargetArrayLength);
+         }
+-        render->dsv_planar_flags = dsv_planar_flags;
+-        render_target_width = std::min(render_target_width, AttachmentDesc.Width);
+-        render_target_height = std::min(render_target_height, AttachmentDesc.Height);
+-        render_target_array_length = std::max(render_target_array_length, AttachmentDesc.RenderTargetArrayLength);
+-        break;
+       }
+       render->render_target_width = render_target_width;
+       render->render_target_height = render_target_height;

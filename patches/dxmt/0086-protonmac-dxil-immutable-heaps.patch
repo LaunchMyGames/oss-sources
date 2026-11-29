@@ -1,0 +1,45 @@
+From: ProtonMac <dev@protonmac.local>
+Subject: [PATCH] perf(dxmt): mark DXIL descriptor heap argument buffers MTLMutabilityImmutable
+
+Mark DXIL descriptor heap argument buffers (DXILBindings[stage].index[i]) as
+MTLMutabilityImmutable on D3D12 compute and graphics pipelines so Apple Silicon
+AGX enables uniform-preamble constant-cache descriptor preloading.
+---
+diff --git a/src/d3d12/d3d12_pipeline_compute.cpp b/src/d3d12/d3d12_pipeline_compute.cpp
+index b378a6a..b0d4c49 100644
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -74,6 +74,10 @@ public:
+         info.tgsize_is_multiple_of_sgwidth = D3D12TGSizeMultipleOf32(threadgroup_size);
+         info.immutable_buffers =
+             (1u << SM50_BINDING_INDEX_ROOT_ARGUMENTS) | (1u << SM50_BINDING_INDEX_STATIC_SAMPLERS);
++        for (unsigned i = 0; i < DXILBindings[0].count; i++) {
++          if (DXILBindings[0].index[i] < 31)
++            info.immutable_buffers |= (1u << DXILBindings[0].index[i]);
++        }
+       }
+       WMT::Reference<WMT::Error> err;
+       pso = metal.newComputePipelineState(info, err);
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index ee2e0e1..37aa704 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -988,10 +988,18 @@ public:
+           (1u << SM50_BINDING_INDEX_ROOT_ARGUMENTS) |
+           (1u << SM50_BINDING_INDEX_STATIC_SAMPLERS) |
+           (1u << SM50_BINDING_INDEX_VERTEX_BUFFER);
++      for (unsigned i = 0; i < DXILBindings[0].count; i++) {
++        if (DXILBindings[0].index[i] < 31)
++          info.immutable_vertex_buffers |= (1u << DXILBindings[0].index[i]);
++      }
+       if (ps_func) {
+         info.immutable_fragment_buffers =
+             (1u << SM50_BINDING_INDEX_ROOT_ARGUMENTS) |
+             (1u << SM50_BINDING_INDEX_STATIC_SAMPLERS);
++        for (unsigned i = 0; i < DXILBindings[1].count; i++) {
++          if (DXILBindings[1].index[i] < 31)
++            info.immutable_fragment_buffers |= (1u << DXILBindings[1].index[i]);
++        }
+       }
+     }
+     pso = metal.newRenderPipelineState(info, err);

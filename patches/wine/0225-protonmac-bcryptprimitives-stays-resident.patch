@@ -1,0 +1,54 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] bcryptprimitives: stay resident once loaded, as on Windows
+
+  On Windows bcryptprimitives.dll is resident in every process, so code
+  that loads it, resolves ProcessPrng, calls FreeLibrary and keeps the
+  pointer keeps working: the free only drops a reference.  Under Wine
+  nothing else holds the module, the FreeLibrary unmaps it, and the next
+  ProcessPrng call is an execute fault in freed memory.
+
+  Civilization VII (1295660) on core0231 through Steam, 2 of 2 runs: a
+  worker thread logs
+    Loaded L"C:\windows\system32\BCryptPrimitives.dll" ... builtin
+    Unloaded module L"C:\windows\system32\BCryptPrimitives.dll" : builtin
+  and then raises c0000005, followed by the main thread; exit c0000005 at
+  13 s.  No game or Steam module contains the name, so it is built at run
+  time and the caller is not identified; the load/free/fault shape is the
+  one reproduced here.
+
+  Pin the module from DllMain (GET_MODULE_HANDLE_EX_FLAG_PIN) on first load.
+
+  Reproducer: Support/Repro/core0232/lowmem prngfree.exe / prngfree32.exe
+  (execute fault at the freed ProcessPrng before, 0 fails after, x64 and
+  i386).
+
+---
+diff --git a/dlls/bcryptprimitives/main.c b/dlls/bcryptprimitives/main.c
+index 689f213..0526eee 100644
+--- a/dlls/bcryptprimitives/main.c
++++ b/dlls/bcryptprimitives/main.c
+@@ -23,6 +23,24 @@
+ #include "winbase.h"
+ #include "ntsecapi.h"
+ 
++/* ProtonMac: on Windows bcryptprimitives.dll is resident in every process, so code that
++ * resolves ProcessPrng, calls FreeLibrary and keeps the pointer works there (the free only
++ * drops a reference).  Under Wine nothing else holds it, the free unmaps it, and the next
++ * ProcessPrng call faults (Civilization VII: load, unload, then c0000005 on the same thread).
++ * Pin the module on first load so it stays resident, as on Windows. */
++BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, void *reserved )
++{
++    HMODULE self;
++
++    if (reason == DLL_PROCESS_ATTACH)
++    {
++        DisableThreadLibraryCalls( inst );
++        GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
++                            (const WCHAR *)inst, &self );
++    }
++    return TRUE;
++}
++
+ BOOL WINAPI ProcessPrng(BYTE *data, SIZE_T size)
+ {
+     while (size)

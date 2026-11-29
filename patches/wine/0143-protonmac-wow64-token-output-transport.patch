@@ -1,0 +1,92 @@
+--- a/dlls/wow64/security.c
++++ b/dlls/wow64/security.c
+@@ -317,6 +317,21 @@
+ }
+ 
+ 
++/* Token handles are published only through a freshly validated guest output.
++ * Close an unpublished token if the destination was revoked by the native call. */
++static NTSTATUS protonmac_publish_token( ULONG *guest, HANDLE handle, NTSTATUS status )
++{
++    ULONG *output = protonmac_wow64_guest_ptr( guest, sizeof(*output),
++                                              PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++    if (!output)
++    {
++        if (!status && handle) NtClose( handle );
++        return STATUS_ACCESS_VIOLATION;
++    }
++    *output = HandleToULong( handle );
++    return status;
++}
++
+ /**********************************************************************
+  *           wow64_NtOpenProcessToken
+  */
+@@ -328,6 +343,16 @@
+ 
+     HANDLE handle = 0;
+     NTSTATUS status;
++
++    if (protonmac_shadow_required)
++    {
++        ULONG *output = protonmac_wow64_guest_ptr( handle_ptr, sizeof(*output),
++                                                  PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!output) return STATUS_ACCESS_VIOLATION;
++        *output = 0;
++        status = NtOpenProcessToken( process, access, &handle );
++        return protonmac_publish_token( handle_ptr, handle, status );
++    }
+ 
+     *handle_ptr = 0;
+     status = NtOpenProcessToken( process, access, &handle );
+@@ -349,6 +374,16 @@
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        ULONG *output = protonmac_wow64_guest_ptr( handle_ptr, sizeof(*output),
++                                                  PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!output) return STATUS_ACCESS_VIOLATION;
++        *output = 0;
++        status = NtOpenProcessTokenEx( process, access, attributes, &handle );
++        return protonmac_publish_token( handle_ptr, handle, status );
++    }
++
+     *handle_ptr = 0;
+     status = NtOpenProcessTokenEx( process, access, attributes, &handle );
+     put_handle( handle_ptr, handle );
+@@ -369,6 +404,16 @@
+     HANDLE handle = 0;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        ULONG *output = protonmac_wow64_guest_ptr( handle_ptr, sizeof(*output),
++                                                  PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!output) return STATUS_ACCESS_VIOLATION;
++        *output = 0;
++        status = NtOpenThreadToken( thread, access, self, &handle );
++        return protonmac_publish_token( handle_ptr, handle, status );
++    }
++
+     *handle_ptr = 0;
+     status = NtOpenThreadToken( thread, access, self, &handle );
+     put_handle( handle_ptr, handle );
+@@ -389,6 +434,16 @@
+ 
+     HANDLE handle = 0;
+     NTSTATUS status;
++
++    if (protonmac_shadow_required)
++    {
++        ULONG *output = protonmac_wow64_guest_ptr( handle_ptr, sizeof(*output),
++                                                  PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if (!output) return STATUS_ACCESS_VIOLATION;
++        *output = 0;
++        status = NtOpenThreadTokenEx( thread, access, self, attributes, &handle );
++        return protonmac_publish_token( handle_ptr, handle, status );
++    }
+ 
+     *handle_ptr = 0;
+     status = NtOpenThreadTokenEx( thread, access, self, attributes, &handle );

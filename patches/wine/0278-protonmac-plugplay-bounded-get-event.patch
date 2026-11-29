@@ -1,0 +1,83 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] plugplay, sechost: bound the device-event wait so exited clients are released
+
+  Every process that registers for device notifications (sechost
+  I_ScRegisterDeviceNotification: games via dinput/xinput/mmdevapi, Steam,
+  CEF) runs a "wine_sechost_device_notify" thread that long-polls
+  plugplay_get_event() over RPC.  The server side waited on the listener's
+  condition variable with an INFINITE timeout.  When the client process
+  exited, that call never returned, so the RPC runtime never saw the dead
+  connection: the context handle's rundown (destroy_listener) never ran and
+  every exited client leaked one plugplay server thread, its listener (which
+  kept queueing every broadcast event) and its named-pipe connection.
+  Upstream Wine has the same code.
+
+  Measured on the M1 test Mac (core0270, Scripts/soak games mode, one Steam
+  session, HL2/Portal/Portal 2 launched and quit 8 times): plugplay.exe went
+  from 11 to 19 threads, one per game launch, every other Wine service stayed
+  flat, and wineserver gained about 8 fds per launch.
+
+  plugplay_get_event() now waits at most PLUGPLAY_GET_EVENT_TIMEOUT (5 s) and
+  then returns code 0 with no path or data.  The reply to a dead client fails,
+  the connection closes and the rundown frees the listener and its thread.
+  sechost's device_notify_proc skips such an empty event and asks again.
+  Both sides ship in the same runtime (every arch), so they change together.
+
+---
+diff --git a/dlls/sechost/service.c b/dlls/sechost/service.c
+--- a/dlls/sechost/service.c
++++ b/dlls/sechost/service.c
+@@ -2099,6 +2099,14 @@
+             break;
+         }
+ 
++        /* ProtonMac: plugplay returns an empty event after a bounded wait (so it notices clients
++         * that exited mid-call); there is nothing to dispatch, ask again. */
++        if (!buf)
++        {
++            MIDL_user_free(path);
++            continue;
++        }
++
+         /* Make a copy to avoid a hang if a callback tries to register or unregister for notifications. */
+         EnterCriticalSection( &service_cs );
+         LIST_FOR_EACH_ENTRY( notify, &device_notify_list, struct device_notify, entry )
+diff --git a/programs/plugplay/main.c b/programs/plugplay/main.c
+--- a/programs/plugplay/main.c
++++ b/programs/plugplay/main.c
+@@ -109,6 +109,12 @@
+     return listener;
+ }
+ 
++/* ProtonMac: how long plugplay_get_event() waits before it returns "no event".  An unbounded
++ * wait never returned once the client process had exited, so the RPC runtime never noticed the
++ * dead connection: the listener's rundown never ran, and every exited client leaked one server
++ * thread, its listener (still queueing every broadcast event) and its named-pipe connection. */
++#define PLUGPLAY_GET_EVENT_TIMEOUT 5000
++
+ DWORD __cdecl plugplay_get_event( plugplay_rpc_handle handle, WCHAR **path, BYTE **data, unsigned int *size )
+ {
+     struct listener *listener = handle;
+@@ -118,8 +124,20 @@
+ 
+     EnterCriticalSection( &plugplay_cs );
+ 
+-    while (!(entry = list_head( &listener->events )))
+-        SleepConditionVariableCS( &listener->cv, &plugplay_cs, INFINITE );
++    if (!(entry = list_head( &listener->events )))
++    {
++        SleepConditionVariableCS( &listener->cv, &plugplay_cs, PLUGPLAY_GET_EVENT_TIMEOUT );
++        entry = list_head( &listener->events );
++    }
++    if (!entry)
++    {
++        /* No event: return so the reply exposes a dead client; a live one simply asks again. */
++        LeaveCriticalSection( &plugplay_cs );
++        *path = NULL;
++        *data = NULL;
++        *size = 0;
++        return 0;
++    }
+ 
+     event = LIST_ENTRY(entry, struct event, entry);
+     list_remove( &event->entry );

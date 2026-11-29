@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac d3d12 helper <noreply@anthropic.com>
+Date: Wed, 11 Nov 2026 12:40:00 +0000
+Subject: [PATCH] d3d12: clamp block-compressed uploads to mips smaller than a block
+
+GetCopyableFootprints rounds the footprint of a block-compressed mip up to
+whole 4x4 blocks, as D3D12 does, so the 2x2 and 1x1 mips of a BC texture
+have 4x4 footprints.  A CopyTextureRegion from such a footprint into the
+texture (no box: how games upload their mip chains) handed the 4x4 extent
+to Metal's copyFromBuffer:toTexture: unchanged.  Metal wants the region
+inside the destination mip (a region that reaches the mip's edge may end
+mid-block).  Its API validation layer logs, for every such upload:
+
+  Copy From Buffer Validation
+  (destinationOrigin.x + sourceSize.width)(4) must be <= width(2).
+  (destinationOrigin.y + sourceSize.height)(4) must be <= height(2).
+
+It logged this 120 times on Super Lucky's Tale with -force-d3d12.  Without
+the layer the copy is out of range.
+
+For a BC destination, the size of a buffer-to-texture copy is now clamped to
+the destination mip: max(1, size >> level) minus the destination origin.  A
+copy whose origin lies outside the mip is skipped with a warning.  Other
+formats are unchanged.
+
+The other copy paths need nothing.  A native Metal check with the validation
+layer (BC1 8x8, mips 2 and 3, 4x4 and clamped regions) flags only
+copyFromBuffer:toTexture:.  copyFromTexture: to a texture or to a buffer
+accepts the block-rounded regions that D3D12 allows there.  Texture copies
+with no box already use the mip's real size, CopyResource copies whole
+textures, and CopyTiles already clamps its blits to the mip.
+
+dxilprobe step 55 on a core0286 clone (Apple M3 Max) uploads a BC1 8x8
+texture with four mips from GetCopyableFootprints footprints with no box.
+It reads every block back, both with no box and through a texture copy with
+the block-rounded box.  The bytes are right with and without this patch:
+the M3 Max tolerates the out-of-range region.  With MTL_DEBUG_LAYER=1,
+core0286's d3d12.dll logs "Copy From Buffer Validation" for mips 3 and 2,
+and this build logs none, both in step 55 alone and in the whole probe.
+The whole probe gives 54 pass + 1 skip (step 37) with both builds, cold and
+warm.  d3d12probe gives 19 + 1, and the 64-bit D3D11 draw probe stays
+green.
+---
+ src/d3d12/d3d12_command_list.cpp | 34 ++++++++++++++++++++++++++++++++--
+ 1 file changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -85,6 +85,29 @@
+   default:
+     return {0, 0};
+   }
++}
++
++/*
++ * ProtonMac: D3D12 rounds block-compressed footprints up to whole 4x4 blocks, so an upload to a mip smaller than
++ * a block (2x2, 1x1) comes as a 4x4 copy. Metal's copy from a buffer to a texture wants the region inside the mip
++ * (validation: "(destinationOrigin.x + sourceSize.width)(4) must be <= width(2)"; a region that reaches the mip's
++ * edge may end mid-block): for a BC texture, clamp the size to the mip from the origin. Copies from a texture
++ * accept block-rounded regions, and other formats are left alone. false: the origin is outside the mip.
++ */
++inline bool
++clamp_bc_copy_size(
++    const D3D12_RESOURCE_DESC &desc, const MTL_DXGI_FORMAT_DESC &format, uint32_t level, const WMTOrigin &origin,
++    WMTSize &size
++) {
++  if (!(format.Flag & MTL_DXGI_FORMAT_BC))
++    return true;
++  auto extent = GetResourceExtent(desc, level);
++  if (origin.x >= extent.right || origin.y >= extent.bottom || origin.z >= extent.back)
++    return false;
++  size.width = std::min<uint64_t>(size.width, extent.right - origin.x);
++  size.height = std::min<uint64_t>(size.height, extent.bottom - origin.y);
++  size.depth = std::min<uint64_t>(size.depth, extent.back - origin.z);
++  return true;
+ }
+ 
+ inline bool
+@@ -991,6 +1014,13 @@
+                                    ? (pSrc->PlacedFootprint.Footprint.Height / block_width) * pSrc->PlacedFootprint.Footprint.RowPitch
+                                    : 0;
+ 
++        WMTOrigin dst_origin = {DstX, DstY, DstZ};
++        WMTSize size = {src_box.right - src_box.left, src_box.bottom - src_box.top, src_box.back - src_box.front};
++        if (!clamp_bc_copy_size(dst_desc, dst_format, dst_level, dst_origin, size)) {
++          WARN("CopyTextureRegion: destination origin outside mip ", dst_level);
++          return;
++        }
++
+         auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture_withblitoption>();
+         cmd_cp.type = WMTBlitCommandCopyFromBufferToTextureWithBlitOption;
+         cmd_cp.src = src->current()->buffer();
+@@ -998,14 +1028,14 @@
+                             (src_box.top / block_width) * pSrc->PlacedFootprint.Footprint.RowPitch + src_box.front * src_depth_pitch;
+         cmd_cp.bytes_per_row = pSrc->PlacedFootprint.Footprint.RowPitch;
+         cmd_cp.bytes_per_image = src_depth_pitch;
+-        cmd_cp.size = {src_box.right - src_box.left, src_box.bottom - src_box.top, src_box.back - src_box.front};
++        cmd_cp.size = size;
+         cmd_cp.dst = dst->current()->texture();
+         cmd_cp.level = dst_level;
+         cmd_cp.slice = dst_slice;
+         cmd_cp.options = (dst_planar_count > 1)
+                              ? (dst_planar ? WMTBlitOptionStencilFromDepthStencil : WMTBlitOptionDepthFromDepthStencil)
+                              : WMTBlitOptionNone;
+-        cmd_cp.origin = {DstX, DstY, DstZ};
++        cmd_cp.origin = dst_origin;
+       } else {
+         auto &src = static_cast<MTLD3D12Resource *>(pSrc->pResource)->texture;
+         if (!src)
+-- 
+2.50.1 (Apple Git-155)
+

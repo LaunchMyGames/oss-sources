@@ -1,0 +1,176 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] winevulkan: bound vkWaitForPresent* timeout slices for MoltenVK 1.4.2
+
+  MoltenVK 1.4.2's MVKSwapchain::waitForPresent (libMoltenVK.dylib 0xc2a84..0xc2b68)
+  computes the wait deadline by adding the raw uint64_t Vulkan timeout directly to
+  std::chrono::steady_clock::now() with no saturation (64-bit `add x8, x0, x23`).
+  Passing UINT64_MAX (the standard Vulkan infinite present wait) wraps the signed
+  64-bit steady_clock time_point to `now - 1` (in the past), and any timeout larger
+  than INT64_MAX - now wraps negative.  std::condition_variable::wait_until then
+  immediately returns cv_status::timeout, making vkWaitForPresentKHR and
+  vkWaitForPresent2KHR spuriously return VK_TIMEOUT on an in-flight present.
+
+  Slice waits longer than 1 second into bounded 1-second host calls inside
+  wine_vkWaitForPresentKHR and wine_vkWaitForPresent2KHR, looping on VK_TIMEOUT
+  until the requested finite timeout elapses (or indefinitely for UINT64_MAX) and
+  returning immediately on any other VkResult (VK_SUCCESS, VK_SUBOPTIMAL_KHR,
+  VK_ERROR_OUT_OF_DATE_KHR, VK_ERROR_SURFACE_LOST_KHR, VK_ERROR_DEVICE_LOST).
+  Short and zero-timeout polls pass straight through in a single host call.
+
+  Note: if dlls/winevulkan/make_vulkan is ever re-run to regenerate thunks, add
+  vkWaitForPresentKHR and vkWaitForPresent2KHR to its function override table.
+
+---
+diff --git a/dlls/winevulkan/vulkan_thunks.h b/dlls/winevulkan/vulkan_thunks.h
+--- a/dlls/winevulkan/vulkan_thunks.h
++++ b/dlls/winevulkan/vulkan_thunks.h
+@@ -44,5 +44,7 @@
+ void wine_vkGetPhysicalDeviceExternalFenceProperties(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalFenceInfo *pExternalFenceInfo, VkExternalFenceProperties *pExternalFenceProperties);
+ void wine_vkGetPhysicalDeviceExternalFencePropertiesKHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalFenceInfo *pExternalFenceInfo, VkExternalFenceProperties *pExternalFenceProperties);
+ VkResult wine_vkGetSwapchainTimeDomainPropertiesEXT(VkDevice device, VkSwapchainKHR swapchain, VkSwapchainTimeDomainPropertiesEXT *pSwapchainTimeDomainProperties, uint64_t *pTimeDomainsCounter);
++VkResult wine_vkWaitForPresent2KHR(VkDevice device, VkSwapchainKHR swapchain, const VkPresentWait2InfoKHR *pPresentWait2Info);
++VkResult wine_vkWaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId, uint64_t timeout);
+ 
+ #endif /* __WINE_VULKAN_THUNKS_H */
+diff --git a/dlls/winevulkan/vulkan.c b/dlls/winevulkan/vulkan.c
+--- a/dlls/winevulkan/vulkan.c
++++ b/dlls/winevulkan/vulkan.c
+@@ -793,6 +793,99 @@
+     return res;
+ }
+ 
++/* ProtonMac: MoltenVK 1.4.2 MVKSwapchain::waitForPresent adds the raw uint64_t
++ * timeout to std::chrono::steady_clock::now() without saturation.  Passing
++ * UINT64_MAX (or any timeout > INT64_MAX - now) wraps the signed 64-bit
++ * deadline into the past so wait_until immediately returns VK_TIMEOUT.
++ * Bound each host wait slice to 1 second so the deadline never overflows. */
++#define PROTONMAC_WAIT_FOR_PRESENT_SLICE_NS 1000000000ULL
++
++static uint64_t wine_vk_monotonic_ns(void)
++{
++#if defined(HAVE_CLOCK_GETTIME) && defined(CLOCK_MONOTONIC)
++    struct timespec ts;
++    if (!clock_gettime(CLOCK_MONOTONIC, &ts))
++        return (uint64_t)ts.tv_sec * NANOSECONDS_IN_A_SECOND + (uint64_t)ts.tv_nsec;
++#endif
++    return (uint64_t)time(NULL) * NANOSECONDS_IN_A_SECOND;
++}
++
++VkResult wine_vkWaitForPresentKHR(VkDevice client_device, VkSwapchainKHR client_swapchain,
++                                  uint64_t present_id, uint64_t timeout)
++{
++    struct vulkan_device *device = vulkan_device_from_handle(client_device);
++    struct vulkan_swapchain *swapchain = vulkan_swapchain_from_handle(client_swapchain);
++    uint64_t start_ns = 0, remaining = timeout;
++    VkResult res;
++
++    TRACE("%p, 0x%s, 0x%s, 0x%s\n", device, wine_dbgstr_longlong(client_swapchain),
++          wine_dbgstr_longlong(present_id), wine_dbgstr_longlong(timeout));
++
++    if (timeout <= PROTONMAC_WAIT_FOR_PRESENT_SLICE_NS)
++        return device->p_vkWaitForPresentKHR(device->host.device, swapchain->host.swapchain,
++                                             present_id, timeout);
++
++    if (timeout != UINT64_MAX)
++        start_ns = wine_vk_monotonic_ns();
++
++    for (;;)
++    {
++        uint64_t slice = remaining > PROTONMAC_WAIT_FOR_PRESENT_SLICE_NS
++                       ? PROTONMAC_WAIT_FOR_PRESENT_SLICE_NS : remaining;
++
++        res = device->p_vkWaitForPresentKHR(device->host.device, swapchain->host.swapchain,
++                                            present_id, slice);
++        if (res != VK_TIMEOUT)
++            return res;
++
++        if (timeout != UINT64_MAX)
++        {
++            uint64_t elapsed = wine_vk_monotonic_ns() - start_ns;
++            if (elapsed >= timeout)
++                return VK_TIMEOUT;
++            remaining = timeout - elapsed;
++        }
++    }
++}
++
++VkResult wine_vkWaitForPresent2KHR(VkDevice client_device, VkSwapchainKHR client_swapchain,
++                                   const VkPresentWait2InfoKHR *wait_info)
++{
++    struct vulkan_device *device = vulkan_device_from_handle(client_device);
++    struct vulkan_swapchain *swapchain = vulkan_swapchain_from_handle(client_swapchain);
++    VkPresentWait2InfoKHR host_info = *wait_info;
++    uint64_t timeout = wait_info->timeout, start_ns = 0, remaining = timeout;
++    VkResult res;
++
++    TRACE("%p, 0x%s, %p\n", device, wine_dbgstr_longlong(client_swapchain), wait_info);
++
++    if (timeout <= PROTONMAC_WAIT_FOR_PRESENT_SLICE_NS)
++        return device->p_vkWaitForPresent2KHR(device->host.device, swapchain->host.swapchain,
++                                              &host_info);
++
++    if (timeout != UINT64_MAX)
++        start_ns = wine_vk_monotonic_ns();
++
++    for (;;)
++    {
++        host_info.timeout = remaining > PROTONMAC_WAIT_FOR_PRESENT_SLICE_NS
++                          ? PROTONMAC_WAIT_FOR_PRESENT_SLICE_NS : remaining;
++
++        res = device->p_vkWaitForPresent2KHR(device->host.device, swapchain->host.swapchain,
++                                             &host_info);
++        if (res != VK_TIMEOUT)
++            return res;
++
++        if (timeout != UINT64_MAX)
++        {
++            uint64_t elapsed = wine_vk_monotonic_ns() - start_ns;
++            if (elapsed >= timeout)
++                return VK_TIMEOUT;
++            remaining = timeout - elapsed;
++        }
++    }
++}
++
+ void wine_vkGetPhysicalDeviceExternalSemaphoreProperties(VkPhysicalDevice client_physical_device,
+                                                          const VkPhysicalDeviceExternalSemaphoreInfo *info,
+                                                          VkExternalSemaphoreProperties *properties)
+diff --git a/dlls/winevulkan/vulkan_thunks.c b/dlls/winevulkan/vulkan_thunks.c
+--- a/dlls/winevulkan/vulkan_thunks.c
++++ b/dlls/winevulkan/vulkan_thunks.c
+@@ -71055,7 +71055,7 @@
+ 
+     TRACE("%p, 0x%s, %p\n", params->device, wine_dbgstr_longlong(params->swapchain), params->pPresentWait2Info);
+ 
+-    params->result = vulkan_device_from_handle(params->device)->p_vkWaitForPresent2KHR(vulkan_device_from_handle(params->device)->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, params->pPresentWait2Info);
++    params->result = wine_vkWaitForPresent2KHR(params->device, params->swapchain, params->pPresentWait2Info);
+     return STATUS_SUCCESS;
+ }
+ #endif /* _WIN64 */
+@@ -71074,7 +71074,7 @@
+     TRACE("%#x, 0x%s, %#x\n", params->device, wine_dbgstr_longlong(params->swapchain), params->pPresentWait2Info);
+ 
+     convert_VkPresentWait2InfoKHR_win32_to_host((const VkPresentWait2InfoKHR32 *)UlongToPtr(params->pPresentWait2Info), &pPresentWait2Info_host);
+-    params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkWaitForPresent2KHR(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, &pPresentWait2Info_host);
++    params->result = wine_vkWaitForPresent2KHR((VkDevice)UlongToPtr(params->device), params->swapchain, &pPresentWait2Info_host);
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -71085,7 +71085,7 @@
+ 
+     TRACE("%p, 0x%s, 0x%s, 0x%s\n", params->device, wine_dbgstr_longlong(params->swapchain), wine_dbgstr_longlong(params->presentId), wine_dbgstr_longlong(params->timeout));
+ 
+-    params->result = vulkan_device_from_handle(params->device)->p_vkWaitForPresentKHR(vulkan_device_from_handle(params->device)->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, params->presentId, params->timeout);
++    params->result = wine_vkWaitForPresentKHR(params->device, params->swapchain, params->presentId, params->timeout);
+     return STATUS_SUCCESS;
+ }
+ #endif /* _WIN64 */
+@@ -71103,7 +71103,7 @@
+ 
+     TRACE("%#x, 0x%s, 0x%s, 0x%s\n", params->device, wine_dbgstr_longlong(params->swapchain), wine_dbgstr_longlong(params->presentId), wine_dbgstr_longlong(params->timeout));
+ 
+-    params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkWaitForPresentKHR(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, params->presentId, params->timeout);
++    params->result = wine_vkWaitForPresentKHR((VkDevice)UlongToPtr(params->device), params->swapchain, params->presentId, params->timeout);
+     return STATUS_SUCCESS;
+ }
+ 

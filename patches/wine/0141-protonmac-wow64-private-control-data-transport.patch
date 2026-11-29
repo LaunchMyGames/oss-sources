@@ -1,0 +1,53 @@
+diff --git a/dlls/wow64win/user.c b/dlls/wow64win/user.c
+--- a/dlls/wow64win/user.c
++++ b/dlls/wow64win/user.c
+@@ -1700,24 +1700,49 @@
+ 
+     return NtUserCallHwnd( hwnd, code );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserCallHwndParam( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     DWORD_PTR param = get_ulong( &args );
+     DWORD code = get_ulong( &args );
+ 
+     switch (code)
+     {
++    case NtUserCallHwndParam_GetPrivateData:
++        {
++            struct get_private_data_params params;
++            C_ASSERT( sizeof(params) == 8 );
++            if (ProtonMacWow64CopyGuestMemoryV1( param, sizeof(params),
++                    PROTONMAC_WOW64_GUEST_ACCESS_READ, &params ))
++            {
++                set_last_error32( ERROR_NOACCESS );
++                return 0;
++            }
++            return NtUserCallHwndParam( hwnd, (UINT_PTR)&params, code );
++        }
++    case NtUserCallHwndParam_SetPrivateData:
++        {
++            struct set_private_data_params params;
++            /* LONG64 value gives both guest and native layouts 16 bytes. */
++            C_ASSERT( sizeof(params) == 16 );
++            if (ProtonMacWow64CopyGuestMemoryV1( param, sizeof(params),
++                    PROTONMAC_WOW64_GUEST_ACCESS_READ, &params ))
++            {
++                set_last_error32( ERROR_NOACCESS );
++                return 0;
++            }
++            return NtUserCallHwndParam( hwnd, (UINT_PTR)&params, code );
++        }
+     case NtUserCallHwndParam_GetScrollInfo:
+         {
+             struct
+             {
+                 int bar;
+                 ULONG info;
+             } *info32 = UlongToPtr( param );
+             struct get_scroll_info_params info;
+ 
+             info.bar = info32->bar;
+             info.info = UlongToPtr( info32->info );
+             return NtUserCallHwndParam( hwnd, (UINT_PTR)&info, code );

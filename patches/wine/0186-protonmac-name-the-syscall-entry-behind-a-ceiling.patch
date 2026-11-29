@@ -1,0 +1,89 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: say which syscall entry a low ceiling arrived through
+
+ Patch 0190 named the empty search band and ruled out Wine's own thread-stack
+ path, but left the 0x7fffffff ceiling itself unattributed.  Two producers yield
+ exactly that high limit, with the same low 0, alignment 0 and attributes 0, and
+ both reach allocate_virtual_memory() through a tail-call, so the return address
+ the refusal carries is __wine_syscall_dispatcher +0xe8 in either case and cannot
+ separate them:
+
+   - NtAllocateVirtualMemory with a nonzero caller ZeroBits.  A value of 1 makes
+     get_zero_bits_limit() return ~0 >> (32+1) = 0x7fffffff, and the entry's own
+     guard only rejects ZeroBits in 22..31, so 1 passes.
+   - NtAllocateVirtualMemoryEx carrying MEM_ADDRESS_REQUIREMENTS with a
+     HighestEndingAddress of 0x7fffffff, copied verbatim by get_extended_params().
+
+ The repair differs between them.  On real Windows x64 a caller ZeroBits is
+ advisory, so a ceiling that sits below the host floor can be raised; an explicit
+ MEM_ADDRESS_REQUIREMENTS ceiling is a placement contract the guest asked for,
+ and raising it silently would break it.  So decide it by measurement: print one
+ line per entry that could carry a low ceiling -- raw ZeroBits at
+ NtAllocateVirtualMemory, and the decoded requirements with the parameter count
+ at NtAllocateVirtualMemoryEx -- beside the size and base the guest asked for,
+ and name the plain calls as the control.
+
+ The probes call protonmac_namer_emit(), not protonmac_namer_mark().  The first
+ measurement run printed no entry line at all while still printing the refusals
+ beside them, which looked like a decisive negative for both doors and was not:
+ mark() only vsnprintfs into the thread-local refusal slot that the outer helper
+ quotes later, so it cannot reach the file, and a mark-only probe is silent by
+ construction.  Only emit() writes.  Every other caller of emit() holds
+ virtual_mutex, which is what its unguarded static fd relies on, and these
+ entries do not hold it.  That is benign: two threads can both take the fd == -2
+ branch, so the cost is one leaked descriptor and at most one duplicated or
+ misattributed "attached log" line, and O_APPEND keeps whole lines whole.
+ Diagnostic measurement only: no policy, no status change, and it must be
+ dropped before any promotion.
+---
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -14596,6 +14596,30 @@
+ 
+     TRACE("%p %p %08lx %x %08x\n", process, *ret, *size_ptr, type, protect );
+ 
++    /* Diagnostic arm only.  ZeroBits is the only input here that can produce a
++     * ceiling, and get_zero_bits_limit() is a pure function of it, so one line
++     * naming the raw value attributes the ceiling without changing any decision.
++     * Gate on it being set and the request being large: an ordinary VirtualAlloc
++     * arrives with 0 and would otherwise print once per allocation.  Printed at
++     * the entry rather than stashed in a thread-local read out of
++     * allocate_virtual_memory(), because this helper's internal Wine callers
++     * share its thread and would inherit a stale tag. */
++    if (protonmac_shadow_enabled && zero_bits && *size_ptr >= 0x100000)
++    {
++        protonmac_namer_emit( "entry AVM zb %#lx -> limit %p size %08lx base %p type %#x prot %#x ra +%lx",
++                              zero_bits, (void *)get_zero_bits_limit( zero_bits ),
++                              *size_ptr, *ret, type, protect,
++                              protonmac_namer_ra( __builtin_return_address( 0 ) ) );
++    }
++
++    /* The complementary gate: a ceiling that did not arrive through either door
++     * has to be produced below this point, so name the plain calls too.  Large
++     * anonymous reserves are rare enough to afford. */
++    if (protonmac_shadow_enabled && !zero_bits && !*ret && *size_ptr >= 0x100000)
++        protonmac_namer_emit( "entry AVM zb 0 size %08lx type %#x ra +%lx",
++                              *size_ptr, type,
++                              protonmac_namer_ra( __builtin_return_address( 0 ) ) );
++
+     if (!*size_ptr) return STATUS_INVALID_PARAMETER;
+     if (zero_bits > 21 && zero_bits < 32) return STATUS_INVALID_PARAMETER_3;
+     if (zero_bits > 32 && zero_bits < granularity_mask) return STATUS_INVALID_PARAMETER_3;
+@@ -14746,6 +14770,17 @@
+                                   &align, &attributes, &machine );
+     if (status) return status;
+ 
++    /* Diagnostic arm only, and the other of the two candidate doors: the
++     * extended form is rare enough to print whole once it is past a megabyte, so
++     * that a ceiling arriving here shows up even when the caller supplied no
++     * MEM_ADDRESS_REQUIREMENTS at all. */
++    if (protonmac_shadow_enabled && *size_ptr >= 0x100000)
++        protonmac_namer_emit( "entry AVX count %u low %p high %p align %p attrs %#x machine %#x"
++                              " size %08lx base %p type %#x prot %#x ra +%lx",
++                              count, (void *)limit_low, (void *)limit_high, (void *)align,
++                              attributes, machine, *size_ptr, *ret, type, protect,
++                              protonmac_namer_ra( __builtin_return_address( 0 ) ) );
++
+     if (type & ~type_mask) return STATUS_INVALID_PARAMETER;
+     if (*ret && (align || limit_low || limit_high)) return STATUS_INVALID_PARAMETER;
+     if (!*size_ptr) return STATUS_INVALID_PARAMETER;

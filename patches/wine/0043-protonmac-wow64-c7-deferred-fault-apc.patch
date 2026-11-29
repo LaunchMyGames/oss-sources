@@ -1,0 +1,371 @@
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 336ede0..d507a4c 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -97,6 +97,19 @@ BOOL __wine_protonmac_shadow_required_v1 = FALSE;
+ static PMWOW64InternalMutationRegistrationV1 protonmac_wow64_internal_mutation_registration;
+ static LONG protonmac_wow64_internal_mutation_registration_state;
+ 
++static CHPEV2_PROCESS_INFO *protonmac_wow64_internal_mutation_slot(void)
++{
++    PEB *peb = RtlGetCurrentPeb();
++    CHPEV2_PROCESS_INFO *slot = (CHPEV2_PROCESS_INFO *)(peb + 1);
++
++    /* ARM64 WoW64 has no active CHPE process info.  PEB+1 is nevertheless
++       the canonical process-lifetime slot used if ARM64EC is initialized
++       later.  Never publish ChpeV2ProcessInfo early: unrelated loader paths
++       interpret a non-NULL pointer as active CHPE. */
++    if (peb->ChpeV2ProcessInfo && peb->ChpeV2ProcessInfo != slot) return NULL;
++    return slot;
++}
++
+ static BOOL protonmac_validate_wow64_internal_mutation_endpoints(
+     ULONG64 begin, ULONG64 end, void **module_ret )
+ {
+@@ -122,14 +135,13 @@ static BOOL protonmac_validate_wow64_internal_mutation_endpoints(
+ NTSTATUS WINAPI __wine_protonmac_register_wow64_internal_mutation_v1(
+     ULONG64 begin, ULONG64 end )
+ {
+-    CHPEV2_PROCESS_INFO *info = RtlGetCurrentPeb()->ChpeV2ProcessInfo;
++    CHPEV2_PROCESS_INFO *info = protonmac_wow64_internal_mutation_slot();
+     PMWOW64InternalMutationRegistrationV1 *registration =
+         &protonmac_wow64_internal_mutation_registration;
+     void *module;
+     LONG state;
+ 
+-    if (!info ||
+-        !protonmac_validate_wow64_internal_mutation_endpoints(
++    if (!info || !protonmac_validate_wow64_internal_mutation_endpoints(
+             begin, end, &module ))
+         return STATUS_INVALID_PARAMETER;
+     state = InterlockedCompareExchange(
+@@ -156,6 +168,92 @@ NTSTATUS WINAPI __wine_protonmac_register_wow64_internal_mutation_v1(
+         &protonmac_wow64_internal_mutation_registration_state, 2 );
+     return STATUS_SUCCESS;
+ }
++
++NTSTATUS WINAPI __wine_protonmac_handle_wow64_deferred_fault_v1(
++    EXCEPTION_RECORD *rec, CONTEXT *context )
++{
++    CHPEV2_PROCESS_INFO *slot = protonmac_wow64_internal_mutation_slot();
++    const PMWOW64InternalMutationRegistrationV1 *registration;
++    NTSTATUS (WINAPI *begin)( PMWOW64InternalMutationV1 * );
++    NTSTATUS (WINAPI *end)( const PMWOW64InternalMutationV1 *, NTSTATUS,
++                            BOOLEAN );
++    struct protonmac_deferred_fault_params params = {0};
++    void *module = NULL;
++    NTSTATUS apply_status, end_status, status = STATUS_INVALID_DEVICE_STATE;
++
++    if (!rec || !context || !slot ||
++        rec->ExceptionCode != STATUS_PROTONMAC_DEFERRED_FAULT ||
++        rec->NumberParameters != 3 || !rec->ExceptionInformation[2])
++        return STATUS_INVALID_PARAMETER;
++
++    /* Observe the release-published registration state before loading the
++       pointer it protects.  Loading the pointer first could pair an old NULL
++       value with the newly published state. */
++    if (InterlockedCompareExchange(
++            &protonmac_wow64_internal_mutation_registration_state, 2, 2 ) != 2)
++        goto done;
++    registration = __atomic_load_n( &slot->unknown, __ATOMIC_ACQUIRE );
++    if (registration != &protonmac_wow64_internal_mutation_registration ||
++        registration->StructSize != sizeof(*registration) ||
++        registration->ABIVersion !=
++            PM_WOW64_INTERNAL_MUTATION_REGISTRATION_ABI_VERSION_V1 ||
++        !registration->Begin || !registration->End || !registration->Module ||
++        registration->Reserved[0] || registration->Reserved[1] ||
++        !protonmac_validate_wow64_internal_mutation_endpoints(
++            registration->Begin, registration->End, &module ) ||
++        module != (void *)(ULONG_PTR)registration->Module)
++        goto done;
++
++    begin = (void *)(ULONG_PTR)registration->Begin;
++    end = (void *)(ULONG_PTR)registration->End;
++    params.cookie = rec->ExceptionInformation[2];
++    params.mutation.StructSize = sizeof(params.mutation);
++    params.mutation.ABIVersion = PM_WOW64_INTERNAL_MUTATION_ABI_VERSION_V1;
++
++    status = begin( &params.mutation );
++    if (status) goto done;
++
++    apply_status = WINE_UNIX_CALL( unix_protonmac_apply_deferred_fault,
++                                   &params );
++    end_status = end( &params.mutation, apply_status,
++                      params.ProviderTableVerifiable );
++
++    /* End returns the supplied mutation status after a valid close.  A
++       nonzero guard/stack status is therefore success for the bridge, not a
++       failed close. */
++    if (!params.ProviderTableVerifiable || params.status != apply_status ||
++        end_status != apply_status)
++    {
++        status = end_status == apply_status ? STATUS_INVALID_DEVICE_STATE
++                                            : end_status;
++        if (!status) status = STATUS_INVALID_DEVICE_STATE;
++        goto done;
++    }
++
++    if (apply_status == STATUS_SUCCESS && params.disposition == 1)
++    {
++        rec->NumberParameters = 2;
++        rec->ExceptionInformation[2] = 0;
++        status = NtContinue( context, FALSE );
++        if (!status) status = STATUS_INVALID_DEVICE_STATE;
++        goto done;
++    }
++    if ((apply_status == STATUS_GUARD_PAGE_VIOLATION ||
++         apply_status == STATUS_STACK_OVERFLOW) && params.disposition == 2)
++    {
++        rec->ExceptionCode = apply_status;
++        rec->ExceptionFlags = 0;
++        rec->NumberParameters = 2;
++        rec->ExceptionInformation[2] = 0;
++        return STATUS_SUCCESS;
++    }
++    status = STATUS_INVALID_DEVICE_STATE;
++
++done:
++    rec->NumberParameters = 2;
++    rec->ExceptionInformation[2] = 0;
++    return status;
++}
+ #endif
+ 
+ NTSTATUS WINAPI __wine_protonmac_publish_wow64_dispatchers_v1(
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index cef89f7..6a7e4e4 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1783,6 +1783,7 @@
+ @ stdcall -private __wine_protonmac_publish_wow64_dispatchers_v1(ptr)
+ @ stdcall -private __wine_protonmac_publish_wow64_initial_stack_v1(ptr)
+ @ stdcall -private -arch=arm64 __wine_protonmac_register_wow64_internal_mutation_v1(int64 int64)
++@ stdcall -private -arch=arm64 __wine_protonmac_handle_wow64_deferred_fault_v1(ptr ptr)
+ @ stdcall -private __wine_protonmac_get_wow64_thread_staging_v2(ptr ptr)
+ @ stdcall -private __wine_protonmac_get_wow64_thread_guest_teb_v1(ptr ptr)
+ @ stdcall -private __wine_protonmac_release_wow64_thread_memory_v2(ptr)
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+index 7d466e0..d0d56f6 100644
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -50,9 +50,10 @@ typedef struct PMWOW64InternalMutationRegistrationV1
+ } PMWOW64InternalMutationRegistrationV1;
+ 
+ C_ASSERT( sizeof(PMWOW64InternalMutationRegistrationV1) == 48 );
+-/* Wine owns CHPEV2_PROCESS_INFO.unknown.  Reserve its process-lifetime,
+- * pointer-sized slot for the immutable registration record and fail the
+- * build if the private structure layout ever changes underneath us. */
++/* Wine owns CHPEV2_PROCESS_INFO.unknown.  Reserve the canonical PEB+1
++ * process-lifetime slot for the immutable registration record, whether CHPE
++ * is still pending or active, and fail the build if the private structure
++ * layout ever changes underneath us. */
+ #ifdef _WIN64
+ C_ASSERT( FIELD_OFFSET(CHPEV2_PROCESS_INFO, unknown) == 0x18 );
+ C_ASSERT( sizeof(CHPEV2_PROCESS_INFO) == 0x20 );
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+index 4d97fe0..3a83a6a 100644
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -33,6 +33,7 @@
+ #include "wine/protonmac_shadow_logical_protection_v1.h"
+ #include "wine/protonmac_wow64_dispatch_v1.h"
+ #include "wine/protonmac_wow64_stack_transaction_v1.h"
++#include "wine/protonmac_wow64_apc_v1.h"
+ #include "wow64_private.h"
+ #include "wine/debug.h"
+ 
+@@ -95,6 +96,7 @@ struct user_apc_frame
+     struct user_apc_frame *prev_frame;
+     CONTEXT               *context;
+     void                  *wow_context;
++    ULONG64                apc_cookie;
+ };
+ 
+ SYSTEM_DLL_INIT_BLOCK *pLdrSystemDllInitBlock = NULL;
+@@ -141,6 +143,8 @@ C_ASSERT( offsetof(PMWOW64NativeNtdllHandleProofV1, catalog_generation) == 24 );
+ /* the function prototypes most likely differ from Windows */
+ static void *   (WINAPI *pBTCpuGetBopCode)(void);
+ static NTSTATUS (WINAPI *pBTCpuGetContext)(HANDLE,HANDLE,void *,void *);
++static NTSTATUS (WINAPI *p__wine_protonmac_handle_wow64_deferred_fault_v1)(
++    EXCEPTION_RECORD *, CONTEXT *);
+ static BOOLEAN  (WINAPI *pBTCpuIsProcessorFeaturePresent)(UINT);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacConfigureShadowAddressProviderV1)(const void *);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacConfigureShadowCopyExtensionV2)(const void *);
+@@ -155,6 +159,10 @@ static NTSTATUS (WINAPI *pBTCpuProtonMacCompleteInitialStackTransactionProofV1)(
+ static NTSTATUS (WINAPI *p__wine_protonmac_publish_wow64_initial_stack_v1)(PMWOW64InitialStackTransactionV1 *);
+ static void     (WINAPI *pBTCpuProcessInit)(void);
+ static NTSTATUS (WINAPI *pBTCpuSetContext)(HANDLE,HANDLE,void *,void *);
++static NTSTATUS (WINAPI *pBTCpuProtonMacEnterWOW64ApcV1)(
++    const struct FEXProtonMacWOW64ApcEnterV1 *, struct FEXProtonMacWOW64ApcEnterResultV1 *);
++static NTSTATUS (WINAPI *pBTCpuProtonMacContinueWOW64ApcV1)(
++    const struct FEXProtonMacWOW64ApcContinueV1 *, struct FEXProtonMacWOW64ApcContinueResultV1 *);
+ static void     (WINAPI *pBTCpuThreadInit)(void);
+ static void     (WINAPI *pBTCpuSimulate)(void) __attribute__((used));
+ static void *   (WINAPI *p__wine_get_unix_opcode)(void);
+@@ -735,14 +743,44 @@ NTSTATUS WINAPI wow64_NtContinueEx( UINT *args )
+ {
+     void *context = get_ptr( &args );
+     KCONTINUE_ARGUMENT *cont_args = get_ptr( &args );
+-
+-    NTSTATUS status = get_context_return_value( context );
++    KCONTINUE_ARGUMENT native_cont_args;
+     struct user_apc_frame *frame = NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST];
++    NTSTATUS status;
+     BOOL alertable;
+ 
+-    pBTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, context );
+-
+     while (frame && frame->wow_context != context) frame = frame->prev_frame;
++    if (protonmac_wow64_mutable_execution && frame)
++    {
++        struct FEXProtonMacWOW64ApcContinueV1 input =
++            { sizeof(input), FEX_PROTONMAC_WOW64_APC_ABI_V1,
++              FEX_PROTONMAC_WOW64_APC_MACHINE_I386, PtrToUlong( context ) };
++        struct FEXProtonMacWOW64ApcContinueResultV1 result =
++            { sizeof(result), FEX_PROTONMAC_WOW64_APC_ABI_V1, 0, 0, 0, 0, 0, 0 };
++        input.Cookie = frame->apc_cookie;
++        input.LogicalContinueArgs = PtrToUlong( cont_args );
++        status = pBTCpuProtonMacContinueWOW64ApcV1( &input, &result );
++        if (status) return status;
++        if (result.StructSize != sizeof(result) ||
++            result.ABIVersion != FEX_PROTONMAC_WOW64_APC_ABI_V1 || result.Reserved ||
++            result.Reserved2 || result.HasNativeContinueArgs > 1 ||
++            (result.HasNativeContinueArgs &&
++             (result.ContinueType >= KCONTINUE_LAST ||
++              (result.ContinueFlags & ~(KCONTINUE_FLAG_TEST_ALERT | KCONTINUE_FLAG_DELIVER_APC)))))
++            return STATUS_INVALID_DEVICE_STATE;
++        if (result.HasNativeContinueArgs)
++        {
++            native_cont_args.ContinueType = result.ContinueType;
++            native_cont_args.ContinueFlags = result.ContinueFlags;
++            native_cont_args.Reserved[0] = native_cont_args.Reserved[1] = 0;
++            cont_args = &native_cont_args;
++        }
++        status = result.ReturnValue;
++    }
++    else
++    {
++        status = get_context_return_value( context );
++        pBTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, context );
++    }
+     NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST] = frame ? frame->prev_frame : NULL;
+     if (frame) NtContinueEx( frame->context, cont_args );
+ 
+@@ -1378,6 +1416,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     GET_PTR( __wine_protonmac_publish_wow64_dispatchers_v1 );
+     GET_PTR( __wine_protonmac_publish_wow64_initial_stack_v1 );
+     GET_PTR( __wine_protonmac_register_wow64_internal_mutation_v1 );
++    GET_PTR( __wine_protonmac_handle_wow64_deferred_fault_v1 );
+     GET_PTR( __wine_protonmac_get_wow64_thread_staging_v2 );
+     GET_PTR( __wine_protonmac_get_wow64_thread_guest_teb_v1 );
+     GET_PTR( __wine_protonmac_release_wow64_thread_memory_v2 );
+@@ -1400,6 +1439,8 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     GET_PTR( BTCpuThreadInit );
+     GET_PTR( BTCpuResetToConsistentState );
+     GET_PTR( BTCpuSetContext );
++    GET_PTR( BTCpuProtonMacEnterWOW64ApcV1 );
++    GET_PTR( BTCpuProtonMacContinueWOW64ApcV1 );
+     GET_PTR( BTCpuSimulate );
+     GET_PTR( BTCpuFlushInstructionCache2 );
+     GET_PTR( BTCpuFlushInstructionCacheHeavy );
+@@ -1465,7 +1506,10 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+             !pBTCpuProtonMacConfigureBopDescriptorV1 ||
+             !pBTCpuProtonMacBeginWOW64InternalMutationV1 ||
+             !pBTCpuProtonMacEndWOW64InternalMutationV1 ||
++            !pBTCpuProtonMacEnterWOW64ApcV1 ||
++            !pBTCpuProtonMacContinueWOW64ApcV1 ||
+             !p__wine_protonmac_register_wow64_internal_mutation_v1 ||
++            !p__wine_protonmac_handle_wow64_deferred_fault_v1 ||
+             !p__wine_protonmac_get_wow64_thread_staging_v2 ||
+             !p__wine_protonmac_get_wow64_thread_guest_teb_v1 ||
+             !p__wine_protonmac_release_wow64_thread_memory_v2 ||
+@@ -2133,6 +2177,30 @@ void WINAPI Wow64ApcRoutine( ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3, CON
+             C_ASSERT( offsetof(struct apc_stack_layout32, context) == 0x14 );
+             C_ASSERT( sizeof(struct apc_stack_layout32) == 0x308 );
+ 
++            if (protonmac_wow64_mutable_execution)
++            {
++                struct FEXProtonMacWOW64ApcEnterV1 input =
++                    { sizeof(input), FEX_PROTONMAC_WOW64_APC_ABI_V1,
++                      FEX_PROTONMAC_WOW64_APC_MACHINE_I386, arg1 >> 32,
++                      arg1, arg2, arg3,
++                      pLdrSystemDllInitBlock->pKiUserApcDispatcher };
++                struct FEXProtonMacWOW64ApcEnterResultV1 result =
++                    { sizeof(result), FEX_PROTONMAC_WOW64_APC_ABI_V1, 0, 0, 0 };
++                NTSTATUS status = pBTCpuProtonMacEnterWOW64ApcV1( &input, &result );
++                if (status || result.StructSize != sizeof(result) ||
++                    result.ABIVersion != FEX_PROTONMAC_WOW64_APC_ABI_V1 ||
++                    result.Reserved || !result.LogicalContext || !result.Cookie)
++                {
++                    NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST] = frame.prev_frame;
++                    ERR( "ProtonMac WoW64 APC entry failed %08lx\n", status );
++                    RtlRaiseStatus( status ? status : STATUS_INVALID_DEVICE_STATE );
++                    return;
++                }
++                frame.wow_context = ULongToPtr( result.LogicalContext );
++                frame.apc_cookie = result.Cookie;
++                cpu_simulate();
++            }
++
+             pBTCpuGetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
+ 
+             stack = (struct apc_stack_layout32 *)ULongToPtr( ctx.Esp & ~3 ) - 1;
+@@ -2337,6 +2405,40 @@ __ASM_GLOBAL_FUNC( Wow64PrepareForException,
+ void WINAPI Wow64PrepareForException( EXCEPTION_RECORD *rec, CONTEXT *context )
+ {
+     EXCEPTION_POINTERS ptrs = { rec, context };
++    NTSTATUS status;
++
++    if (rec && rec->ExceptionCode == (NTSTATUS)0xe1f00001)
++    {
++        /* The marker is valid only for a native Wine access.  FEX performs a
++           non-mutating origin preflight before Begin can drop the caller pin
++           or invalidate translations. */
++        status = pBTCpuResetToConsistentState( &ptrs );
++        if (!status)
++            status = p__wine_protonmac_handle_wow64_deferred_fault_v1 ?
++                p__wine_protonmac_handle_wow64_deferred_fault_v1(
++                    rec, context ) : STATUS_NOT_SUPPORTED;
++        if (status)
++        {
++            if (rec)
++            {
++                rec->NumberParameters = 2;
++                rec->ExceptionInformation[2] = 0;
++            }
++            NtTerminateProcess( GetCurrentProcess(), status );
++            __fastfail( status );
++        }
++
++        /* A transparent retry NtContinues inside the handler and never
++           returns.  The only returning success is a normalized guard/stack
++           exception, which now follows the ordinary WoW64 exception path. */
++        status = pBTCpuResetToConsistentState( &ptrs );
++        if (status)
++        {
++            NtTerminateProcess( GetCurrentProcess(), status );
++            __fastfail( status );
++        }
++        return;
++    }
+ 
+     pBTCpuResetToConsistentState( &ptrs );
+ }
+diff --git b/include/wine/protonmac_wow64_apc_v1.h b/include/wine/protonmac_wow64_apc_v1.h
+new file mode 100644
+index 0000000..de7f56d
+--- /dev/null
++++ b/include/wine/protonmac_wow64_apc_v1.h
+@@ -0,0 +1,12 @@
++/* Keep byte-for-byte in sync with wine/include/wine/protonmac_wow64_apc_v1.h. */
++#pragma once
++
++#include <stdint.h>
++
++#define FEX_PROTONMAC_WOW64_APC_ABI_V1 UINT32_C(1)
++#define FEX_PROTONMAC_WOW64_APC_MACHINE_I386 UINT32_C(0x014c)
++
++struct FEXProtonMacWOW64ApcEnterV1 { uint32_t StructSize, ABIVersion, Machine, Function, Arg1, Arg2, Arg3, Dispatcher; };
++struct FEXProtonMacWOW64ApcEnterResultV1 { uint32_t StructSize, ABIVersion, LogicalContext, Reserved; uint64_t Cookie; };
++struct FEXProtonMacWOW64ApcContinueV1 { uint32_t StructSize, ABIVersion, Machine, LogicalContext; uint64_t Cookie; uint32_t LogicalContinueArgs, Reserved; };
++struct FEXProtonMacWOW64ApcContinueResultV1 { uint32_t StructSize, ABIVersion, ReturnValue, Reserved; uint32_t HasNativeContinueArgs, ContinueType, ContinueFlags, Reserved2; };

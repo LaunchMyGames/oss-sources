@@ -1,0 +1,64 @@
+diff --git a/dlls/wow64win/user.c b/dlls/wow64win/user.c
+index 464793e..cb39c21 100644
+--- a/dlls/wow64win/user.c
++++ b/dlls/wow64win/user.c
+@@ -2570,11 +2570,57 @@ NTSTATUS WINAPI wow64_NtUserGetAsyncKeyState( UINT *args )
+ NTSTATUS WINAPI wow64_NtUserGetAtomName( UINT *args )
+ {
+     ATOM atom = get_ulong( &args );
+     UNICODE_STRING32 *str32 = get_ptr( &args );
+-
++    UNICODE_STRING32 input;
+     UNICODE_STRING str;
++    WCHAR *buffer;
++    ULONG address, ret, size;
+ 
+-    return NtUserGetAtomName( atom, unicode_str_32to64( &str, str32 ));
++    if (!str32)
++    {
++        set_last_error32( ERROR_NOACCESS );
++        return 0;
++    }
++    address = PtrToUlong( str32 );
++    if (ProtonMacWow64CopyGuestMemoryV1( address, sizeof(input),
++                                         PROTONMAC_WOW64_GUEST_ACCESS_READ, &input ))
++    {
++        set_last_error32( ERROR_NOACCESS );
++        return 0;
++    }
++    str.Length = input.Length;
++    str.MaximumLength = input.MaximumLength;
++    str.Buffer = NULL;
++    if (!atom || input.MaximumLength < sizeof(WCHAR))
++        return NtUserGetAtomName( atom, &str );
++    if (!input.Buffer || ProtonMacWow64CopyGuestMemoryV1( input.Buffer, input.MaximumLength,
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE | PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY, &input ))
++    {
++        set_last_error32( ERROR_NOACCESS );
++        return 0;
++    }
++    if (!(buffer = Wow64AllocateTemp( input.MaximumLength )))
++    {
++        set_last_error32( ERROR_NOT_ENOUGH_MEMORY );
++        return 0;
++    }
++    buffer[0] = 0xffff;
++    str.Buffer = buffer;
++    ret = NtUserGetAtomName( atom, &str );
++    if (!ret && buffer[0]) return 0;
++    if (ret > (input.MaximumLength - sizeof(WCHAR)) / sizeof(WCHAR) || buffer[ret])
++    {
++        set_last_error32( ERROR_INVALID_DATA );
++        return 0;
++    }
++    size = (ret + 1) * sizeof(WCHAR);
++    if (ProtonMacWow64CopyGuestMemoryV1( input.Buffer, size,
++                                         PROTONMAC_WOW64_GUEST_ACCESS_WRITE, buffer ))
++    {
++        set_last_error32( ERROR_NOACCESS );
++        return 0;
++    }
++    return ret;
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserGetCaretBlinkTime( UINT *args )

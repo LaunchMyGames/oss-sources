@@ -1,0 +1,52 @@
+--- a/dlls/wow64win/gdi.c
++++ b/dlls/wow64win/gdi.c
+@@ -3089,17 +3089,48 @@
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiSetBitmapBits( UINT *args )
+ {
+     HBITMAP hbitmap = get_handle( &args );
+     LONG count = get_ulong( &args );
+     const void *bits = get_ptr( &args );
+ 
+-    return NtGdiSetBitmapBits( hbitmap, count, bits );
++    BITMAP bitmap;
++    ULONGLONG stride, capacity, length, storage;
++    BYTE *owned;
++
++    if (!bits) return NtGdiSetBitmapBits( hbitmap, count, NULL );
++    /* Bitmap dimensions are immutable. Query into owned memory before
++     * clipping the copy exactly as native SetBitmapBits clips its input. */
++    if (NtGdiExtGetObjectW( hbitmap, sizeof(bitmap), &bitmap ) != sizeof(bitmap)) return 0;
++    if (bitmap.bmWidth <= 0 || bitmap.bmHeight <= 0 || !bitmap.bmBitsPixel || count == INT_MIN)
++        return 0;
++    stride = (((ULONGLONG)bitmap.bmWidth * bitmap.bmBitsPixel + 15) >> 3) & ~1ull;
++    capacity = stride * bitmap.bmHeight;
++    if (!stride || capacity > INT_MAX) return 0;
++    length = count < 0 ? -(LONGLONG)count : count;
++    if (length > capacity) length = capacity;
++    if (!length) return 0;
++    /* Native drivers may consume the complete final row. Supply owned zero
++     * padding without reading past the caller's clipped byte count. */
++    storage = ((length + stride - 1) / stride) * stride;
++    if (!(owned = Wow64AllocateTemp( storage )))
++    {
++        set_last_error32( ERROR_NOT_ENOUGH_MEMORY );
++        return 0;
++    }
++    memset( owned, 0, storage );
++    if (ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( bits ), length,
++            PROTONMAC_WOW64_GUEST_ACCESS_READ, owned ))
++    {
++        set_last_error32( ERROR_NOACCESS );
++        return 0;
++    }
++    return NtGdiSetBitmapBits( hbitmap, length, owned );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiSetBitmapDimension( UINT *args )
+ {
+     HBITMAP hbitmap = get_handle( &args );
+     INT x = get_ulong( &args );
+     INT y = get_ulong( &args );
+     SIZE *prev_size = get_ptr( &args );

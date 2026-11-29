@@ -1,0 +1,72 @@
+diff --git a/dlls/wow64/virtual.c b/dlls/wow64/virtual.c
+index 8f416618f88b..48ec356765b5 100644
+--- a/dlls/wow64/virtual.c
++++ b/dlls/wow64/virtual.c
+@@ -623,7 +623,29 @@ static NTSTATUS mem_extended_parameters_32to64( MEM_EXTENDED_PARAMETER **ret, ME
+     }
+     return status;
+ }
++
++
++static NTSTATUS get_current_arbitrary_user_pointer( void **value )
++{
++    ULONG guest_teb, *guest_value;
++    NTSTATUS status;
+ 
++    *value = ULongToPtr( NtCurrentTeb32()->Tib.ArbitraryUserPointer );
++    if (!protonmac_wow64_mutable_execution) return STATUS_SUCCESS;
++    if (!p__wine_protonmac_get_wow64_thread_guest_teb_v1)
++        return STATUS_NOT_SUPPORTED;
++    if ((status = p__wine_protonmac_get_wow64_thread_guest_teb_v1(
++            NtCurrentTeb(), &guest_teb )))
++        return status;
++    if (guest_teb > UINT32_MAX - offsetof( TEB32, Tib.ArbitraryUserPointer ))
++        return STATUS_INVALID_ADDRESS;
++    guest_value = protonmac_wow64_guest_ptr(
++        ULongToPtr( guest_teb + offsetof( TEB32, Tib.ArbitraryUserPointer ) ),
++        sizeof(*guest_value), PROTONMAC_WOW64_GUEST_ACCESS_READ );
++    if (!guest_value) return STATUS_ACCESS_VIOLATION;
++    *value = ULongToPtr( *guest_value );
++    return STATUS_SUCCESS;
++}
+ 
+ static void *notify_map_view_of_section( HANDLE handle, void *host_addr, SIZE_T size,
+                                          ULONG alloc, ULONG protect, NTSTATUS *ret_status )
+@@ -736,6 +758,7 @@ NTSTATUS WINAPI wow64_NtMapViewOfSection( UINT *args )
+     const LARGE_INTEGER *logical_offset = offset;
+     void *addr;
+     void *notify_addr;
++    void *arbitrary_user_pointer;
+     SIZE_T size;
+     NTSTATUS status;
+     void *prev = NtCurrentTeb()->Tib.ArbitraryUserPointer;
+@@ -758,7 +781,9 @@ NTSTATUS WINAPI wow64_NtMapViewOfSection( UINT *args )
+     addr = ULongToPtr( *addr32 );
+     notify_addr = addr;
+     size = *size32;
+-    NtCurrentTeb()->Tib.ArbitraryUserPointer = ULongToPtr( NtCurrentTeb32()->Tib.ArbitraryUserPointer );
++    if ((status = get_current_arbitrary_user_pointer( &arbitrary_user_pointer )))
++        return status;
++    NtCurrentTeb()->Tib.ArbitraryUserPointer = arbitrary_user_pointer;
+     if (is_current && pBTCpuNotifyMemoryAlloc)
+         pBTCpuNotifyMemoryAlloc( addr, size, notify_type, protect, FALSE, 0 );
+     status = NtMapViewOfSection( handle, process, addr_32to64( &addr, addr32 ), get_zero_bits( zero_bits ),
+@@ -802,6 +827,7 @@ NTSTATUS WINAPI wow64_NtMapViewOfSectionEx( UINT *args )
+     const LARGE_INTEGER *logical_offset = offset;
+     void *addr;
+     void *notify_addr;
++    void *arbitrary_user_pointer;
+     SIZE_T size;
+     NTSTATUS status;
+     MEM_EXTENDED_PARAMETER *params64;
+@@ -827,7 +853,9 @@ NTSTATUS WINAPI wow64_NtMapViewOfSectionEx( UINT *args )
+     set_limit = (!*addr32 && is_current);
+     if ((status = mem_extended_parameters_32to64( &params64, params32, &count, set_limit ))) return status;
+ 
+-    NtCurrentTeb()->Tib.ArbitraryUserPointer = ULongToPtr( NtCurrentTeb32()->Tib.ArbitraryUserPointer );
++    if ((status = get_current_arbitrary_user_pointer( &arbitrary_user_pointer )))
++        return status;
++    NtCurrentTeb()->Tib.ArbitraryUserPointer = arbitrary_user_pointer;
+     if (is_current && pBTCpuNotifyMemoryAlloc)
+         pBTCpuNotifyMemoryAlloc( addr, size, notify_type, protect, FALSE, 0 );
+     status = NtMapViewOfSectionEx( handle, process, addr_32to64( &addr, addr32 ), offset,

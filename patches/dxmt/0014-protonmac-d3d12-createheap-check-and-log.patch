@@ -1,0 +1,51 @@
+From b058dc26470485b78a394a1d2eeffc47df6f9b1e Mon Sep 17 00:00:00 2001
+From: "Claude (b7-dxil)" <noreply@anthropic.com>
+Date: Thu, 8 Oct 2026 14:36:59 +0100
+Subject: [PATCH] d3d12: fail CreateHeap when Metal refuses the heap, and log
+ failed heap descriptions
+
+newHeap's result was not checked, so a refused heap became a live ID3D12Heap without storage.
+Failed CreateHeap calls now log size, alignment, heap properties and flags.
+---
+ src/d3d12/d3d12_device.cpp | 10 ++++++++--
+ src/d3d12/d3d12_heap.cpp   |  2 ++
+ 2 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 87788f9..ae70ffb 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -713,9 +713,15 @@ public:
+   CreateHeap(const D3D12_HEAP_DESC *pDesc, REFIID riid, void **ppHeap) {
+     HRESULT hr = S_OK;
+     hr = ValidateHeapProperties(&pDesc->Properties, pDesc->Flags, advertise_numa_);
++    if (SUCCEEDED(hr))
++      hr = dxmt::CreateHeap(this, pDesc, riid, ppHeap);
+     if (FAILED(hr))
+-      return hr;
+-    return dxmt::CreateHeap(this, pDesc, riid, ppHeap);
++      WARN(
++          "CreateHeap failed hr=", std::hex, (unsigned)hr, " size=", pDesc->SizeInBytes, " align=", pDesc->Alignment,
++          " type=", (unsigned)pDesc->Properties.Type, " cpu_page=", (unsigned)pDesc->Properties.CPUPageProperty,
++          " pool=", (unsigned)pDesc->Properties.MemoryPoolPreference, " flags=", (unsigned)pDesc->Flags
++      );
++    return hr;
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+diff --git a/src/d3d12/d3d12_heap.cpp b/src/d3d12/d3d12_heap.cpp
+index 2448ed0..eb910d7 100644
+--- a/src/d3d12/d3d12_heap.cpp
++++ b/src/d3d12/d3d12_heap.cpp
+@@ -88,6 +88,8 @@ public:
+     info.type = WMTHeapTypePlacement;
+ 
+     heap = device_->GetMTLDevice().newHeap(info);
++    if (!heap)
++      return E_OUTOFMEMORY;
+ 
+     device_->RegisterResidency(heap);
+ 
+-- 
+2.50.1 (Apple Git-155)
+

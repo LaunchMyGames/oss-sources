@@ -1,0 +1,66 @@
+From 8b692d1c42058b91a3fe90723088953444fc39f1 Mon Sep 17 00:00:00 2001
+From: ProtonMac Feasibility Spike <noreply@protonmac.local>
+Date: Sat, 11 Jul 2026 18:30:00 +0100
+Subject: [PATCH] build: canonicalize Metal shader source identity
+
+Apple's Metal compiler records the canonical input filename in AIR even when
+Clang prefix-map options are present.  Feeding the checksum-locked shader on
+stdin gives it a root-independent source identity.  Keep the prefix map and
+reproducible debug options as defense in depth for included paths and compiler
+metadata.
+---
+ meson.build                      |  5 +++--
+ protonmac-metal-compile.sh       | 23 +++++++++++++++++++++++
+ 2 files changed, 26 insertions(+), 2 deletions(-)
+ create mode 100755 protonmac-metal-compile.sh
+
+diff --git a/meson.build b/meson.build
+index b70befe..8f6a677 100644
+--- a/meson.build
++++ b/meson.build
+@@ -113,10 +113,11 @@ else
+ endif
+ 
+ xcrun = find_program('xcrun')
++protonmac_metal_compile = find_program('protonmac-metal-compile.sh')
+ 
+-metalir_generator = generator(xcrun,
++metalir_generator = generator(protonmac_metal_compile,
+   output    : [ '@BASENAME@.air'],
+-  arguments : [ '-sdk', 'macosx', 'metal', '-o', '@OUTPUT@', '-c', '@INPUT@', '@EXTRA_ARGS@'],
++  arguments : [ '@OUTPUT@', '@INPUT@', meson.project_source_root(), '@EXTRA_ARGS@'],
+ )
+ 
+ metallib_generator = generator(xcrun,
+diff --git a/protonmac-metal-compile.sh b/protonmac-metal-compile.sh
+new file mode 100755
+index 0000000..bf80d50
+--- /dev/null
++++ b/protonmac-metal-compile.sh
+@@ -0,0 +1,23 @@
++#!/bin/sh
++set -eu
++
++if [ "$#" -lt 3 ]; then
++  echo "protonmac-metal-compile: output, input and source root are required" >&2
++  exit 64
++fi
++
++output=$1
++input=$2
++source_root=$3
++shift 3
++
++case "$source_root" in
++  /*) ;;
++  *) echo "protonmac-metal-compile: source root must be absolute" >&2; exit 64 ;;
++esac
++[ -f "$input" ] || { echo "protonmac-metal-compile: input is not a file" >&2; exit 66; }
++
++exec /usr/bin/xcrun -sdk macosx metal -o "$output" -c \
++  "-ffile-prefix-map=$source_root=/protonmac/dxmt" \
++  -fdebug-compilation-dir=/protonmac/dxmt -greproducible \
++  -frecord-sources=no "$@" -x metal - < "$input"
+-- 
+2.50.1
+

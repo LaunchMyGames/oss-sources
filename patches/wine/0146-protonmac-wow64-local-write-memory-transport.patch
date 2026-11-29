@@ -1,0 +1,95 @@
+--- a/dlls/wow64/virtual.c
++++ b/dlls/wow64/virtual.c
+@@ -1401,6 +1401,82 @@
+ }
+ 
+ 
++/* Requires the paired FEX internal-write invalidation support. The source is
++ * owned before mutation; target bytes, dirty-page state and translated-code
++ * invalidation are published under one existing internal mutation epoch. */
++static NTSTATUS protonmac_write_local_memory( HANDLE process, void *addr,
++                                              const void *buffer, SIZE_T size,
++                                              ULONG *retlen )
++{
++    struct protonmac_wow64_internal_mutation mutation;
++    MEMORY_RANGE_ENTRY ranges[256];
++    const ULONG clear_first_write = 0x504d0002u;
++    const SIZE_T page_size = (SIZE_T)1 << PM_SHADOW_LOGICAL_PROTECTION_PAGE_SHIFT_V1;
++    const void *source;
++    void *owned, *destination;
++    ULONG count = 0, written32 = 0;
++    ULONG_PTR page, last_page;
++    SIZE_T written = 0;
++    NTSTATUS status;
++
++    if (retlen && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong(retlen), sizeof(written32),
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE | PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY,
++            &written32 )) return STATUS_ACCESS_VIOLATION;
++    if (!size)
++    {
++        status = NtWriteVirtualMemory( process, addr, NULL, 0, &written );
++        goto publish;
++    }
++    source = protonmac_wow64_guest_ptr( buffer, size, PROTONMAC_WOW64_GUEST_ACCESS_READ );
++    if (!source)
++    {
++        status = STATUS_PARTIAL_COPY;
++        goto publish;
++    }
++    if (!(owned = Wow64AllocateTemp( size ))) return STATUS_NO_MEMORY;
++    memcpy( owned, source, size );
++    if (!pBTCpuNotifyMemoryDirty) return STATUS_NOT_SUPPORTED;
++    if ((status = protonmac_wow64_internal_mutation_begin( &mutation ))) return status;
++    destination = protonmac_wow64_guest_ptr( addr, size, PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++    if (!destination)
++    {
++        status = STATUS_PARTIAL_COPY;
++        goto end;
++    }
++    page = (ULONG_PTR)addr >> PM_SHADOW_LOGICAL_PROTECTION_PAGE_SHIFT_V1;
++    last_page = ((ULONG_PTR)addr + size - 1) >> PM_SHADOW_LOGICAL_PROTECTION_PAGE_SHIFT_V1;
++    for (;; ++page)
++    {
++        if (protonmac_shadow_logical_table[page] &
++            (PM_SHADOW_LOGICAL_EXECUTE_V1 | PM_SHADOW_LOGICAL_WRITE_WATCH_V1 |
++             PM_SHADOW_LOGICAL_SMC_WRITE_TRAP_V1))
++        {
++            ranges[count].VirtualAddress = (void *)(page * page_size);
++            ranges[count++].NumberOfBytes = page_size;
++        }
++        if (count && (count == ARRAY_SIZE(ranges) || page == last_page))
++        {
++            status = NtSetInformationVirtualMemory( NtCurrentProcess(), VmPageDirtyStateInformation,
++                        count, ranges, (void *)&clear_first_write, sizeof(clear_first_write) );
++            if (status) goto end;
++            count = 0;
++        }
++        if (page == last_page) break;
++    }
++    status = NtWriteVirtualMemory( process, destination, owned, size, &written );
++    /* A partial write also changes code. Invalidate before ending the epoch,
++     * while the other translated threads are still parked. */
++    if (written) pBTCpuNotifyMemoryDirty( addr, min(written, size) );
++    if (written > size) status = STATUS_INVALID_DEVICE_STATE;
++end:
++    status = protonmac_wow64_internal_mutation_end( &mutation, status );
++publish:
++    written32 = min(written, size);
++    if (retlen && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong(retlen), sizeof(written32),
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE, &written32 )) return STATUS_ACCESS_VIOLATION;
++    return status;
++}
++
+ /**********************************************************************
+  *           wow64_NtWriteVirtualMemory
+  */
+@@ -1415,6 +1491,9 @@
+     SIZE_T ret_size = 0;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required && RtlIsCurrentProcess( process ))
++        return protonmac_write_local_memory( process, addr, buffer, size, retlen );
++
+     status = NtWriteVirtualMemory( process, addr, buffer, size, &ret_size );
+     if (NT_SUCCESS(status) && ret_size)
+     {

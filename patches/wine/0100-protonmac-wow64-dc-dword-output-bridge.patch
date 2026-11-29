@@ -1,0 +1,42 @@
+--- a/dlls/wow64win/gdi.c
++++ b/dlls/wow64win/gdi.c
+@@ -2237,19 +2237,36 @@
+ 
+     return NtGdiGetColorAdjustment( hdc, ca );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiGetDCDword( UINT *args )
+ {
+     HDC hdc = get_handle( &args );
+     UINT method = get_ulong( &args );
+-    DWORD *result = get_ptr( &args );
+-
+-    return NtGdiGetDCDword( hdc, method, result );
++    ULONG result_address = get_ulong( &args );
++    void *output;
++    ULONG_PTR aperture_base;
++    DWORD value = 0;
++    BOOL ret;
++
++    if (!translate_gdi_output( result_address, sizeof(DWORD), &output, &aperture_base ))
++        return FALSE;
++    (void)aperture_base;
++
++    ret = NtGdiGetDCDword( hdc, method, &value );
++    if (ret == TRUE)
++    {
++        memcpy( output, &value, sizeof(value) );
++        return TRUE;
++    }
++    if (ret == FALSE) return FALSE;
++
++    set_last_error32( ERROR_NOACCESS );
++    return FALSE;
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiGetDCObject( UINT *args )
+ {
+     HDC hdc = get_handle( &args );
+     UINT type = get_ulong( &args );
+ 
+     return HandleToUlong( NtGdiGetDCObject( hdc, type ));

@@ -1,0 +1,237 @@
+From 6f117f9c2a9c7371cec13b2abaa4ecf58b770b57 Mon Sep 17 00:00:00 2001
+From: ProtonMac Spike <protonmac-spike@invalid>
+Date: Sun, 12 Jul 2026 23:09:17 +0100
+Subject: [PATCH] wow64: preserve native PE32 ntdll handle
+
+---
+ dlls/ntdll/loader.c      |  1 +
+ dlls/ntdll/ntdll.spec    |  1 +
+ dlls/ntdll/unix/loader.c | 34 ++++++++++++++++++++++
+ dlls/wow64/syscall.c     | 62 +++++++++++++++++++++++++++++++++++++++-
+ 4 files changed, 97 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 1b52c3b0..2376172d 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -82,6 +82,7 @@ void *__wine_protonmac_shadow_address_provider_v1 = NULL;
+ void *__wine_protonmac_wow64_shadow_address_provider_v1 = NULL;
+ void *__wine_protonmac_wow64_shadow_copy_extension_v2 = NULL;
+ void *__wine_protonmac_wow64_bootstrap_descriptor_v1 = NULL;
++void *__wine_protonmac_wow64_native_ntdll_handle_v1 = NULL;
+ BOOL __wine_protonmac_shadow_required_v1 = FALSE;
+ 
+ /* windows directory */
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index c692b5b5..1444e355 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1773,6 +1773,7 @@
+ @ extern -private __wine_protonmac_wow64_shadow_address_provider_v1
+ @ extern -private __wine_protonmac_wow64_shadow_copy_extension_v2
+ @ extern -private __wine_protonmac_wow64_bootstrap_descriptor_v1
++@ extern -private __wine_protonmac_wow64_native_ntdll_handle_v1
+ @ extern -private __wine_protonmac_shadow_required_v1
+ 
+ # Debugging
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 6bdfdf13..918a2f19 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -87,6 +87,7 @@
+ #include "winternl.h"
+ #include "unix_private.h"
+ #include "wine/list.h"
++#include "wine/protonmac_shadow_address_v1.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(module);
+@@ -105,6 +106,7 @@ void *pLdrInitializeThunk = NULL;
+ void *pRtlUserThreadStart = NULL;
+ void *p__wine_ctrl_routine = NULL;
+ SYSTEM_DLL_INIT_BLOCK *pLdrSystemDllInitBlock = NULL;
++static void **p__wine_protonmac_wow64_native_ntdll_handle_v1;
+ 
+ #ifdef __GNUC__
+ static void fatal_error( const char *err, ... ) __attribute__((noreturn, format(printf,1,2)));
+@@ -1585,6 +1587,7 @@ static void load_ntdll_functions( HMODULE module )
+     GET_FUNC( __wine_syscall_dispatcher );
+     GET_FUNC( __wine_unix_call_dispatcher );
+     GET_FUNC( __wine_unixlib_handle );
++    GET_FUNC( __wine_protonmac_wow64_native_ntdll_handle_v1 );
+     if (is_arm64ec())
+     {
+         GET_FUNC( __wine_unix_call_dispatcher_arm64ec );
+@@ -1686,15 +1689,43 @@ static ULONG_PTR find_optional_wow64_guest_export( HMODULE module, SIZE_T image_
+ 
+ static void load_ntdll_wow64_functions( HMODULE module, SIZE_T image_size, ULONG_PTR guest_base )
+ {
++    const PMShadowProviderV1 *wow64_provider =
++        protonmac_get_wow64_shadow_address_provider_v1();
+     const IMAGE_EXPORT_DIRECTORY *exports;
+     SYSTEM_DLL_INIT_BLOCK *wow64_init_block;
++    uintptr_t module_start = (uintptr_t)module, module_end;
+ 
+     exports = get_module_data_dir( module, IMAGE_FILE_EXPORT_DIRECTORY, NULL );
+     assert( exports );
+     assert( guest_base && guest_base < limit_4g );
++    if (!p__wine_protonmac_wow64_native_ntdll_handle_v1)
++        fatal_error( "native ntdll is missing the ProtonMac PE32 staging-handle export\n" );
++    if (!module || !image_size || module_start > UINTPTR_MAX - image_size)
++        fatal_error( "PE32 ntdll high staging range is invalid\n" );
++    module_end = module_start + image_size;
++    if (wow64_provider)
++    {
++        uintptr_t aperture_end;
++
++        if (wow64_provider->struct_size != sizeof(*wow64_provider) ||
++            wow64_provider->abi_version != PM_SHADOW_ABI_VERSION_V1 ||
++            wow64_provider->shadow_aperture_base >
++                UINTPTR_MAX - wow64_provider->shadow_aperture_size)
++            fatal_error( "ProtonMac WoW64 provider geometry is invalid\n" );
++        aperture_end = wow64_provider->shadow_aperture_base +
++                       wow64_provider->shadow_aperture_size;
++        if (module_start < wow64_provider->identity_floor ||
++            (module_start < aperture_end &&
++             module_end > wow64_provider->shadow_aperture_base))
++            fatal_error( "PE32 ntdll high staging overlaps guest address geometry\n" );
++    }
+     wow64_init_block = (void *)find_wow64_host_export(
+         module, image_size, exports, "LdrSystemDllInitBlock", sizeof(*wow64_init_block) );
+ 
++    /* Native ARM64 wow64.dll must parse PE32 exports through this legal high
++       staging mapping.  The system init block remains guest-addressed for the
++       translated i386 process. */
++    *p__wine_protonmac_wow64_native_ntdll_handle_v1 = module;
+     pLdrSystemDllInitBlock->ntdll_handle = guest_base;
+ 
+ #define GET_FUNC(name) \
+@@ -1727,6 +1758,9 @@ static void load_ntdll_wow64_functions( HMODULE module, SIZE_T image_size, ULONG
+ 
+     /* also set the 32-bit LdrSystemDllInitBlock */
+     memcpy( wow64_init_block, pLdrSystemDllInitBlock, sizeof(*pLdrSystemDllInitBlock) );
++    if (pLdrSystemDllInitBlock->ntdll_handle != guest_base ||
++        wow64_init_block->ntdll_handle != guest_base)
++        fatal_error( "PE32 ntdll logical handle was not preserved\n" );
+ }
+ 
+ 
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+index bb5b3625..0ccf0cdc 100644
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -94,6 +94,22 @@ static WOW64INFO *wow64info;
+ static WORD ss32_sel;
+ const PMWOW64BootstrapDescriptorV1 *protonmac_wow64_bootstrap_descriptor;
+ 
++#define PM_WOW64_NATIVE_NTDLL_HANDLE_PROOF_ABI_VERSION_V1 UINT32_C(1)
++
++typedef struct PMWOW64NativeNtdllHandleProofV1
++{
++    uint32_t struct_size;
++    uint32_t abi_version;
++    uint64_t native_ntdll_handle;
++    uint64_t guest_ntdll_handle;
++    uint64_t catalog_generation;
++} PMWOW64NativeNtdllHandleProofV1;
++
++C_ASSERT( sizeof(PMWOW64NativeNtdllHandleProofV1) == 32 );
++C_ASSERT( offsetof(PMWOW64NativeNtdllHandleProofV1, native_ntdll_handle) == 8 );
++C_ASSERT( offsetof(PMWOW64NativeNtdllHandleProofV1, guest_ntdll_handle) == 16 );
++C_ASSERT( offsetof(PMWOW64NativeNtdllHandleProofV1, catalog_generation) == 24 );
++
+ /* cpu backend dll functions */
+ /* the function prototypes most likely differ from Windows */
+ static void *   (WINAPI *pBTCpuGetBopCode)(void);
+@@ -102,6 +118,7 @@ static BOOLEAN  (WINAPI *pBTCpuIsProcessorFeaturePresent)(UINT);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacConfigureShadowAddressProviderV1)(const void *);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacConfigureShadowCopyExtensionV2)(const void *);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacConfigureWOW64BootstrapDescriptorV1)(const void *);
++static NTSTATUS (WINAPI *pBTCpuProtonMacCompleteNativeNtdllHandleProofV1)(const PMWOW64NativeNtdllHandleProofV1 *);
+ static void     (WINAPI *pBTCpuProcessInit)(void);
+ static NTSTATUS (WINAPI *pBTCpuSetContext)(HANDLE,HANDLE,void *,void *);
+ static void     (WINAPI *pBTCpuThreadInit)(void);
+@@ -1061,6 +1078,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     void **p__wine_protonmac_wow64_shadow_address_provider_v1;
+     void **p__wine_protonmac_wow64_shadow_copy_extension_v2;
+     void **p__wine_protonmac_wow64_bootstrap_descriptor_v1;
++    void **p__wine_protonmac_wow64_native_ntdll_handle_v1;
+     ULONG *p__wine_syscall_dispatcher, *p__wine_unix_call_dispatcher;
+     const SYSTEM_SERVICE_TABLE *psdwhwin32;
+     NTSTATUS status;
+@@ -1086,6 +1104,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     GET_PTR( __wine_protonmac_wow64_shadow_address_provider_v1 );
+     GET_PTR( __wine_protonmac_wow64_shadow_copy_extension_v2 );
+     GET_PTR( __wine_protonmac_wow64_bootstrap_descriptor_v1 );
++    GET_PTR( __wine_protonmac_wow64_native_ntdll_handle_v1 );
+ 
+     module = load_64bit_module( get_cpu_dll_name() );
+     GET_PTR( BTCpuGetBopCode );
+@@ -1094,6 +1113,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     GET_PTR( BTCpuProtonMacConfigureShadowAddressProviderV1 );
+     GET_PTR( BTCpuProtonMacConfigureShadowCopyExtensionV2 );
+     GET_PTR( BTCpuProtonMacConfigureWOW64BootstrapDescriptorV1 );
++    GET_PTR( BTCpuProtonMacCompleteNativeNtdllHandleProofV1 );
+     GET_PTR( BTCpuProcessInit );
+     GET_PTR( BTCpuThreadInit );
+     GET_PTR( BTCpuResetToConsistentState );
+@@ -1131,7 +1151,12 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+             !p__wine_protonmac_wow64_bootstrap_descriptor_v1 ||
+             !validate_protonmac_wow64_bootstrap_descriptor(
+                 *p__wine_protonmac_wow64_bootstrap_descriptor_v1 ) ||
+-            !pBTCpuProtonMacConfigureWOW64BootstrapDescriptorV1)
++            !pBTCpuProtonMacConfigureWOW64BootstrapDescriptorV1 ||
++            !p__wine_protonmac_wow64_native_ntdll_handle_v1 ||
++            !*p__wine_protonmac_wow64_native_ntdll_handle_v1 ||
++            (uintptr_t)*p__wine_protonmac_wow64_native_ntdll_handle_v1 <
++                PM_SHADOW_IDENTITY_FLOOR_V1 ||
++            !pBTCpuProtonMacCompleteNativeNtdllHandleProofV1)
+             status = STATUS_NOT_SUPPORTED;
+         else
+         {
+@@ -1157,6 +1182,41 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     pBTCpuProcessInit();
+ 
+     module = (HMODULE)(ULONG_PTR)pLdrSystemDllInitBlock->ntdll_handle;
++    if (p__wine_protonmac_shadow_required_v1 && *p__wine_protonmac_shadow_required_v1)
++    {
++        const uint64_t generation = __atomic_load_n(
++            &protonmac_wow64_bootstrap_descriptor->catalog_generation,
++            __ATOMIC_ACQUIRE );
++        const PMWOW64NativeNtdllHandleProofV1 proof =
++        {
++            sizeof(proof),
++            PM_WOW64_NATIVE_NTDLL_HANDLE_PROOF_ABI_VERSION_V1,
++            (uintptr_t)*p__wine_protonmac_wow64_native_ntdll_handle_v1,
++            (uintptr_t)module,
++            generation
++        };
++
++        status = pBTCpuProtonMacCompleteNativeNtdllHandleProofV1( &proof );
++        if (status != STATUS_NOT_SUPPORTED ||
++            proof.struct_size != sizeof(proof) ||
++            proof.abi_version !=
++                PM_WOW64_NATIVE_NTDLL_HANDLE_PROOF_ABI_VERSION_V1 ||
++            proof.native_ntdll_handle !=
++                (uintptr_t)*p__wine_protonmac_wow64_native_ntdll_handle_v1 ||
++            proof.guest_ntdll_handle != (uintptr_t)module ||
++            proof.catalog_generation != generation ||
++            __atomic_load_n(
++                &protonmac_wow64_bootstrap_descriptor->catalog_generation,
++                __ATOMIC_ACQUIRE ) != generation)
++        {
++            if (status == STATUS_SUCCESS) status = STATUS_INVALID_DEVICE_STATE;
++            ERR( "ProtonMac native PE32 ntdll handle proof completion returned %08lx\n",
++                 status );
++            NtTerminateProcess( GetCurrentProcess(), status );
++            return FALSE;
++        }
++        module = (HMODULE)(uintptr_t)proof.native_ntdll_handle;
++    }
+     init_image_mapping( module );
+     GET_PTR( KiRaiseUserExceptionDispatcher );
+     GET_PTR( __wine_syscall_dispatcher );
+-- 
+2.50.1 (Apple Git-155)
+
+

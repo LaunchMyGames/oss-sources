@@ -1,0 +1,156 @@
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index e601333..687be7f 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1,6 +1,14 @@
+ #include <stdatomic.h>
+ #include <pthread.h>
+ #include <stddef.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <math.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ #include <dlfcn.h>
+ #import <Cocoa/Cocoa.h>
+ #import <ColorSync/ColorSync.h>
+@@ -19,6 +27,115 @@ typedef int NTSTATUS;
+ #define STATUS_SUCCESS 0
+ #define STATUS_UNSUCCESSFUL 0xC0000001
+ 
++#define PROTONMAC_DXMT_FRAME_TIMES_ENV "PROTONMAC_DXMT_FRAME_TIMES_PATH"
++#define PROTONMAC_DXMT_FRAME_TIMES_MAX_BYTES (64ull * 1024ull * 1024ull)
++
++enum protonmac_frame_times_state {
++  PROTONMAC_FRAME_TIMES_UNKNOWN,
++  PROTONMAC_FRAME_TIMES_DISABLED,
++  PROTONMAC_FRAME_TIMES_ENABLED,
++  PROTONMAC_FRAME_TIMES_STOPPED,
++};
++
++static pthread_once_t protonmac_frame_times_once = PTHREAD_ONCE_INIT;
++static pthread_mutex_t protonmac_frame_times_lock = PTHREAD_MUTEX_INITIALIZER;
++static atomic_int protonmac_frame_times_state = ATOMIC_VAR_INIT(PROTONMAC_FRAME_TIMES_UNKNOWN);
++static int protonmac_frame_times_fd = -1;
++static uint64_t protonmac_frame_times_bytes;
++static uint64_t protonmac_last_presented_at_ns;
++
++static void
++protonmac_initialize_frame_times(void) {
++  const char *path = getenv(PROTONMAC_DXMT_FRAME_TIMES_ENV);
++  struct stat status;
++
++  if (!path || !path[0]) {
++    atomic_store_explicit(
++        &protonmac_frame_times_state, PROTONMAC_FRAME_TIMES_DISABLED, memory_order_release);
++    return;
++  }
++
++  int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
++  if (fd < 0 || fstat(fd, &status) != 0 || !S_ISREG(status.st_mode) || status.st_size < 0 ||
++      (uint64_t)status.st_size >= PROTONMAC_DXMT_FRAME_TIMES_MAX_BYTES) {
++    if (fd >= 0) close(fd);
++    atomic_store_explicit(
++        &protonmac_frame_times_state, PROTONMAC_FRAME_TIMES_DISABLED, memory_order_release);
++    return;
++  }
++
++  protonmac_frame_times_fd = fd;
++  protonmac_frame_times_bytes = (uint64_t)status.st_size;
++  atomic_store_explicit(
++      &protonmac_frame_times_state, PROTONMAC_FRAME_TIMES_ENABLED, memory_order_release);
++}
++
++static bool
++protonmac_frame_times_enabled(void) {
++  int state = atomic_load_explicit(&protonmac_frame_times_state, memory_order_acquire);
++  if (state == PROTONMAC_FRAME_TIMES_UNKNOWN) {
++    pthread_once(&protonmac_frame_times_once, protonmac_initialize_frame_times);
++    state = atomic_load_explicit(&protonmac_frame_times_state, memory_order_acquire);
++  }
++  return state == PROTONMAC_FRAME_TIMES_ENABLED;
++}
++
++static void
++protonmac_record_presented_time(CFTimeInterval presented_time) {
++  if (!isfinite(presented_time) || presented_time <= 0.0 ||
++      presented_time > (double)UINT64_MAX / 1000000000.0)
++    return;
++
++  uint64_t presented_at_ns = (uint64_t)(presented_time * 1000000000.0 + 0.5);
++  pthread_mutex_lock(&protonmac_frame_times_lock);
++  if (atomic_load_explicit(&protonmac_frame_times_state, memory_order_relaxed) !=
++      PROTONMAC_FRAME_TIMES_ENABLED) {
++    pthread_mutex_unlock(&protonmac_frame_times_lock);
++    return;
++  }
++  if (!protonmac_last_presented_at_ns) {
++    protonmac_last_presented_at_ns = presented_at_ns;
++    pthread_mutex_unlock(&protonmac_frame_times_lock);
++    return;
++  }
++  if (presented_at_ns <= protonmac_last_presented_at_ns) {
++    pthread_mutex_unlock(&protonmac_frame_times_lock);
++    return;
++  }
++
++  char record[128];
++  double frame_time_ms = (double)(presented_at_ns - protonmac_last_presented_at_ns) / 1000000.0;
++  int length = snprintf(
++      record, sizeof(record),
++      "{\"presentedAtNanoseconds\":%" PRIu64 ",\"frameTimeMs\":%.6f}\n",
++      presented_at_ns, frame_time_ms);
++  if (length <= 0 || (size_t)length >= sizeof(record) ||
++      (uint64_t)length > PROTONMAC_DXMT_FRAME_TIMES_MAX_BYTES - protonmac_frame_times_bytes) {
++    atomic_store_explicit(
++        &protonmac_frame_times_state, PROTONMAC_FRAME_TIMES_STOPPED, memory_order_release);
++    pthread_mutex_unlock(&protonmac_frame_times_lock);
++    return;
++  }
++
++  ssize_t written = write(protonmac_frame_times_fd, record, (size_t)length);
++  if (written == (ssize_t)length) {
++    protonmac_frame_times_bytes += (uint64_t)written;
++    protonmac_last_presented_at_ns = presented_at_ns;
++  } else {
++    atomic_store_explicit(
++        &protonmac_frame_times_state, PROTONMAC_FRAME_TIMES_STOPPED, memory_order_release);
++  }
++  pthread_mutex_unlock(&protonmac_frame_times_lock);
++}
++
++static void
++protonmac_instrument_presented_drawable(id<MTLDrawable> drawable) {
++  if (!protonmac_frame_times_enabled()) return;
++  [drawable addPresentedHandler:^(id<MTLDrawable> presented_drawable) {
++    protonmac_record_presented_time([presented_drawable presentedTime]);
++  }];
++}
++
+ void
+ execute_on_main(dispatch_block_t block) {
+   if ([NSThread isMainThread]) {
+@@ -1228,14 +1345,18 @@ _MTLBuffer_didModifyRange(void *obj) {
+ static NTSTATUS
+ _MTLCommandBuffer_presentDrawable(void *obj) {
+   struct unixcall_generic_obj_obj_noret *params = obj;
+-  [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
++  id<MTLDrawable> drawable = (id<MTLDrawable>)params->arg;
++  protonmac_instrument_presented_drawable(drawable);
++  [(id<MTLCommandBuffer>)params->handle presentDrawable:drawable];
+   return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS
+ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
+   struct unixcall_generic_obj_obj_double_noret *params = obj;
+-  [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
++  id<MTLDrawable> drawable = (id<MTLDrawable>)params->arg0;
++  protonmac_instrument_presented_drawable(drawable);
++  [(id<MTLCommandBuffer>)params->handle presentDrawable:drawable
+                                    afterMinimumDuration:params->arg1];
+   return STATUS_SUCCESS;
+ }

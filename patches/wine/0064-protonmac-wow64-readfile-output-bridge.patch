@@ -1,0 +1,933 @@
+diff --git a/include/wine/protonmac_wow64_async_io_v1.h b/include/wine/protonmac_wow64_async_io_v1.h
+--- a/include/wine/protonmac_wow64_async_io_v1.h	2026-08-29 04:18:12
++++ b/include/wine/protonmac_wow64_async_io_v1.h	2026-08-29 05:22:12
+@@ -11,6 +11,7 @@
+ typedef uint32_t PMWOW64AsyncIOOperationV1;
+ #define PM_WOW64_ASYNC_IO_FS_CONTROL_V1 UINT32_C(1)
+ #define PM_WOW64_ASYNC_IO_WRITE_V1      UINT32_C(2)
++#define PM_WOW64_ASYNC_IO_READ_V1       UINT32_C(3)
+ 
+ typedef uint32_t PMWOW64AsyncIOFlagsV1;
+ #define PM_WOW64_ASYNC_IO_HAS_EVENT_V1 (UINT32_C(1) << 0)
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+--- a/dlls/ntdll/unix/unix_private.h	2026-08-29 04:18:12
++++ b/dlls/ntdll/unix/unix_private.h	2026-08-29 05:40:50
+@@ -91,6 +91,14 @@
+ extern NTSTATUS protonmac_wow64_async_io_consume_apc( void * );
+ extern BOOL protonmac_wow64_async_io_complete( client_ptr_t, unsigned int *,
+                                                ULONG_PTR * );
++/* Direct file paths publish the retained WoW64 result before exposing an
++ * event, APC, completion port, or server result. */
++#define PM_WOW64_ASYNC_IO_SIGNAL_EVENT 1u
++#define PM_WOW64_ASYNC_IO_EXPECT_APC   2u
++extern BOOL protonmac_wow64_async_io_complete_direct( client_ptr_t,
++                                                       unsigned int *, ULONG_PTR *, unsigned int );
++extern client_ptr_t protonmac_wow64_async_io_cancel_pin( client_ptr_t, void ** );
++extern void protonmac_wow64_async_io_cancel_unpin( void * );
+ extern NTSTATUS protonmac_wow64_async_io_owner_release( TEB * );
+ 
+ static inline WOW_TEB *get_wow_teb( TEB *teb )
+@@ -463,9 +471,9 @@
+ extern void init_files(void);
+ extern void init_cpu_info(void);
+ extern void init_shared_data_cpuinfo( struct _KUSER_SHARED_DATA *data );
+-extern void file_complete_async( HANDLE handle, unsigned int options, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++extern NTSTATUS file_complete_async( HANDLE handle, unsigned int options, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+                                  IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR information );
+-extern void set_async_direct_result( HANDLE *async_handle, unsigned int options, IO_STATUS_BLOCK *io,
++extern NTSTATUS set_async_direct_result( HANDLE *async_handle, unsigned int options, IO_STATUS_BLOCK *io,
+                                      NTSTATUS status, ULONG_PTR information, BOOL mark_pending );
+ 
+ extern NTSTATUS unixcall_wine_dbg_write( void *args );
+diff --git a/dlls/ntdll/unix/protonmac_async_io.c b/dlls/ntdll/unix/protonmac_async_io.c
+--- a/dlls/ntdll/unix/protonmac_async_io.c	2026-08-29 04:18:12
++++ b/dlls/ntdll/unix/protonmac_async_io.c	2026-08-29 05:37:54
+@@ -15,6 +15,7 @@
+ #include "config.h"
+ 
+ #include <stdint.h>
++#include <assert.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -31,6 +32,7 @@
+ {
+     PM_WOW64_ASYNC_CREATED,
+     PM_WOW64_ASYNC_PENDING,
++    PM_WOW64_ASYNC_PUBLISHING,
+     PM_WOW64_ASYNC_COMPLETE,
+ };
+ 
+@@ -40,6 +42,14 @@
+     pthread_t owner;
+     TEB *owner_teb;
+     enum protonmac_wow64_async_state state;
++    LONG refs;                 /* registry reference plus transient pins */
++    BOOL linked;
++    BOOL native_returned;
++    BOOL published;
++    BOOL apc_expected;
++    BOOL apc_consumed;
++    NTSTATUS completion_status;
++    ULONG_PTR completion_information;
+     PMWOW64AsyncIOOperationV1 operation;
+     PMWOW64AsyncIOFlagsV1 flags;
+     ULONG logical_iosb;
+@@ -61,6 +71,11 @@
+ static unsigned int protonmac_wow64_async_count;
+ static size_t protonmac_wow64_async_bytes;
+ 
++static void protonmac_wow64_async_retire_locked( struct protonmac_wow64_async_request * );
++static void protonmac_wow64_async_get_locked( struct protonmac_wow64_async_request * );
++static BOOL protonmac_wow64_async_put_locked( struct protonmac_wow64_async_request * );
++static void protonmac_wow64_async_destroy( struct protonmac_wow64_async_request * );
++
+ static void *protonmac_wow64_async_input(
+     struct protonmac_wow64_async_request *request )
+ {
+@@ -102,14 +117,96 @@
+     return NULL;
+ }
+ 
++static struct protonmac_wow64_async_request *
++protonmac_wow64_async_find_logical_iosb( client_ptr_t iosb )
++{
++    struct protonmac_wow64_async_request *request;
++    ULONG_PTR value = (ULONG_PTR)wine_server_get_ptr( iosb );
++    ULONG logical;
++
++    /* Only an exact x86 logical token may select a retained request.  A
++     * native high IOSB with colliding low bits remains unmanaged. */
++    if (!value || value > UINT32_MAX || (ULONG_PTR)(ULONG)value != value) return NULL;
++    logical = value;
++
++    LIST_FOR_EACH_ENTRY( request, &protonmac_wow64_async_requests,
++                         struct protonmac_wow64_async_request, entry )
++        if (request->logical_iosb == logical) return request;
++    return NULL;
++}
++
++client_ptr_t protonmac_wow64_async_io_cancel_pin( client_ptr_t iosb, void **cookie )
++{
++    struct protonmac_wow64_async_request *request;
++    client_ptr_t staged = 0;
++
++    if (cookie) *cookie = NULL;
++    if (!iosb || !cookie) return 0; /* NULL target retains NtCancelIoFile semantics */
++    pthread_mutex_lock( &protonmac_wow64_async_mutex );
++    if ((request = protonmac_wow64_async_find_logical_iosb( iosb )) &&
++        request->linked && request->state != PM_WOW64_ASYNC_CREATED)
++    {
++        protonmac_wow64_async_get_locked( request );
++        staged = wine_server_client_ptr( &request->staged_iosb );
++        *cookie = request;
++    }
++    pthread_mutex_unlock( &protonmac_wow64_async_mutex );
++    return staged;
++}
++
++void protonmac_wow64_async_io_cancel_unpin( void *opaque )
++{
++    struct protonmac_wow64_async_request *request = opaque;
++    BOOL destroy = FALSE;
++
++    if (!request) return;
++    pthread_mutex_lock( &protonmac_wow64_async_mutex );
++    protonmac_wow64_async_retire_locked( request );
++    destroy = protonmac_wow64_async_put_locked( request );
++    pthread_mutex_unlock( &protonmac_wow64_async_mutex );
++    if (destroy) protonmac_wow64_async_destroy( request );
++}
++
+ static void protonmac_wow64_async_remove_locked(
+     struct protonmac_wow64_async_request *request )
+ {
++    assert( request->linked );
+     list_remove( &request->entry );
++    request->linked = FALSE;
+     protonmac_wow64_async_count--;
+     protonmac_wow64_async_bytes -= request->allocation_size;
++    assert( request->refs );
++    request->refs--; /* release the registry reference, never a work pin */
+ }
+ 
++static BOOL protonmac_wow64_async_terminal(
++    const struct protonmac_wow64_async_request *request )
++{
++    return request->state == PM_WOW64_ASYNC_COMPLETE && request->native_returned &&
++           (!request->apc_expected || request->apc_consumed);
++}
++
++static void protonmac_wow64_async_retire_locked(
++    struct protonmac_wow64_async_request *request )
++{
++    if (protonmac_wow64_async_terminal( request ) && request->linked)
++        protonmac_wow64_async_remove_locked( request );
++}
++
++static void protonmac_wow64_async_get_locked(
++    struct protonmac_wow64_async_request *request )
++{
++    assert( request->refs );
++    request->refs++;
++}
++
++static BOOL protonmac_wow64_async_put_locked(
++    struct protonmac_wow64_async_request *request )
++{
++    assert( request->refs );
++    return !--request->refs;
++}
++
+ static void protonmac_wow64_async_destroy(
+     struct protonmac_wow64_async_request *request )
+ {
+@@ -170,9 +267,11 @@
+     if (params->guest_apc) expected_flags |= PM_WOW64_ASYNC_IO_HAS_APC_V1;
+     if (params->flags != expected_flags ||
+         (params->operation != PM_WOW64_ASYNC_IO_FS_CONTROL_V1 &&
+-         params->operation != PM_WOW64_ASYNC_IO_WRITE_V1) ||
++         params->operation != PM_WOW64_ASYNC_IO_WRITE_V1 &&
++         params->operation != PM_WOW64_ASYNC_IO_READ_V1) ||
+         (params->operation == PM_WOW64_ASYNC_IO_WRITE_V1 &&
+          (params->logical_output || params->output_size)) ||
++        (params->operation == PM_WOW64_ASYNC_IO_READ_V1 && params->input_size) ||
+         params->input_size > PM_WOW64_ASYNC_IO_MAX_BUFFER_V1 ||
+         params->output_size > PM_WOW64_ASYNC_IO_MAX_BUFFER_V1 ||
+         params->input_size > PM_WOW64_ASYNC_IO_MAX_BUFFER_V1 -
+@@ -217,6 +316,7 @@
+     request->owner = pthread_self();
+     request->owner_teb = NtCurrentTeb();
+     request->state = PM_WOW64_ASYNC_CREATED;
++    request->refs = 1;
+     request->operation = params->operation;
+     request->flags = params->flags;
+     request->logical_iosb = params->logical_iosb;
+@@ -242,7 +342,21 @@
+         protonmac_wow64_async_destroy( request );
+         return STATUS_INSUFFICIENT_RESOURCES;
+     }
++    /* A logical IOSB is a cancellation identity, not merely an output. */
++    {
++        struct protonmac_wow64_async_request *other;
++        LIST_FOR_EACH_ENTRY( other, &protonmac_wow64_async_requests,
++                             struct protonmac_wow64_async_request, entry )
++            if (other->logical_iosb == request->logical_iosb)
++            {
++                pthread_mutex_unlock( &protonmac_wow64_async_mutex );
++                protonmac_wow64_async_restore_event( request );
++                protonmac_wow64_async_destroy( request );
++                return STATUS_INVALID_PARAMETER;
++            }
++    }
+     list_add_tail( &protonmac_wow64_async_requests, &request->entry );
++    request->linked = TRUE;
+     protonmac_wow64_async_count++;
+     protonmac_wow64_async_bytes += allocation_size;
+     pthread_mutex_unlock( &protonmac_wow64_async_mutex );
+@@ -260,7 +374,7 @@
+     struct protonmac_wow64_async_request *request;
+     ULONG_PTR information;
+     NTSTATUS completion_status, ret = STATUS_SUCCESS;
+-    BOOL destroy = FALSE, publish = FALSE, restore_event = FALSE;
++    BOOL destroy = FALSE, publish = FALSE, restore_event = FALSE, expect_apc = FALSE;
+     BOOL signal_event = FALSE;
+     unsigned int i;
+ 
+@@ -291,8 +405,11 @@
+     switch (params->disposition)
+     {
+     case PM_WOW64_ASYNC_IO_FINISH_ABORT_V1:
+-        protonmac_wow64_async_remove_locked( request );
+-        destroy = TRUE;
++        request->native_returned = TRUE;
++        request->apc_consumed = TRUE;
++        request->state = PM_WOW64_ASYNC_COMPLETE;
++        protonmac_wow64_async_retire_locked( request );
++        destroy = !request->refs;
+         restore_event = TRUE;
+         break;
+     case PM_WOW64_ASYNC_IO_FINISH_PENDING_V1:
+@@ -306,22 +423,32 @@
+         request->state = PM_WOW64_ASYNC_PENDING;
+         break;
+     case PM_WOW64_ASYNC_IO_FINISH_COMPLETE_V1:
++        if (request->state == PM_WOW64_ASYNC_COMPLETE)
++        {
++            if (!request->published || request->completion_status != params->completion_status ||
++                request->completion_information != params->information)
++            {
++                pthread_mutex_unlock( &protonmac_wow64_async_mutex );
++                return STATUS_INVALID_DEVICE_STATE;
++            }
++            request->native_returned = TRUE;
++            protonmac_wow64_async_retire_locked( request );
++            destroy = !request->refs;
++            break;
++        }
+         if (request->state != PM_WOW64_ASYNC_PENDING)
+         {
+             pthread_mutex_unlock( &protonmac_wow64_async_mutex );
+             return STATUS_INVALID_DEVICE_STATE;
+         }
+-        request->state = PM_WOW64_ASYNC_COMPLETE;
++        protonmac_wow64_async_get_locked( request );
++        request->state = PM_WOW64_ASYNC_PUBLISHING;
+         completion_status = params->completion_status;
+         information = params->information;
+         publish = TRUE;
+         signal_event = !NT_ERROR( completion_status );
+-        if (!(request->flags & PM_WOW64_ASYNC_IO_HAS_APC_V1) ||
+-            NT_ERROR( completion_status ))
+-        {
+-            protonmac_wow64_async_remove_locked( request );
+-            destroy = TRUE;
+-        }
++        expect_apc = !!(request->flags & PM_WOW64_ASYNC_IO_HAS_APC_V1) &&
++                     !NT_ERROR( completion_status );
+         break;
+     case PM_WOW64_ASYNC_IO_FINISH_RETURNED_V1:
+         if (params->information ||
+@@ -332,25 +459,31 @@
+             return params->information ? STATUS_INVALID_PARAMETER :
+                    STATUS_INVALID_DEVICE_STATE;
+         }
+-        if (request->state == PM_WOW64_ASYNC_COMPLETE) break;
++        request->native_returned = TRUE;
++        if (request->state == PM_WOW64_ASYNC_COMPLETE)
++        {
++            protonmac_wow64_async_retire_locked( request );
++            destroy = !request->refs;
++            break;
++        }
+         if (request->staged_iosb.Status != STATUS_PENDING)
+         {
+-            request->state = PM_WOW64_ASYNC_COMPLETE;
++            protonmac_wow64_async_get_locked( request );
++            request->state = PM_WOW64_ASYNC_PUBLISHING;
+             completion_status = request->staged_iosb.Status;
+             information = request->staged_iosb.Information;
+             publish = TRUE;
+             signal_event = !NT_ERROR( completion_status );
+-            if (!(request->flags & PM_WOW64_ASYNC_IO_HAS_APC_V1) ||
+-                NT_ERROR( completion_status ))
+-            {
+-                protonmac_wow64_async_remove_locked( request );
+-                destroy = TRUE;
+-            }
++            expect_apc = !!(request->flags & PM_WOW64_ASYNC_IO_HAS_APC_V1) &&
++                         !NT_ERROR( completion_status );
+         }
+         else if (params->completion_status != STATUS_PENDING)
+         {
+-            protonmac_wow64_async_remove_locked( request );
+-            destroy = TRUE;
++            request->state = PM_WOW64_ASYNC_COMPLETE;
++            request->native_returned = TRUE;
++            request->apc_consumed = TRUE;
++            protonmac_wow64_async_retire_locked( request );
++            destroy = !request->refs;
+         }
+         break;
+     default:
+@@ -360,8 +493,25 @@
+     pthread_mutex_unlock( &protonmac_wow64_async_mutex );
+ 
+     if (publish)
++    {
+         ret = protonmac_wow64_async_publish( request, &completion_status,
+-                                             &information, signal_event );
++                                             &information, FALSE );
++        pthread_mutex_lock( &protonmac_wow64_async_mutex );
++        request->completion_status = completion_status;
++        request->completion_information = information;
++        request->published = TRUE;
++        request->native_returned = TRUE;
++        /* Publication may convert a native success to ACCESS_VIOLATION.  It
++         * must not retract an APC that the native path already promised. */
++        request->apc_expected = expect_apc;
++        request->state = PM_WOW64_ASYNC_COMPLETE;
++        protonmac_wow64_async_retire_locked( request );
++        pthread_mutex_unlock( &protonmac_wow64_async_mutex );
++        if (signal_event && request->event) NtSetEvent( request->event, NULL );
++        pthread_mutex_lock( &protonmac_wow64_async_mutex );
++        destroy = protonmac_wow64_async_put_locked( request );
++        pthread_mutex_unlock( &protonmac_wow64_async_mutex );
++    }
+     else if (restore_event) protonmac_wow64_async_restore_event( request );
+     if (destroy) protonmac_wow64_async_destroy( request );
+     return ret;
+@@ -385,8 +535,8 @@
+     request = protonmac_wow64_async_find_request(
+         (void *)(uintptr_t)params->request );
+     if (!request || !protonmac_wow64_async_owner( request ) ||
+-        request->state != PM_WOW64_ASYNC_COMPLETE ||
+-        !(request->flags & PM_WOW64_ASYNC_IO_HAS_APC_V1))
++        request->state != PM_WOW64_ASYNC_COMPLETE || !request->apc_expected ||
++        request->apc_consumed)
+     {
+         pthread_mutex_unlock( &protonmac_wow64_async_mutex );
+         return STATUS_INVALID_DEVICE_STATE;
+@@ -394,10 +544,21 @@
+     params->guest_apc = request->guest_apc;
+     params->guest_apc_context = request->guest_apc_context;
+     params->logical_iosb = request->logical_iosb;
+-    protonmac_wow64_async_remove_locked( request );
++    protonmac_wow64_async_get_locked( request );
++    request->apc_consumed = TRUE;
++    protonmac_wow64_async_retire_locked( request );
++    /* This request can be unlinked before Nt* returns; the APC work pin
++     * makes its fields safe until the PE wrapper has copied them. */
+     pthread_mutex_unlock( &protonmac_wow64_async_mutex );
+ 
+-    protonmac_wow64_async_destroy( request );
++    pthread_mutex_lock( &protonmac_wow64_async_mutex );
++    if (protonmac_wow64_async_put_locked( request ))
++    {
++        pthread_mutex_unlock( &protonmac_wow64_async_mutex );
++        protonmac_wow64_async_destroy( request );
++        return STATUS_SUCCESS;
++    }
++    pthread_mutex_unlock( &protonmac_wow64_async_mutex );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -405,29 +566,58 @@
+                                         unsigned int *status,
+                                         ULONG_PTR *information )
+ {
++    return protonmac_wow64_async_io_complete_direct( iosb, status, information,
++                                                       PM_WOW64_ASYNC_IO_SIGNAL_EVENT |
++                                                       PM_WOW64_ASYNC_IO_EXPECT_APC );
++}
++
++BOOL protonmac_wow64_async_io_complete_direct( client_ptr_t iosb,
++                                               unsigned int *status,
++                                               ULONG_PTR *information,
++                                               unsigned int flags )
++{
+     struct protonmac_wow64_async_request *request;
+     NTSTATUS completion_status;
+-    BOOL destroy;
++    BOOL destroy, signal_event;
+ 
+     if (!iosb || !status || !information) return FALSE;
+ 
+     pthread_mutex_lock( &protonmac_wow64_async_mutex );
+     request = protonmac_wow64_async_find_iosb( wine_server_get_ptr( iosb ) );
+-    if (!request || !protonmac_wow64_async_owner( request ) ||
+-        request->state != PM_WOW64_ASYNC_PENDING)
++    if (!request) { pthread_mutex_unlock( &protonmac_wow64_async_mutex ); return FALSE; }
++    if (!protonmac_wow64_async_owner( request ) || request->state != PM_WOW64_ASYNC_PENDING)
+     {
+         pthread_mutex_unlock( &protonmac_wow64_async_mutex );
+-        return FALSE;
++        ERR( "invalid managed WoW64 direct completion\n" );
++        NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_DEVICE_STATE );
++        abort();
+     }
+-    request->state = PM_WOW64_ASYNC_COMPLETE;
+-    destroy = !(request->flags & PM_WOW64_ASYNC_IO_HAS_APC_V1);
+-    if (destroy) protonmac_wow64_async_remove_locked( request );
++    protonmac_wow64_async_get_locked( request );
++    request->state = PM_WOW64_ASYNC_PUBLISHING;
+     pthread_mutex_unlock( &protonmac_wow64_async_mutex );
+ 
+     completion_status = *status;
+-    protonmac_wow64_async_publish( request, &completion_status, information,
+-                                   TRUE );
++    protonmac_wow64_async_publish( request, &completion_status, information, FALSE );
++
++    pthread_mutex_lock( &protonmac_wow64_async_mutex );
++    request->completion_status = completion_status;
++    request->completion_information = *information;
++    request->published = TRUE;
++    request->apc_expected = !!(flags & PM_WOW64_ASYNC_IO_EXPECT_APC) &&
++                            !!(request->flags & PM_WOW64_ASYNC_IO_HAS_APC_V1);
++    request->state = PM_WOW64_ASYNC_COMPLETE;
++    signal_event = !!(flags & PM_WOW64_ASYNC_IO_SIGNAL_EVENT);
++    protonmac_wow64_async_retire_locked( request );
++    pthread_mutex_unlock( &protonmac_wow64_async_mutex );
++
++    /* The completion state is now coherent before any observer wakes. */
++    if (signal_event && request->event) NtSetEvent( request->event, NULL );
+     *status = completion_status;
++    /* Drop the sole completion work ref only after every duplicate-event
++     * observer can see COMPLETE.  Do not touch request after this put. */
++    pthread_mutex_lock( &protonmac_wow64_async_mutex );
++    destroy = protonmac_wow64_async_put_locked( request );
++    pthread_mutex_unlock( &protonmac_wow64_async_mutex );
+     if (destroy) protonmac_wow64_async_destroy( request );
+     return TRUE;
+ }
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+--- a/dlls/ntdll/unix/file.c	2026-08-29 04:15:47
++++ b/dlls/ntdll/unix/file.c	2026-08-29 05:40:50
+@@ -5979,14 +5979,24 @@
+ }
+ 
+ /* notify direct completion of async and close the wait handle if it is no longer needed */
+-void set_async_direct_result( HANDLE *async_handle, unsigned int options, IO_STATUS_BLOCK *io,
++NTSTATUS set_async_direct_result( HANDLE *async_handle, unsigned int options, IO_STATUS_BLOCK *io,
+                               NTSTATUS status, ULONG_PTR information, BOOL mark_pending )
+ {
+     unsigned int ret;
++    client_ptr_t iosb_ptr = iosb_client_ptr( io );
++    NTSTATUS native_status = status;
++    BOOL managed = FALSE;
+ 
+     /* if we got STATUS_ALERTED, we must have a valid async handle */
+     assert( *async_handle );
+ 
++    if (native_status != STATUS_PENDING && (!NT_ERROR(native_status) || mark_pending))
++        managed = protonmac_wow64_async_io_complete_direct( iosb_ptr, (unsigned int *)&status, &information,
++                                                             PM_WOW64_ASYNC_IO_SIGNAL_EVENT |
++                                                             PM_WOW64_ASYNC_IO_EXPECT_APC );
++    /* Publication can convert a successful native result to an IOSB failure.
++     * Keep the server's promised completion notification alive in that case. */
++    if (managed && !NT_ERROR(native_status) && NT_ERROR(status)) mark_pending = TRUE;
+     if (!NT_ERROR(status) && status != STATUS_PENDING)
+         set_sync_iosb( io, status, information, options );
+ 
+@@ -6004,20 +6014,25 @@
+ 
+     if (ret != STATUS_SUCCESS)
+         ERR( "cannot report I/O result back to server: %#x\n", ret );
++    return status;
+ }
+ 
+ /* complete async file I/O, signaling completion in all ways necessary */
+-void file_complete_async( HANDLE handle, unsigned int options, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++NTSTATUS file_complete_async( HANDLE handle, unsigned int options, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+                           IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR information )
+ {
+     ULONG_PTR iosb_ptr = iosb_client_ptr(io);
+ 
++    protonmac_wow64_async_io_complete_direct( iosb_ptr, (unsigned int *)&status, &information,
++                                               PM_WOW64_ASYNC_IO_SIGNAL_EVENT |
++                                               (apc ? PM_WOW64_ASYNC_IO_EXPECT_APC : 0) );
+     set_sync_iosb( io, status, information, options );
+     if (event) NtSetEvent( event, NULL );
+     if (apc)
+         NtQueueApcThread( GetCurrentThread(), (PNTAPCFUNC)apc, (ULONG_PTR)apc_user, iosb_ptr, 0 );
+     else if (apc_user && !(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)))
+         add_completion( handle, (ULONG_PTR)apc_user, status, information, FALSE );
++    return status;
+ }
+ 
+ 
+@@ -6218,20 +6233,31 @@
+     if (needs_close) close( unix_handle );
+     if (status == STATUS_SUCCESS || (status == STATUS_END_OF_FILE && (!async_read || type == FD_TYPE_FILE)))
+     {
++        ULONG_PTR protonmac_information = total;
++        BOOL protonmac_apc_queued = apc && (!status || async_read);
++        BOOL protonmac_force_pending = async_read && type == FD_TYPE_FILE &&
++                                      (status == STATUS_SUCCESS || status == STATUS_END_OF_FILE);
++
++        /* iosb_ptr was captured before set_sync_iosb overwrites io->Pointer.
++         * The bridge publishes before event/APC/IOCP observers become visible. */
++        protonmac_wow64_async_io_complete_direct(
++            iosb_ptr, &status, &protonmac_information,
++            PM_WOW64_ASYNC_IO_SIGNAL_EVENT |
++            (protonmac_apc_queued ? PM_WOW64_ASYNC_IO_EXPECT_APC : 0) );
++        total = protonmac_information;
+         set_sync_iosb( io, status, total, options );
+         TRACE("= SUCCESS (%u)\n", total);
+         if (event) NtSetEvent( event, NULL );
+-        if (apc && (!status || async_read)) NtQueueApcThread( GetCurrentThread(), (PNTAPCFUNC)apc,
++        if (protonmac_apc_queued) NtQueueApcThread( GetCurrentThread(), (PNTAPCFUNC)apc,
+                                                               (ULONG_PTR)apc_user, iosb_ptr, 0 );
++        ret_status = protonmac_force_pending ? STATUS_PENDING : status;
+     }
+     else
+     {
+         TRACE("= 0x%08x\n", status);
+         if (status != STATUS_PENDING && event) NtResetEvent( event, NULL );
++        ret_status = status;
+     }
+-
+-    ret_status = async_read && type == FD_TYPE_FILE && (status == STATUS_SUCCESS || status == STATUS_END_OF_FILE)
+-            ? STATUS_PENDING : status;
+ 
+     if (send_completion && async_read)
+         add_completion( handle, cvalue, status, total, ret_status == STATUS_PENDING );
+@@ -6523,18 +6549,26 @@
+ 
+     if (status == STATUS_SUCCESS)
+     {
++        ULONG_PTR protonmac_information = total;
++        BOOL protonmac_apc_queued = apc != NULL;
++        BOOL protonmac_force_pending = async_write && type == FD_TYPE_FILE;
++        protonmac_wow64_async_io_complete_direct(
++            iosb_ptr, &status, &protonmac_information,
++            PM_WOW64_ASYNC_IO_SIGNAL_EVENT |
++            (protonmac_apc_queued ? PM_WOW64_ASYNC_IO_EXPECT_APC : 0) );
++        total = protonmac_information;
+         set_sync_iosb( io, status, total, options );
+         TRACE("= SUCCESS (%u)\n", total);
+         if (event) NtSetEvent( event, NULL );
+-        if (apc) NtQueueApcThread( GetCurrentThread(), (PNTAPCFUNC)apc, (ULONG_PTR)apc_user, iosb_ptr, 0 );
++        if (protonmac_apc_queued) NtQueueApcThread( GetCurrentThread(), (PNTAPCFUNC)apc, (ULONG_PTR)apc_user, iosb_ptr, 0 );
++        ret_status = protonmac_force_pending ? STATUS_PENDING : status;
+     }
+     else
+     {
+         TRACE("= 0x%08x\n", status);
+         if (status != STATUS_PENDING && event) NtResetEvent( event, NULL );
++        ret_status = status;
+     }
+-
+-    ret_status = async_write && type == FD_TYPE_FILE && status == STATUS_SUCCESS ? STATUS_PENDING : status;
+     if (send_completion && async_write)
+         add_completion( handle, cvalue, status, total, ret_status == STATUS_PENDING );
+     return ret_status;
+@@ -6607,7 +6641,7 @@
+     if (needs_close) close( unix_handle );
+     if (status == STATUS_SUCCESS)
+     {
+-        file_complete_async( file, options, event, apc, apc_user, io, status, total );
++        status = file_complete_async( file, options, event, apc, apc_user, io, status, total );
+         TRACE("= SUCCESS (%u)\n", total);
+     }
+     else
+@@ -6804,7 +6838,7 @@
+     }
+ 
+     if (!NT_ERROR(status) && status != STATUS_PENDING)
+-        file_complete_async( handle, options, event, apc, apc_context, io, status, size );
++        status = file_complete_async( handle, options, event, apc, apc_context, io, status, size );
+     return status;
+ }
+ 
+@@ -6930,9 +6964,15 @@
+  */
+ NTSTATUS WINAPI NtCancelIoFileEx( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_BLOCK *io_status )
+ {
+-    TRACE( "%p %p %p\n", handle, io, io_status );
++    client_ptr_t staged;
++    void *cookie;
++    NTSTATUS status;
+ 
+-    return cancel_io( handle, io, io_status, FALSE );
++    TRACE( "%p %p %p\n", handle, io, io_status );
++    staged = protonmac_wow64_async_io_cancel_pin( wine_server_client_ptr( io ), &cookie );
++    status = cancel_io( handle, staged ? wine_server_get_ptr( staged ) : io, io_status, FALSE );
++    protonmac_wow64_async_io_cancel_unpin( cookie );
++    return status;
+ }
+ 
+ 
+@@ -6942,17 +6982,21 @@
+ NTSTATUS WINAPI NtCancelSynchronousIoFile( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_BLOCK *io_status )
+ {
+     unsigned int status;
++    client_ptr_t staged;
++    void *cookie;
+ 
+     TRACE( "(%p %p %p)\n", handle, io, io_status );
+ 
++    staged = protonmac_wow64_async_io_cancel_pin( wine_server_client_ptr( io ), &cookie );
+     SERVER_START_REQ( cancel_sync )
+     {
+         req->handle = wine_server_obj_handle( handle );
+-        req->iosb   = wine_server_client_ptr( io );
++        req->iosb   = staged ? staged : wine_server_client_ptr( io );
+         status = wine_server_call( req );
+     }
+     SERVER_END_REQ;
+ 
++    protonmac_wow64_async_io_cancel_unpin( cookie );
+     io_status->Status = status;
+     io_status->Information = 0;
+     return status;
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+--- a/dlls/ntdll/unix/socket.c	2026-08-29 04:15:47
++++ b/dlls/ntdll/unix/socket.c	2026-08-29 05:41:12
+@@ -950,7 +950,7 @@
+         status = try_recv( fd, async, &information );
+         if (status == STATUS_DEVICE_NOT_READY && (force_async || !nonblocking))
+             status = STATUS_PENDING;
+-        set_async_direct_result( &wait_handle, options, io, status, information, FALSE );
++        status = set_async_direct_result( &wait_handle, options, io, status, information, FALSE );
+     }
+ 
+     if (status != STATUS_PENDING)
+@@ -1272,7 +1272,7 @@
+             }
+         }
+ 
+-        set_async_direct_result( &wait_handle, options, io, status, async->sent_len, FALSE );
++        status = set_async_direct_result( &wait_handle, options, io, status, async->sent_len, FALSE );
+     }
+ 
+     if (status != STATUS_PENDING)
+@@ -1533,7 +1533,7 @@
+             status = STATUS_PENDING;
+ 
+         information = async->head_cursor + async->file_cursor + async->tail_cursor;
+-        set_async_direct_result( &wait_handle, options, io, status, information, TRUE );
++        status = set_async_direct_result( &wait_handle, options, io, status, information, TRUE );
+     }
+ 
+     if (status != STATUS_PENDING)
+@@ -1686,7 +1686,7 @@
+             }
+             SERVER_END_REQ;
+ 
+-            file_complete_async( handle, options, event, apc, apc_user, io, status, 0 );
++            status = file_complete_async( handle, options, event, apc, apc_user, io, status, 0 );
+             return status;
+         }
+ 
+@@ -1841,7 +1841,7 @@
+                 return STATUS_INVALID_DEVICE_REQUEST;
+ 
+             status = *(NTSTATUS *)in_buffer;
+-            file_complete_async( handle, options, event, apc, apc_user, io, status, 0 );
++            status = file_complete_async( handle, options, event, apc, apc_user, io, status, 0 );
+             return status;
+         }
+ 
+@@ -1867,7 +1867,7 @@
+                 {
+                     *(int *)out_buffer = 0;
+                     if (needs_close) close( fd );
+-                    file_complete_async( handle, options, event, apc, apc_user, io, STATUS_SUCCESS, 0 );
++                    status = file_complete_async( handle, options, event, apc, apc_user, io, STATUS_SUCCESS, 0 );
+                     return STATUS_SUCCESS;
+                 }
+             }
+@@ -1880,7 +1880,7 @@
+             }
+             *(int *)out_buffer = value;
+             if (needs_close) close( fd );
+-            file_complete_async( handle, options, event, apc, apc_user, io, STATUS_SUCCESS, 0 );
++            status = file_complete_async( handle, options, event, apc, apc_user, io, STATUS_SUCCESS, 0 );
+             return STATUS_SUCCESS;
+         }
+ 
+@@ -1920,7 +1920,7 @@
+                 *(int *)out_buffer = !value;
+             }
+             if (needs_close) close( fd );
+-            file_complete_async( handle, options, event, apc, apc_user, io, STATUS_SUCCESS, 0 );
++            status = file_complete_async( handle, options, event, apc, apc_user, io, STATUS_SUCCESS, 0 );
+             return STATUS_SUCCESS;
+         }
+ 
+@@ -1950,7 +1950,7 @@
+             if (out_size < ret_size)
+             {
+                 freeifaddrs( ifaddrs );
+-                file_complete_async( handle, options, event, apc, apc_user, io, STATUS_BUFFER_TOO_SMALL, 0 );
++                status = file_complete_async( handle, options, event, apc, apc_user, io, STATUS_BUFFER_TOO_SMALL, 0 );
+                 return STATUS_PENDING;
+             }
+ 
+@@ -2000,7 +2000,7 @@
+             }
+ 
+             freeifaddrs( ifaddrs );
+-            file_complete_async( handle, options, event, apc, apc_user, io, STATUS_SUCCESS, ret_size );
++            status = file_complete_async( handle, options, event, apc, apc_user, io, STATUS_SUCCESS, ret_size );
+             return STATUS_PENDING;
+ #else
+             FIXME( "Interface list queries are currently not supported on this platform.\n" );
+@@ -2055,7 +2055,7 @@
+             }
+ 
+             if (needs_close) close( fd );
+-            file_complete_async( handle, options, event, apc, apc_user, io, STATUS_SUCCESS, 0 );
++            status = file_complete_async( handle, options, event, apc, apc_user, io, STATUS_SUCCESS, 0 );
+             return STATUS_SUCCESS;
+         }
+ 
+diff --git a/dlls/ntdll/unix/serial.c b/dlls/ntdll/unix/serial.c
+--- a/dlls/ntdll/unix/serial.c	2026-08-29 04:15:47
++++ b/dlls/ntdll/unix/serial.c	2026-08-29 05:41:12
+@@ -1203,12 +1203,12 @@
+         {
+             status = STATUS_SUCCESS;
+             *out_buffer = events;
+-            set_async_direct_result( &wait_handle, options, io, STATUS_SUCCESS, sizeof(events), FALSE );
++            status = set_async_direct_result( &wait_handle, options, io, STATUS_SUCCESS, sizeof(events), FALSE );
+         }
+         else
+         {
+             status = STATUS_PENDING;
+-            set_async_direct_result( &wait_handle, options, io, STATUS_PENDING, 0, TRUE );
++            status = set_async_direct_result( &wait_handle, options, io, STATUS_PENDING, 0, TRUE );
+         }
+     }
+ 
+@@ -1456,7 +1456,7 @@
+     if (needs_close) close( fd );
+ 
+     if (!NT_ERROR(status))
+-        file_complete_async( device, options, event, apc, apc_user, io, status, sz );
++        status = file_complete_async( device, options, event, apc, apc_user, io, status, sz );
+     return status;
+ }
+ 
+diff --git a/dlls/ntdll/unix/cdrom.c b/dlls/ntdll/unix/cdrom.c
+--- a/dlls/ntdll/unix/cdrom.c	2026-08-29 04:15:47
++++ b/dlls/ntdll/unix/cdrom.c	2026-08-29 05:41:12
+@@ -3245,6 +3245,6 @@
+     }
+     if (needs_close) close( fd );
+     if (!NT_ERROR(status))
+-        file_complete_async( device, options, event, apc, apc_user, io, status, sz );
++        status = file_complete_async( device, options, event, apc, apc_user, io, status, sz );
+     return status;
+ }
+diff --git a/dlls/ntdll/unix/tape.c b/dlls/ntdll/unix/tape.c
+--- a/dlls/ntdll/unix/tape.c	2026-08-29 04:15:47
++++ b/dlls/ntdll/unix/tape.c	2026-08-29 05:41:12
+@@ -580,6 +580,6 @@
+     if (needs_close) close( fd );
+ 
+     if (!NT_ERROR(status))
+-        file_complete_async( device, options, event, apc, apc_user, io, status, sz );
++        status = file_complete_async( device, options, event, apc, apc_user, io, status, sz );
+     return status;
+ }
+diff --git a/dlls/wow64/async_io.c b/dlls/wow64/async_io.c
+--- a/dlls/wow64/async_io.c	2026-08-29 04:18:12
++++ b/dlls/wow64/async_io.c	2026-08-29 05:24:37
+@@ -283,4 +283,62 @@
+         &io, native_buffer, length, offset_ptr, key_ptr );
+     return protonmac_wow64_async_finish_request(
+         params.request, status, &io, staged_iosb );
++}
++
++NTSTATUS protonmac_wow64_async_read(
++    HANDLE handle, HANDLE event, ULONG apc, ULONG apc_context,
++    IO_STATUS_BLOCK32 *logical_iosb, void *logical_buffer, ULONG length,
++    const LARGE_INTEGER *logical_offset, const ULONG *logical_key )
++{
++    PMWOW64AsyncIOCreateV1 params = { sizeof(params), PM_WOW64_ASYNC_IO_ABI_VERSION_V1,
++                                      PM_WOW64_ASYNC_IO_READ_V1 };
++    IO_STATUS_BLOCK32 *staged_iosb;
++    IO_STATUS_BLOCK io;
++    LARGE_INTEGER offset, *offset_ptr = NULL;
++    ULONG key, *key_ptr = NULL;
++    void *native_buffer = NULL;
++    NTSTATUS status;
++
++    if (!logical_iosb || (length && !logical_buffer)) return STATUS_ACCESS_VIOLATION;
++    if (!protonmac_wow64_guest_ptr( logical_iosb, sizeof(*logical_iosb),
++                                    PROTONMAC_WOW64_GUEST_ACCESS_WRITE ) ||
++        (length && !protonmac_wow64_guest_ptr( logical_buffer, length,
++                                               PROTONMAC_WOW64_GUEST_ACCESS_WRITE )))
++        return STATUS_ACCESS_VIOLATION;
++    if (logical_offset)
++    {
++        const LARGE_INTEGER *translated = protonmac_wow64_guest_ptr(
++            logical_offset, sizeof(*logical_offset), PROTONMAC_WOW64_GUEST_ACCESS_READ );
++        if (!translated) return STATUS_ACCESS_VIOLATION;
++        offset = *translated;
++        offset_ptr = &offset;
++    }
++    if (logical_key)
++    {
++        const ULONG *translated = protonmac_wow64_guest_ptr(
++            logical_key, sizeof(*logical_key), PROTONMAC_WOW64_GUEST_ACCESS_READ );
++        if (!translated) return STATUS_ACCESS_VIOLATION;
++        key = *translated;
++        key_ptr = &key;
++    }
++    if ((status = protonmac_wow64_async_resolve())) return status;
++    params.flags = (event ? PM_WOW64_ASYNC_IO_HAS_EVENT_V1 : 0) |
++                   (apc ? PM_WOW64_ASYNC_IO_HAS_APC_V1 : 0);
++    params.logical_iosb = PtrToUlong( logical_iosb );
++    /* A zero-byte read has no native destination, even when x86 supplies one. */
++    params.logical_output = length ? PtrToUlong( logical_buffer ) : 0;
++    params.output_size = length;
++    params.guest_apc = apc;
++    params.guest_apc_context = apc_context;
++    params.event = (ULONG_PTR)event;
++    if ((status = protonmac_async_create( &params ))) return status;
++    staged_iosb = (IO_STATUS_BLOCK32 *)(ULONG_PTR)params.staged_iosb;
++    if (length) native_buffer = (void *)(ULONG_PTR)params.staged_output;
++    if ((status = protonmac_wow64_async_mark_pending( params.request ))) return status;
++    io.Pointer = staged_iosb;
++    status = NtReadFile( handle, NULL,
++                         apc ? (PIO_APC_ROUTINE)(void *)protonmac_wow64_async_apc : NULL,
++                         apc ? (void *)(ULONG_PTR)params.request : ULongToPtr( apc_context ),
++                         &io, native_buffer, length, offset_ptr, key_ptr );
++    return protonmac_wow64_async_finish_request( params.request, status, &io, staged_iosb );
+ }
+diff --git a/dlls/wow64/file.c b/dlls/wow64/file.c
+--- a/dlls/wow64/file.c	2026-08-29 04:18:12
++++ b/dlls/wow64/file.c	2026-08-29 05:24:58
+@@ -203,8 +203,13 @@
+     IO_STATUS_BLOCK io;
+     NTSTATUS status;
+ 
+-    status = NtCancelIoFile( handle, iosb_32to64( &io, io32 ));
+-    put_iosb( io32, &io );
++    IO_STATUS_BLOCK32 *native_io32 = io32;
++    if (protonmac_shadow_required &&
++        !(native_io32 = protonmac_wow64_guest_ptr( io32, sizeof(*io32),
++                                                    PROTONMAC_WOW64_GUEST_ACCESS_WRITE )))
++        return STATUS_ACCESS_VIOLATION;
++    status = NtCancelIoFile( handle, iosb_32to64( &io, native_io32 ));
++    put_iosb( native_io32, &io );
+     return status;
+ }
+ 
+@@ -221,8 +226,13 @@
+     IO_STATUS_BLOCK io;
+     NTSTATUS status;
+ 
+-    status = NtCancelIoFileEx( handle, (IO_STATUS_BLOCK *)io_ptr, iosb_32to64( &io, io32 ));
+-    put_iosb( io32, &io );
++    IO_STATUS_BLOCK32 *native_io32 = io32;
++    if (protonmac_shadow_required &&
++        !(native_io32 = protonmac_wow64_guest_ptr( io32, sizeof(*io32),
++                                                    PROTONMAC_WOW64_GUEST_ACCESS_WRITE )))
++        return STATUS_ACCESS_VIOLATION;
++    status = NtCancelIoFileEx( handle, (IO_STATUS_BLOCK *)io_ptr, iosb_32to64( &io, native_io32 ));
++    put_iosb( native_io32, &io );
+     return status;
+ }
+ 
+@@ -239,8 +249,13 @@
+     IO_STATUS_BLOCK io;
+     NTSTATUS status;
+ 
+-    status = NtCancelSynchronousIoFile( handle, (IO_STATUS_BLOCK *)io_ptr, iosb_32to64( &io, io32 ));
+-    put_iosb( io32, &io );
++    IO_STATUS_BLOCK32 *native_io32 = io32;
++    if (protonmac_shadow_required &&
++        !(native_io32 = protonmac_wow64_guest_ptr( io32, sizeof(*io32),
++                                                    PROTONMAC_WOW64_GUEST_ACCESS_WRITE )))
++        return STATUS_ACCESS_VIOLATION;
++    status = NtCancelSynchronousIoFile( handle, (IO_STATUS_BLOCK *)io_ptr, iosb_32to64( &io, native_io32 ));
++    put_iosb( native_io32, &io );
+     return status;
+ }
+ 
+@@ -816,6 +831,9 @@
+     IO_STATUS_BLOCK io;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++        return protonmac_wow64_async_read( handle, event, apc, apc_param,
++                                           io32, buffer, len, offset, key );
+     if (pBTCpuNotifyReadFile) pBTCpuNotifyReadFile( handle, buffer, len, FALSE, 0 );
+     status = NtReadFile( handle, event, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
+                          iosb_32to64( &io, io32 ), buffer, len, offset, key );
+diff --git a/dlls/wow64/wow64_private.h b/dlls/wow64/wow64_private.h
+--- a/dlls/wow64/wow64_private.h	2026-08-29 04:18:12
++++ b/dlls/wow64/wow64_private.h	2026-08-29 05:24:37
+@@ -737,5 +737,8 @@
+                                     const SECTION_IMAGE_INFORMATION *info );
+ extern void put_vm_counters( VM_COUNTERS_EX32 *info32, const VM_COUNTERS_EX *info,
+                              ULONG size );
++extern NTSTATUS protonmac_wow64_async_read( HANDLE, HANDLE, ULONG, ULONG,
++                                            IO_STATUS_BLOCK32 *, void *, ULONG,
++                                            const LARGE_INTEGER *, const ULONG * );
+ 
+ #endif /* __WOW64_PRIVATE_H */

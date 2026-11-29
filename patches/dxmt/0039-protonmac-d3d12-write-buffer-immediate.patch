@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac d3d12 helper <noreply@anthropic.com>
+Date: Fri, 13 Nov 2026 23:30:00 +0000
+Subject: [PATCH] d3d12: implement ID3D12GraphicsCommandList2::WriteBufferImmediate
+
+WriteBufferImmediate was IMPLEMENT_ME, which logs "is not implemented" and
+aborts.  Elden Ring calls it for its GPU progress breadcrumbs right after
+creating its first command lists, so the game ran its shutdown handler and
+quit before its first frame.
+
+Each D3D12_WRITEBUFFERIMMEDIATE_PARAMETER now resolves Dest through the
+device's GPU virtual address map (LookupBufferByVA, as IASetIndexBuffer
+does), stores the 32-bit Value in the command allocator's CPU-visible GPU
+heap and encodes a 4-byte buffer-to-buffer blit at that point of the
+command stream.  Blits keep encoder order, which is what the DEFAULT,
+MARKER_IN and MARKER_OUT modes need for breadcrumbs.  A Dest that maps to
+no buffer or is not 4-byte aligned is skipped with a warning.
+---
+ src/d3d12/d3d12_command_list.cpp | 26 +++++++++++++++++++++++++-
+ 1 file changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -2093,7 +2093,31 @@
+   WriteBufferImmediate(
+       UINT Count, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *pParams, const D3D12_WRITEBUFFERIMMEDIATE_MODE *pModes
+   ) {
+-    IMPLEMENT_ME
++    // ProtonMac: each 32-bit value goes through the allocator's CPU-visible GPU heap and a 4-byte buffer copy
++    // encoded at this point of the command stream. Blits keep encoder order, which covers the DEFAULT,
++    // MARKER_IN and MARKER_OUT modes for what games use this for: GPU progress breadcrumbs (Elden Ring).
++    (void)pModes;
++    if (!Count || !pParams)
++      return;
++    if (!PreBlit())
++      return;
++    for (UINT i = 0; i < Count; i++) {
++      uint64_t dst_offset = 0;
++      auto dst = device_->LookupBufferByVA(pParams[i].Dest, &dst_offset);
++      if (!dst || (pParams[i].Dest & 3)) {
++        WARN("WriteBufferImmediate: no 4-byte aligned buffer at GPU VA ", pParams[i].Dest);
++        continue;
++      }
++      auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(UINT), 4);
++      *reinterpret_cast<UINT *>(Ptr) = pParams[i].Value;
++      auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
++      cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
++      cmd_cp.src = allocator_->gpu_heap_buffer_;
++      cmd_cp.src_offset = Offset;
++      cmd_cp.dst = dst->buffer();
++      cmd_cp.dst_offset = dst_offset;
++      cmd_cp.copy_length = sizeof(UINT);
++    }
+   }
+ };
+ 
+-- 
+2.47.0

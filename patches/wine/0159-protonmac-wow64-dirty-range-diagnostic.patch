@@ -1,0 +1,74 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -15917,51 +15917,66 @@
+ {
+     ULONG_PTR i;
+     sigset_t sigset;
+     NTSTATUS ret = STATUS_SUCCESS;
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     if (protonmac_action)
+     {
+         /* The native FEX bridge batches exact logical pages inside one odd
+            epoch so a compiler never exposes a partially armed decode window.
+            Preflight every entry before changing any logical byte. */
+         for (i = 0; i < count; i++)
+         {
+             void *base = addresses[i].VirtualAddress;
+             SIZE_T size = addresses[i].NumberOfBytes;
+             struct file_view *view;
+-
+-            if ((ULONG_PTR)base & page_mask || size != page_size ||
+-                !(view = find_view( base, size )) ||
+-                !protonmac_is_shadow_view( view ) ||
+-                !protonmac_wow64_mutable_update_owned_locked())
++            BOOL aligned = !((ULONG_PTR)base & page_mask) && size == page_size;
++            int view_found = -1, shadow = -1, mutation_owned = -1;
++
++            if (aligned)
+             {
++                view = find_view( base, size );
++                view_found = !!view;
++                if (view)
++                {
++                    shadow = protonmac_is_shadow_view( view );
++                    if (shadow)
++                        mutation_owned = protonmac_wow64_mutable_update_owned_locked();
++                }
++            }
++            if (!aligned || !view_found || !shadow || !mutation_owned)
++            {
++                WARN( "PM160_DIRTY_PREFLIGHT base=%p size=%#lx action=%#x index=%lu count=%lu aligned=%u view=%d shadow=%d owner=%d\n",
++                      base, size, protonmac_action, i, count, aligned, view_found, shadow,
++                      mutation_owned );
+                 ret = STATUS_INVALID_DEVICE_STATE;
+                 break;
+             }
+         }
+     }
+     for (i = 0; i < count; i++)
+     {
+         void *base = ROUND_ADDR( addresses[i].VirtualAddress, page_mask );
+         SIZE_T size = ROUND_SIZE( addresses[i].VirtualAddress, addresses[i].NumberOfBytes, page_mask );
+         struct file_view *view = find_view( base, size );
+ 
+         if (!view)
+         {
++            WARN( "PM160_DIRTY_MISS original=%p base=%p size=%#lx action=%#x index=%lu count=%lu prior=%#x\n",
++                  addresses[i].VirtualAddress, base, size, protonmac_action, i, count, ret );
+             ret = STATUS_MEMORY_NOT_ALLOCATED;
+             break;
+         }
+         if (ret) break;
+         if (protonmac_action)
+         {
+             if (protonmac_action == PROTONMAC_VM_DIRTY_CLEAR_FIRST_WRITE_V1)
+             {
+                 if (!update_vprot_bits( base, size, 0,
+                                         VPROT_WRITEWATCH |
+                                         VPROT_PROTONMAC_SMC_TRAP ))
+                 {
+                     ret = STATUS_ACCESS_DENIED;
+                     break;
+                 }
+             }

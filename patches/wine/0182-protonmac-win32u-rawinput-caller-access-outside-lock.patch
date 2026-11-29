@@ -1,0 +1,164 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] win32u: snapshot raw-input device state under the lock
+ and touch caller memory only after releasing it
+
+ NtUserGetRawInputDeviceInfo() takes rawinput_mutex and releases it 37 lines later,
+ and between those two points every access to guest memory is through a *caller*
+ pointer: the read of *data_size, three `*data_size = len;` stores and three
+ `memcpy( data, ... )` writes.  The device->path/info/preparsed reads are Wine-owned
+ host state; it is the caller's buffer and size that are translated-model accesses
+ issued from host C, which is exactly what handle_syscall_fault() kills frames over.
+
+ That is not hypothetical here.  Every i386 hl2.exe that activates on this runtime
+ -- Half-Life 2 (220) and Portal (400) -- parks forever in
+ __wine_syscall_dispatcher -> NtUserGetRawInputDeviceInfo ->
+ _pthread_mutex_firstfit_lock_slow -> __psynch_mutexwait: 2657/2657 samples for one
+ /usr/bin/sample of Portal and 2660/2660 for one of Half-Life 2, with none of the
+ process's six host threads inside win32u.  A caller faults while holding the mutex,
+ dies, and leaves the lock word abandoned for every later caller.
+
+ Read *data_size before taking the lock, copy path/info into locals and the
+ preparsed data into a heap snapshot while holding it, and do all length
+ computation, the *data_size store, and the caller memcpy after unlocking.  A fault
+ is now taken with no lock held, so the process can survive or die without
+ poisoning win32u for its peers.
+
+ Semantics are unchanged: *data_size is still written on every success path and on
+ the insufficient-buffer path, data == NULL still returns 0 with the size reported,
+ ERROR_INSUFFICIENT_BUFFER/~0u still requires data_len < len, and the return value
+ is the length that was just stored.  RIDI_PREPARSEDDATA gains an
+ ERROR_NOT_ENOUGH_MEMORY path where upstream could not fail for lack of memory.
+
+diff --git a/dlls/win32u/rawinput.c b/dlls/win32u/rawinput.c
+index f33a9b5..0ec7c10 100644
+--- a/dlls/win32u/rawinput.c
++++ b/dlls/win32u/rawinput.c
+@@ -379,9 +379,11 @@ UINT WINAPI NtUserGetRawInputDeviceList( RAWINPUTDEVICELIST *device_list, UINT *
+ UINT WINAPI NtUserGetRawInputDeviceInfo( HANDLE handle, UINT command, void *data, UINT *data_size )
+ {
+     const struct hid_preparsed_data *preparsed;
++    struct hid_preparsed_data *snapshot = NULL;
++    WCHAR path[MAX_PATH];
+     struct device *device;
+     RID_DEVICE_INFO info;
+-    DWORD len, data_len;
++    DWORD len = 0, data_len;
+ 
+     TRACE( "handle %p, command %#x, data %p, data_size %p.\n", handle, command, data, data_size );
+ 
+@@ -397,6 +399,13 @@ UINT WINAPI NtUserGetRawInputDeviceInfo( HANDLE handle, UINT command, void *data
+         return ~0u;
+     }
+ 
++    /* data_size and data are caller memory.  Under the translated guest address model a host access
++       to either can fault, and a fault taken while holding rawinput_mutex kills the holder and
++       leaves the lock word abandoned, so every later caller wedges in
++       __psynch_mutexwait forever.  Read the caller's size before taking the lock, copy the
++       Wine-owned state into locals while holding it, and touch caller memory only afterwards. */
++    data_len = *data_size;
++
+     pthread_mutex_lock( &rawinput_mutex );
+ 
+     if (!(device = find_device_from_handle( handle, TRUE )))
+@@ -406,46 +415,86 @@ UINT WINAPI NtUserGetRawInputDeviceInfo( HANDLE handle, UINT command, void *data
+         return ~0u;
+     }
+ 
+-    len = data_len = *data_size;
+     switch (command)
+     {
+     case RIDI_DEVICENAME:
+-        if ((len = wcslen( device->path ) + 1) <= data_len && data)
+-            memcpy( data, device->path, len * sizeof(WCHAR) );
+-        *data_size = len;
++        memcpy( path, device->path, sizeof(path) );
++        path[MAX_PATH - 1] = 0;
+         break;
+ 
+     case RIDI_DEVICEINFO:
+-        if ((len = sizeof(info)) <= data_len && data)
+-            memcpy( data, &device->info, len );
+-        *data_size = len;
++        info = device->info;
+         break;
+ 
+     case RIDI_PREPARSEDDATA:
+         if (!(preparsed = device->data))
++            break;
++        len = preparsed->caps_size + FIELD_OFFSET(struct hid_preparsed_data, value_caps[0]) +
++              preparsed->number_link_collection_nodes * sizeof(struct hid_collection_node);
++        if (!(snapshot = malloc( len )))
++        {
++            pthread_mutex_unlock( &rawinput_mutex );
++            RtlSetLastWin32Error( ERROR_NOT_ENOUGH_MEMORY );
++            return ~0u;
++        }
++        memcpy( snapshot, preparsed, len );
++        break;
++    }
++
++    pthread_mutex_unlock( &rawinput_mutex );
++
++    switch (command)
++    {
++    case RIDI_DEVICENAME:
++        len = wcslen( path ) + 1;
++        break;
++
++    case RIDI_DEVICEINFO:
++        len = sizeof(info);
++        break;
++
++    default:
++        if (!snapshot)
+             len = 0;
+         else
+-            len = preparsed->caps_size + FIELD_OFFSET(struct hid_preparsed_data, value_caps[0]) +
+-                  preparsed->number_link_collection_nodes * sizeof(struct hid_collection_node);
+-
+-        if (preparsed && len <= data_len && data)
+-            memcpy( data, preparsed, len );
+-        *data_size = len;
++            len = snapshot->caps_size + FIELD_OFFSET(struct hid_preparsed_data, value_caps[0]) +
++                  snapshot->number_link_collection_nodes * sizeof(struct hid_collection_node);
+         break;
+     }
+ 
+-    pthread_mutex_unlock( &rawinput_mutex );
++    *data_size = len;
+ 
+     if (!data)
++    {
++        free( snapshot );
+         return 0;
++    }
+ 
+     if (data_len < len)
+     {
++        free( snapshot );
+         RtlSetLastWin32Error( ERROR_INSUFFICIENT_BUFFER );
+         return ~0u;
+     }
+ 
+-    return *data_size;
++    switch (command)
++    {
++    case RIDI_DEVICENAME:
++        memcpy( data, path, len * sizeof(WCHAR) );
++        break;
++
++    case RIDI_DEVICEINFO:
++        memcpy( data, &info, len );
++        break;
++
++    default:
++        if (snapshot)
++            memcpy( data, snapshot, len );
++        break;
++    }
++
++    free( snapshot );
++    return len;
+ }
+ 
+ /**********************************************************************

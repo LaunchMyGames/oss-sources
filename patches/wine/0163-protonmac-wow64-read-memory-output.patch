@@ -1,0 +1,243 @@
+--- a/dlls/wow64/virtual.c
++++ b/dlls/wow64/virtual.c
+@@ -1119,84 +1119,166 @@
+             }
+         }
+         res_len = sizeof(MEMORY_IMAGE_INFORMATION32);
+         break;
+     }
+ 
+     case MemoryWineLoadUnixLibWow64:
+     case MemoryWineLoadUnixLibByNameWow64:
+         return STATUS_INVALID_INFO_CLASS;
+ 
+     case MemoryWineLoadUnixLib:
+         status = NtQueryVirtualMemory( handle, addr, MemoryWineLoadUnixLibWow64, ptr, len, &res_len );
+         break;
+     case MemoryWineLoadUnixLibByName:
+     {
+         UNICODE_STRING32 *str32 = addr;
+         UNICODE_STRING str;
+ 
+         status = NtQueryVirtualMemory( handle, unicode_str_32to64( &str, str32 ),
+                                        MemoryWineLoadUnixLibByNameWow64, ptr, len, &res_len );
+         break;
+     }
+     case MemoryWineUnloadUnixLib:
+         status = NtQueryVirtualMemory( handle, addr, class, ptr, len, &res_len );
+         break;
+ 
+     default:
+         FIXME( "unsupported class %u\n", class );
+         return STATUS_INVALID_INFO_CLASS;
+     }
+     if (!status || status == STATUS_INFO_LENGTH_MISMATCH) put_size( retlen, res_len );
+     return status;
+ }
+ 
+ 
++/* Native NtReadVirtualMemory validates its output before touching a source.
++ * In shadow mode that output is only a logical guest address, so stage it in
++ * native memory and publish it after the native call. A real handle for this
++ * process still takes the server path; retain that handle and validate it
++ * before borrowing a translated current-process source. */
++static NTSTATUS protonmac_read_memory( HANDLE process, const void *addr, void *buffer,
++                                       SIZE_T size, void *retlen, ULONG retlen_size,
++                                       BOOL translate_current )
++{
++    void *owned = NULL, *owned_source = NULL, *source = (void *)addr;
++    SIZE_T read = 0, checked = 0;
++    ULONGLONG reported;
++    BOOL current = RtlIsCurrentProcess( process );
++    NTSTATUS status;
++
++    if (size > MAXDWORD)
++    {
++        status = STATUS_ACCESS_VIOLATION;
++        goto publish;
++    }
++    if (size && (!buffer || ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( buffer ), size,
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE | PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY,
++            &read )))
++    {
++        status = STATUS_ACCESS_VIOLATION;
++        goto publish;
++    }
++    if (size && translate_current && current && process != GetCurrentProcess())
++    {
++        /* Do not turn an opened self handle into the pseudo handle: native
++         * must retain its server-side access check before source translation. */
++        status = NtReadVirtualMemory( process, NULL, &checked, 0, &checked );
++        if (status) goto publish;
++    }
++    if (size && translate_current && current)
++    {
++        if (ProtonMacWow64TranslateGuestPointerV1( PtrToUlong( addr ), size,
++                PROTONMAC_WOW64_GUEST_ACCESS_READ, &source ))
++        {
++            status = STATUS_PARTIAL_COPY;
++            goto publish;
++        }
++        if (process != GetCurrentProcess())
++        {
++            /* The real self handle retains its server call. Own the bytes so
++             * no translated guest lease crosses that callback boundary. */
++            if (!(owned_source = Wow64AllocateTemp( size )))
++            {
++                status = STATUS_NO_MEMORY;
++                goto publish;
++            }
++            memcpy( owned_source, source, size );
++            source = owned_source;
++        }
++        /* The pseudo handle takes native's synchronous current-process path,
++         * so its translated source lease does not cross a callback. */
++    }
++    if (size && !(owned = Wow64AllocateTemp( size )))
++    {
++        status = STATUS_NO_MEMORY;
++        goto publish;
++    }
++    status = NtReadVirtualMemory( process, source, owned, size, &read );
++publish:
++    if (read > size) return STATUS_INVALID_DEVICE_STATE;
++    if ((read && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( buffer ), read,
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE | PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY,
++            &read )) ||
++        (retlen && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( retlen ), retlen_size,
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE | PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY,
++            &read ))) return STATUS_ACCESS_VIOLATION;
++    if (read && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( buffer ), read,
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE, owned )) return STATUS_ACCESS_VIOLATION;
++    reported = read;
++    if (retlen && ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( retlen ), retlen_size,
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE, &reported )) return STATUS_ACCESS_VIOLATION;
++    return status;
++}
++
++
+ /**********************************************************************
+  *           wow64_NtReadVirtualMemory
+  */
+ NTSTATUS WINAPI wow64_NtReadVirtualMemory( UINT *args )
+ {
+     HANDLE process = get_handle( &args );
+     const void *addr = get_ptr( &args );
+     void *buffer = get_ptr( &args );
+     SIZE_T size = get_ulong( &args );
+     ULONG *retlen = get_ptr( &args );
+ 
+     SIZE_T ret_size;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++        return protonmac_read_memory( process, addr, buffer, size, retlen, sizeof(*retlen), TRUE );
+     status = NtReadVirtualMemory( process, addr, buffer, size, &ret_size );
+     put_size( retlen, ret_size );
+     return status;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtResetWriteWatch
+  */
+ NTSTATUS WINAPI wow64_NtResetWriteWatch( UINT *args )
+ {
+     HANDLE process = get_handle( &args );
+     void *base = get_ptr( &args );
+     SIZE_T size = get_ulong( &args );
+ 
+     if (RtlIsCurrentProcess( process ) && protonmac_is_low_shadow_range( base, size ))
+     {
+         struct protonmac_wow64_internal_mutation mutation;
+         NTSTATUS status;
+ 
+         if ((status = protonmac_wow64_internal_mutation_begin( &mutation ))) return status;
+         status = NtResetWriteWatch( process, base, size );
+         return protonmac_wow64_internal_mutation_end( &mutation, status );
+     }
+     return NtResetWriteWatch( process, base, size );
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtSetInformationVirtualMemory
+  */
+ NTSTATUS WINAPI wow64_NtSetInformationVirtualMemory( UINT *args )
+ {
+     HANDLE process = get_handle( &args );
+     VIRTUAL_MEMORY_INFORMATION_CLASS info_class = get_ulong( &args );
+@@ -1337,70 +1419,73 @@
+     }
+     status = NtUnmapViewOfSectionEx( process, addr, flags );
+     if (is_current && pBTCpuNotifyUnmapViewOfSection)
+         pBTCpuNotifyUnmapViewOfSection( notify_addr, notify_size, TRUE, status );
+     return status;
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtWow64AllocateVirtualMemory64
+  */
+ NTSTATUS WINAPI wow64_NtWow64AllocateVirtualMemory64( UINT *args )
+ {
+     HANDLE process = get_handle( &args );
+     void **addr = get_ptr( &args );
+     ULONG_PTR zero_bits = get_ulong64( &args );
+     SIZE_T *size = get_ptr( &args );
+     ULONG type = get_ulong( &args );
+     ULONG protect = get_ulong( &args );
+ 
+     return NtAllocateVirtualMemory( process, addr, zero_bits, size, type, protect );
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtWow64ReadVirtualMemory64
+  */
+ NTSTATUS WINAPI wow64_NtWow64ReadVirtualMemory64( UINT *args )
+ {
+     HANDLE process = get_handle( &args );
+     void *addr = (void *)(ULONG_PTR)get_ulong64( &args );
+     void *buffer = get_ptr( &args );
+     SIZE_T size = get_ulong64( &args );
+     SIZE_T *ret_size = get_ptr( &args );
+ 
++    if (protonmac_shadow_required)
++        return protonmac_read_memory( process, addr, buffer, size, ret_size, sizeof(*ret_size),
++                                      (ULONG_PTR)addr <= MAXDWORD );
+     return NtReadVirtualMemory( process, addr, buffer, size, ret_size );
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtWow64WriteVirtualMemory64
+  */
+ NTSTATUS WINAPI wow64_NtWow64WriteVirtualMemory64( UINT *args )
+ {
+     HANDLE process = get_handle( &args );
+     void *addr = (void *)(ULONG_PTR)get_ulong64( &args );
+     const void *buffer = get_ptr( &args );
+     SIZE_T size = get_ulong64( &args );
+     SIZE_T *ret_size = get_ptr( &args );
+     SIZE_T written = 0;
+     NTSTATUS status;
+ 
+     status = NtWriteVirtualMemory( process, addr, buffer, size, &written );
+     if (ret_size) *ret_size = written;
+     if (NT_SUCCESS(status) && written)
+     {
+         if (RtlIsCurrentProcess( process ))
+         {
+             if (pBTCpuNotifyMemoryDirty) pBTCpuNotifyMemoryDirty( addr, written );
+         }
+         else send_cross_process_notification( process, CrossProcessMemoryWrite,
+                                               addr, written, 0 );
+     }
+     return status;
+ }
+ 
+ 
+ /* Requires the paired FEX internal-write invalidation support. The source is
+  * owned before mutation; target bytes, dirty-page state and translated-code
+  * invalidation are published under one existing internal mutation epoch. */

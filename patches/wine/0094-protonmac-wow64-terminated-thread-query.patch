@@ -1,0 +1,279 @@
+diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
+--- a/dlls/wow64/process.c
++++ b/dlls/wow64/process.c
+@@ -971,248 +971,272 @@
+             {
+                 put_vm_counters( info32, &info, len );
+                 if (retlen) *retlen = len;
+             }
+             return status;
+         }
+         if (retlen) *retlen = sizeof(VM_COUNTERS_EX32);
+         return STATUS_INFO_LENGTH_MISMATCH;
+ 
+     case ProcessWow64Information:  /* ULONG_PTR */
+         if (retlen) *(volatile ULONG *)retlen |= 0;
+         if (len != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+         if (protonmac_wow64_bootstrap_descriptor)
+         {
+             if (!protonmac_wow64_mutable_execution &&
+                 (handle != GetCurrentProcess() ||
+                  !protonmac_wow64_is_current_initial_thread()))
+                 return STATUS_NOT_SUPPORTED;
+             *(ULONG *)ptr = (ULONG)protonmac_wow64_bootstrap_descriptor->guest_peb32;
+             if (retlen) *retlen = sizeof(ULONG);
+             return STATUS_SUCCESS;
+         }
+         else
+         {
+             ULONG_PTR data;
+ 
+             if (!(status = NtQueryInformationProcess( handle, class, &data, sizeof(data), NULL )))
+             {
+                 *(ULONG *)ptr = data;
+                 if (retlen) *retlen = sizeof(ULONG);
+             }
+             return status;
+         }
+ 
+     case ProcessDebugPort:  /* ULONG_PTR */
+     case ProcessAffinityMask:  /* ULONG_PTR */
+     case ProcessDebugObjectHandle:  /* HANDLE */
+         if (retlen) *(volatile ULONG *)retlen |= 0;
+         if (len == sizeof(ULONG))
+         {
+             ULONG_PTR data;
+ 
+             if (!(status = NtQueryInformationProcess( handle, class, &data, sizeof(data), NULL )))
+             {
+                 *(ULONG *)ptr = data;
+                 if (retlen) *retlen = sizeof(ULONG);
+             }
+             else if (status == STATUS_PORT_NOT_SET)
+             {
+                 if (!ptr) return STATUS_ACCESS_VIOLATION;
+                 if (retlen) *retlen = sizeof(ULONG);
+             }
+             return status;
+         }
+         return STATUS_INFO_LENGTH_MISMATCH;
+ 
+     case ProcessImageFileName:
+     case ProcessImageFileNameWin32:  /* UNICODE_STRING + string */
+         {
+             ULONG retsize, size = len + sizeof(UNICODE_STRING) - sizeof(UNICODE_STRING32);
+             UNICODE_STRING *str = Wow64AllocateTemp( size );
+             UNICODE_STRING32 *str32 = ptr;
+ 
+             if (!(status = NtQueryInformationProcess( handle, class, str, size, &retsize )))
+             {
+                 str32->Length = str->Length;
+                 str32->MaximumLength = str->MaximumLength;
+                 str32->Buffer = PtrToUlong( str32 + 1 );
+                 memcpy( str32 + 1, str->Buffer, str->MaximumLength );
+             }
+             if (retlen) *retlen = retsize + sizeof(UNICODE_STRING32) - sizeof(UNICODE_STRING);
+             return status;
+         }
+ 
+     case ProcessImageInformation:  /* SECTION_IMAGE_INFORMATION */
+         if (len == sizeof(SECTION_IMAGE_INFORMATION32))
+         {
+             SECTION_IMAGE_INFORMATION info;
+             SECTION_IMAGE_INFORMATION32 *info32 = ptr;
+ 
+             if (!(status = NtQueryInformationProcess( handle, class, &info, sizeof(info), NULL )))
+             {
+                 put_section_image_info( info32, &info );
+                 if (retlen) *retlen = sizeof(*info32);
+             }
+             return status;
+         }
+         if (retlen) *retlen = sizeof(SECTION_IMAGE_INFORMATION32);
+         return STATUS_INFO_LENGTH_MISMATCH;
+ 
+     default:
+         FIXME( "unsupported class %u\n", class );
+         return STATUS_INVALID_INFO_CLASS;
+     }
+ }
+ 
+ 
+ /**********************************************************************
+  *           wow64_NtQueryInformationThread
+  */
++/* A dynamic guest TEB is deliberately removed before native thread
++ * termination.  A completed native thread may still expose its old TEB, but
++ * it must not be treated as a live guest binding. */
++static NTSTATUS get_mutable_thread_guest_teb( HANDLE handle, TEB *native_teb, ULONG *guest_teb )
++{
++    ULONG terminated, candidate = 0;
++
++    if (!native_teb)
++    {
++        *guest_teb = 0;
++        return STATUS_SUCCESS;
++    }
++    if (p__wine_protonmac_get_wow64_thread_guest_teb_v1 &&
++        !p__wine_protonmac_get_wow64_thread_guest_teb_v1( native_teb, &candidate ))
++    {
++        *guest_teb = candidate;
++        return STATUS_SUCCESS;
++    }
++    if (NtQueryInformationThread( handle, ThreadIsTerminated, &terminated,
++                                  sizeof(terminated), NULL ) || !terminated)
++        return STATUS_NOT_SUPPORTED;
++    *guest_teb = 0;
++    return STATUS_SUCCESS;
++}
++
+ NTSTATUS WINAPI wow64_NtQueryInformationThread( UINT *args )
+ {
+     HANDLE handle = get_handle( &args );
+     THREADINFOCLASS class = get_ulong( &args );
+     void *ptr = get_ptr( &args );
+     ULONG len = get_ulong( &args );
+     ULONG *retlen = get_ptr( &args );
+ 
+     NTSTATUS status;
+ 
+     switch (class)
+     {
+     case ThreadBasicInformation:  /* THREAD_BASIC_INFORMATION */
+     {
+         THREAD_BASIC_INFORMATION32 info32;
+         THREAD_BASIC_INFORMATION info;
+         SIZE_T size;
+ 
+         if (protonmac_wow64_bootstrap_descriptor &&
+             !protonmac_wow64_mutable_execution &&
+             (handle != GetCurrentThread() ||
+              !protonmac_wow64_is_current_initial_thread()))
+             return STATUS_NOT_SUPPORTED;
+ 
+         status = NtQueryInformationThread( handle, class, &info, sizeof(info), NULL );
+         if (!status)
+         {
+             size = min( len, sizeof(info32) );
+             if (protonmac_shadow_required)
+             {
+                 if (size && !(ptr = protonmac_wow64_guest_ptr(
+                                 ptr, size, PROTONMAC_WOW64_GUEST_ACCESS_WRITE )))
+                     return STATUS_ACCESS_VIOLATION;
+                 if (retlen && !(retlen = protonmac_wow64_guest_ptr(
+                                     retlen, sizeof(*retlen),
+                                     PROTONMAC_WOW64_GUEST_ACCESS_WRITE )))
+                     return STATUS_ACCESS_VIOLATION;
+             }
+             info32.ExitStatus = info.ExitStatus;
+             if (protonmac_wow64_bootstrap_descriptor)
+             {
+                 ULONG guest_teb;
+ 
+                 if (protonmac_wow64_mutable_execution)
+                 {
+-                    if (!p__wine_protonmac_get_wow64_thread_guest_teb_v1 ||
+-                        p__wine_protonmac_get_wow64_thread_guest_teb_v1(
+-                            info.TebBaseAddress, &guest_teb ))
++                    if (get_mutable_thread_guest_teb( handle, info.TebBaseAddress,
++                                                      &guest_teb ))
+                         return STATUS_NOT_SUPPORTED;
+                     info32.TebBaseAddress = guest_teb;
+                 }
+                 else info32.TebBaseAddress =
+                     (ULONG)protonmac_wow64_bootstrap_descriptor->guest_teb32;
+             }
+             else
+                 info32.TebBaseAddress = is_process_id_wow64( &info.ClientId ) && info.TebBaseAddress ?
+                                         PtrToUlong(info.TebBaseAddress) + 0x2000 : 0;
+             info32.ClientId.UniqueProcess = HandleToULong( info.ClientId.UniqueProcess );
+             info32.ClientId.UniqueThread = HandleToULong( info.ClientId.UniqueThread );
+             info32.AffinityMask = info.AffinityMask;
+             info32.Priority = info.Priority;
+             info32.BasePriority = info.BasePriority;
+             if (protonmac_shadow_required)
+             {
+                 if (size) memcpy( ptr, &info32, size );
+             }
+             else memcpy( ptr, &info32, size );
+             if (retlen) *retlen = size;
+         }
+         return status;
+     }
+ 
+     case ThreadTimes:  /* KERNEL_USER_TIMES */
+     case ThreadEnableAlignmentFaultFixup:  /* set only */
+     case ThreadIsIoPending:  /* ULONG */
+     case ThreadIsTerminated: /* ULONG */
+     case ThreadHideFromDebugger:  /* BOOLEAN */
+     case ThreadSuspendCount:  /* ULONG */
+     case ThreadPriorityBoost:   /* ULONG */
+     case ThreadIdealProcessorEx: /* PROCESSOR_NUMBER */
+         /* FIXME: check buffer alignment */
+         return NtQueryInformationThread( handle, class, ptr, len, retlen );
+ 
+     case ThreadAmILastThread:  /* ULONG */
+     {
+         if (protonmac_shadow_required && len == sizeof(ULONG))
+         {
+             void *logical_ptr = ptr;
+             ULONG *logical_retlen = retlen;
+ 
+             ptr = protonmac_wow64_guest_ptr_optional(
+                 ptr, sizeof(ULONG), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
+             retlen = protonmac_wow64_guest_ptr_optional(
+                 retlen, sizeof(*retlen), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
+             if ((logical_ptr && !ptr) || (logical_retlen && !retlen))
+                 return STATUS_ACCESS_VIOLATION;
+         }
+         return NtQueryInformationThread( handle, class, ptr, len, retlen );
+     }
+ 
+     case ThreadAffinityMask:  /* ULONG_PTR */
+     case ThreadQuerySetWin32StartAddress:  /* PRTL_THREAD_START_ROUTINE */
+     {
+         ULONG_PTR data;
+ 
+         status = NtQueryInformationThread( handle, class, &data, sizeof(data), NULL );
+         if (!status)
+         {
+             memcpy( ptr, &data, min( len, sizeof(ULONG) ));
+             if (retlen) *retlen = min( len, sizeof(ULONG) );
+         }
+         return status;
+     }
+ 
+     case ThreadDescriptorTableEntry:  /* THREAD_DESCRIPTOR_INFORMATION */
+         return RtlWow64GetThreadSelectorEntry( handle, ptr, len, retlen );
+ 
+     case ThreadWow64Context:  /* WOW64_CONTEXT* */
+         return STATUS_INVALID_INFO_CLASS;
+ 
+     case ThreadGroupInformation:  /* GROUP_AFFINITY */
+     {
+         GROUP_AFFINITY info;
+ 
+         status = NtQueryInformationThread( handle, class, &info, sizeof(info), NULL );
+         if (!status)
+         {
+             GROUP_AFFINITY32 info32 = { info.Mask, info.Group };
+             memcpy( ptr, &info32, min( len, sizeof(info32) ));
+             if (retlen) *retlen = min( len, sizeof(info32) );
+         }
+         return status;
+     }
+ 
+     case ThreadNameInformation:  /* THREAD_NAME_INFORMATION */
+     {
+         THREAD_NAME_INFORMATION *info;
+         THREAD_NAME_INFORMATION32 *info32 = ptr;
+         ULONG size, ret_size;
+ 
+         if (len >= sizeof(*info32))
+         {
+             size = sizeof(*info) + len - sizeof(*info32);
+             info = Wow64AllocateTemp( size );
+             status = NtQueryInformationThread( handle, class, info, size, &ret_size );
+             if (!status)
+             {
+                 info32->ThreadName.Length = info->ThreadName.Length;

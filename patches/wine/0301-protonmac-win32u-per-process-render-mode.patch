@@ -1,0 +1,328 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] win32u: give one process its own render mode
+
+  PROTONMAC_RENDER_MODE (0670) lowers the emulated mode of the whole
+  session: Steam's own windows and every game are rendered at it.  The
+  display mode lives in the registry and in the server's monitor list,
+  which every process of the session shares, so a mode for one game
+  cannot be kept there.
+
+  What one process can have of its own is the DPI it is told the
+  primary monitor has.  A DPI-unaware process on a monitor with a higher
+  DPI sees a smaller screen, and Wine already scales its windows to the
+  real one: win32u maps window rectangles with the DPI it reports to the
+  server per window, and the server uses that for mouse positions.  The
+  Mac driver, DXMT's MetalFX fit and the driver's MetalFX for Vulkan
+  (0668) see the same thing as with an emulated mode: a client area
+  smaller than the layer.
+
+  A process gets a render mode from
+    HKCU\Software\Wine\AppDefaults\<exe>\X11 Driver\RenderMode
+  (REG_SZ "<width>x<height>", read for the executable only, never from
+  the prefix-wide X11 Driver key) or, without that value, from
+  PROTONMAC_GAME_RENDER_MODE=<width>x<height> in its own environment,
+  which child processes inherit.  Such a process
+   - stays DPI-unaware whatever it or its manifest sets for the process,
+   - is told the primary monitor has 96 * sqrt(session pixels / render
+     mode pixels) DPI, rounded, so it sees a screen of about the render
+     mode's pixel count in the shape of the session's current mode
+     (exactly the render mode when the shapes match and the DPI is a
+     whole number: 1280x720 on 1920x1080; 1600x900 gives 1603x902),
+   - is shown that size as the current and the registry mode and a mode
+     list cut down to what fits in it,
+   - gets success without any change when it sets that size, BADMODE
+     for a larger one, and the session's emulated mode as before for a
+     smaller one (the render mode then stops scaling until the reset).
+  Nothing is written for the session: the registry, the server's monitor
+  list and the DPI other processes see are untouched, so there is
+  nothing to restore when the process exits or dies.  A render mode that
+  is not smaller than the session's current mode changes nothing.
+
+  Measured on a Mac mini M1 (1920x1080, session at the screen's own
+  mode) with a scratch win32u.so in a private clone of core0314, Steam
+  started from the clone:
+   - Peolesa (Direct3D 12, DXMT) with the registry value 1280x720:
+     "MetalFX spatial (fit): back buffer 1280x722, layer 1920x1083 ->
+     upscaling", window 1920x1083, display untouched; in the same
+     session Steam's window stayed 1024x639 with 1:1 swap chains and a
+     probe process read the screen as 1920x1080 while the game ran.
+     Value removed, same session: back buffer 1920x1082, no upscaling.
+     Value set again: 1280x722 upscaled again.
+   - A probe program with the variable set to 1280x720: screen, monitor,
+     desktop window and current mode 1280x720, 54 modes with 1280x720
+     the largest (99 up to 1920x1080 without), a child process the same;
+     its full-screen window is 1920x1080 on screen; clicks at screen
+     1440,810 and 300,150 arrive at client 960,540 and 200,100; setting
+     800x600 gives the process and the session 800x600 (drawn exactly as
+     without a render mode) and the reset returns the process to
+     1280x720; after it exits the session reads 1920x1080.
+  Measured only on the build before the last change (which forced
+  DPI-unawareness for every thread instead of for the process; that broke
+  win32u's own per-monitor sections and scaled mouse message positions
+  twice): Peolesa on Vulkan, "winemac: MetalFX spatial for Vulkan:
+  1280x722 -> 1920x1083"; Portal 2 (Direct3D 9 on OpenGL) main menu
+  fills the screen with the larger 720p layout and never changes the
+  display mode; It Takes Two without a value in the same session, back
+  buffer 1920x1080; BADMODE for 1920x1080, 1600x900 seen as 1603x902,
+  3840x2160 changing nothing, and a screenshot of a full-screen GDI
+  window filling the screen.
+  Not measured: a pipeline build; a process that calls
+  SetThreadDpiAwarenessContext itself (that thread sees the real screen
+  at the higher DPI; user32 keeps that choice outside win32u's reach);
+  the variable passed by the launch broker; a session that already has
+  a lower mode (0670) with a still lower render mode; a screen whose
+  shape differs from the render mode; more than one display; mouse
+  input in a real game; a game left running for more than two minutes.
+
+---
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -182,6 +182,13 @@
+ static BOOL emulate_modeset;
+ #endif
+ BOOL decorated_mode = TRUE;
++
++/* ProtonMac: render mode of this process alone, from HKCU\Software\Wine\AppDefaults\<exe>\X11 Driver\RenderMode
++   or the process's PROTONMAC_GAME_RENDER_MODE variable (<width>x<height>).  The process is kept DPI-unaware and
++   is told that the primary monitor has a higher DPI, so it sees a smaller screen and its windows are scaled to
++   the real one, the way Windows runs a DPI-unaware program on a scaled monitor.  Nothing is written for the
++   session: other processes keep the session's mode, and nothing is left to restore when the process ends. */
++static unsigned int render_mode_width, render_mode_height;
+ UINT64 thunk_lock_callback = 0;
+ 
+ #define VIRTUAL_HMONITOR ((HMONITOR)(UINT_PTR)(0x10000 + 1))
+@@ -2475,6 +2482,35 @@
+     }
+ }
+ 
++/* ProtonMac: DPI this process reports for a source.  With a render mode the primary source is given the DPI at
++   which a DPI-unaware process sees about as many pixels as the render mode has, in the shape of the session's
++   current mode; exactly the render mode when both have the same shape and the ratio is a whole DPI value.  A
++   render mode that is not smaller than the session's current mode leaves the size alone. */
++static UINT source_get_dpi( const struct source *source )
++{
++    UINT64 have, want;
++    UINT dpi;
++
++    if (!source || !(dpi = source->dpi)) dpi = system_dpi;
++    if (!render_mode_width || !source || !(source->state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE)) return dpi;
++
++    have = (UINT64)source->current.dmPelsWidth * source->current.dmPelsHeight;
++    want = (UINT64)render_mode_width * render_mode_height;
++    if (!have || want >= have) return USER_DEFAULT_SCREEN_DPI;
++    return round( USER_DEFAULT_SCREEN_DPI * sqrt( (double)have / want ) );
++}
++
++/* ProtonMac: size of the screen as a process with a render mode sees it, FALSE when the source is not scaled */
++static BOOL source_get_render_size( const struct source *source, UINT *width, UINT *height )
++{
++    UINT dpi;
++
++    if (!render_mode_width || (dpi = source_get_dpi( source )) <= USER_DEFAULT_SCREEN_DPI) return FALSE;
++    *width = muldiv( source->current.dmPelsWidth, USER_DEFAULT_SCREEN_DPI, dpi );
++    *height = muldiv( source->current.dmPelsHeight, USER_DEFAULT_SCREEN_DPI, dpi );
++    return TRUE;
++}
++
+ /* display_lock must be held */
+ static UINT monitor_get_dpi( struct monitor *monitor, MONITOR_DPI_TYPE type, UINT *dpi_x, UINT *dpi_y )
+ {
+@@ -2482,7 +2518,7 @@
+     float scale_x = 1.0, scale_y = 1.0;
+     UINT dpi;
+ 
+-    if (!source || !(dpi = source->dpi)) dpi = system_dpi;
++    dpi = source_get_dpi( source );
+     if (source && type != MDT_EFFECTIVE_DPI)
+     {
+         scale_x = source->physical.dmPelsWidth / (float)source->current.dmPelsWidth;
+@@ -2610,6 +2646,8 @@
+         if (!is_monitor_active( monitor )) info->flags |= MONITOR_FLAG_INACTIVE;
+         if (monitor->is_clone) info->flags |= MONITOR_FLAG_CLONE;
+         info->dpi = monitor_get_dpi( monitor, MDT_EFFECTIVE_DPI, &x, &y );
++        /* ProtonMac: the session is told its own DPI, never this process's render mode one */
++        if (render_mode_width && (!monitor->source || !(info->dpi = monitor->source->dpi))) info->dpi = system_dpi;
+         info->virt = wine_server_rectangle( monitor_get_rect( monitor, 0, MDT_EFFECTIVE_DPI ) );
+         info->raw = wine_server_rectangle( monitor_get_rect( monitor, 0, MDT_RAW_DPI ) );
+         info++;
+@@ -4624,7 +4662,41 @@
+     if ((!devname || !devname->Length) && !devmode) return apply_display_settings( NULL, NULL, hwnd, flags, lparam );
+ 
+     if (!(source = find_source( devname ))) return DISP_CHANGE_BADPARAM;
++
++    /* ProtonMac: in a process with a render mode the screen it sees is already that size.  Asking for it is a
++       success that changes nothing, a larger mode does not exist for this process, and a smaller one is set for
++       the session as before (the render mode then no longer scales, see source_get_dpi). */
++    if (devmode && devmode->dmSize >= offsetof(DEVMODEW, dmICMMethod) && !is_detached_mode( devmode ))
++    {
++        UINT width = devmode_get( devmode, DM_PELSWIDTH ), height = devmode_get( devmode, DM_PELSHEIGHT );
++        UINT render_width, render_height;
++        BOOL scaled;
+ 
++        if (!lock_display_devices( FALSE )) scaled = FALSE;
++        else
++        {
++            scaled = source_get_render_size( source, &render_width, &render_height );
++            unlock_display_devices();
++        }
++        if (scaled && (width || height))
++        {
++            if (!width) width = render_width;
++            if (!height) height = render_height;
++            if (width == render_width && height == render_height)
++            {
++                TRACE( "render mode %ux%u already current\n", width, height );
++                source_release( source );
++                return DISP_CHANGE_SUCCESSFUL;
++            }
++            if (width > render_width || height > render_height)
++            {
++                WARN( "mode %ux%u is larger than the render mode %ux%u\n", width, height, render_width, render_height );
++                source_release( source );
++                return DISP_CHANGE_BADMODE;
++            }
++        }
++    }
++
+     if (!source_get_full_mode( source, devmode, &full_mode )) ret = DISP_CHANGE_BADMODE;
+     else if ((flags & CDS_UPDATEREGISTRY) && !source_set_registry_settings( source, &full_mode )) ret = DISP_CHANGE_NOTUPDATED;
+     else if (flags & (CDS_TEST | CDS_NORESET)) ret = DISP_CHANGE_SUCCESSFUL;
+@@ -4668,14 +4740,60 @@
+     return FALSE;
+ }
+ 
++/* ProtonMac: mode list of a process with a render mode: the modes that fit in the screen it sees, ending with
++   that screen's own size when the list does not have it */
++static BOOL source_enum_render_settings( const struct source *source, UINT index, DEVMODEW *devmode, UINT flags,
++                                         UINT width, UINT height )
++{
++    DEVMODEW current_mode = {.dmSize = sizeof(DEVMODEW)};
++    const DEVMODEW *source_mode;
++    unsigned int i = index;
++    BOOL listed = FALSE;
++
++    source_get_current_settings( source, &current_mode );
++
++    for (source_mode = source->modes; source_mode->dmSize; source_mode = NEXT_DEVMODEW(source_mode))
++    {
++        if (!(flags & EDS_ROTATEDMODE) && (source_mode->dmFields & DM_DISPLAYORIENTATION) &&
++            source_mode->dmDisplayOrientation != current_mode.dmDisplayOrientation)
++            continue;
++        if (!(flags & EDS_RAWMODE) && (source_mode->dmFields & DM_DISPLAYFLAGS) &&
++            (source_mode->dmDisplayFlags & WINE_DM_UNSUPPORTED))
++            continue;
++        if (source_mode->dmPelsWidth > width || source_mode->dmPelsHeight > height) continue;
++        if (source_mode->dmPelsWidth == width && source_mode->dmPelsHeight == height &&
++            source_mode->dmBitsPerPel == current_mode.dmBitsPerPel &&
++            source_mode->dmDisplayFrequency == current_mode.dmDisplayFrequency)
++            listed = TRUE;
++        if (!i--)
++        {
++            memcpy( &devmode->dmFields, &source_mode->dmFields, offsetof(DEVMODEW, dmICMMethod) - FIELD_OFFSET(DEVMODEW, dmFields) );
++            devmode->dmDisplayFlags &= ~WINE_DM_UNSUPPORTED;
++            return TRUE;
++        }
++    }
++
++    if (!listed && !i)
++    {
++        memcpy( &devmode->dmFields, &current_mode.dmFields, offsetof(DEVMODEW, dmICMMethod) - FIELD_OFFSET(DEVMODEW, dmFields) );
++        devmode->dmPelsWidth = width;
++        devmode->dmPelsHeight = height;
++        return TRUE;
++    }
++
++    RtlSetLastWin32Error( ERROR_NO_MORE_FILES );
++    return FALSE;
++}
++
+ /***********************************************************************
+  *	     NtUserEnumDisplaySettings    (win32u.@)
+  */
+ BOOL WINAPI NtUserEnumDisplaySettings( UNICODE_STRING *device, DWORD index, DEVMODEW *devmode, DWORD flags )
+ {
+     static const WCHAR wine_display_driverW[] = {'W','i','n','e',' ','D','i','s','p','l','a','y',' ','D','r','i','v','e','r',0};
++    UINT render_width = 0, render_height = 0;
+     struct source *source;
+-    BOOL ret;
++    BOOL ret, scaled;
+ 
+     TRACE( "device %s, index %#x, devmode %p, flags %#x\n",
+            debugstr_us(device), index, devmode, flags );
+@@ -4687,11 +4805,25 @@
+     devmode->dmDriverVersion = DM_SPECVERSION;
+     devmode->dmSize = offsetof(DEVMODEW, dmICMMethod);
+     devmode->dmDriverExtra = 0;
++
++    /* ProtonMac: a process with a render mode is shown the screen it sees and the modes that fit in it */
++    if (!lock_display_devices( FALSE )) scaled = FALSE;
++    else
++    {
++        scaled = source_get_render_size( source, &render_width, &render_height );
++        unlock_display_devices();
++    }
+ 
+     if (index == ENUM_REGISTRY_SETTINGS) ret = source_get_registry_settings( source, devmode );
+     else if (index == ENUM_CURRENT_SETTINGS) ret = source_get_current_settings( source, devmode );
+     else if (index == WINE_ENUM_PHYSICAL_SETTINGS) ret = FALSE;
++    else if (scaled) ret = source_enum_render_settings( source, index, devmode, flags, render_width, render_height );
+     else ret = source_enum_display_settings( source, index, devmode, flags );
++    if (ret && scaled && (index == ENUM_REGISTRY_SETTINGS || index == ENUM_CURRENT_SETTINGS))
++    {
++        devmode->dmPelsWidth = render_width;
++        devmode->dmPelsHeight = render_height;
++    }
+     source_release( source );
+ 
+     if (!ret) WARN( "Failed to query %s display settings.\n", debugstr_us(device) );
+@@ -6153,6 +6285,39 @@
+     if (!get_config_key( hkey, appkey, "EmulateModeset", buffer, sizeof(buffer) ))
+         emulate_modeset = IS_OPTION_TRUE( buffer[0] );
+ 
++    /* ProtonMac: the render mode is read for this executable only, never from the prefix-wide key, and failing
++       that from the process's own environment, which its child processes inherit */
++    {
++        static const WCHAR render_mode_envW[] = {'P','R','O','T','O','N','M','A','C','_','G','A','M','E','_',
++                                                 'R','E','N','D','E','R','_','M','O','D','E','='};
++        const WCHAR *mode = NULL, *env = RtlGetCurrentPeb()->ProcessParameters->Environment;
++        unsigned int width = 0, height = 0;
++
++        if (!get_config_key( NULL, appkey, "RenderMode", buffer, sizeof(buffer) )) mode = buffer;
++        else
++        {
++            for ( ; env && *env; env += lstrlenW( env ) + 1)
++            {
++                if (wcsnicmp( env, render_mode_envW, ARRAY_SIZE(render_mode_envW) )) continue;
++                mode = env + ARRAY_SIZE(render_mode_envW);
++                break;
++            }
++        }
++        if (mode)
++        {
++            while (*mode >= '0' && *mode <= '9' && width < 100000) width = width * 10 + *mode++ - '0';
++            if (*mode == 'x' || *mode == 'X') mode++;
++            else width = 0;
++            while (*mode >= '0' && *mode <= '9' && height < 100000) height = height * 10 + *mode++ - '0';
++            if (!*mode && width >= 320 && height >= 200 && width <= 16384 && height <= 16384)
++            {
++                render_mode_width = width;
++                render_mode_height = height;
++                TRACE( "render mode %ux%u\n", width, height );
++            }
++        }
++    }
++
+ #undef IS_OPTION_TRUE
+ 
+     if (app_compat_flags)
+@@ -7546,6 +7711,10 @@
+         RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+         return FALSE;
+     }
++
++    /* ProtonMac: a process with a render mode stays DPI-unaware whatever it or its manifest asks for; a
++       DPI-aware process would see the real screen and the DPI instead of a smaller screen */
++    if (render_mode_width) context = NTUSER_DPI_UNAWARE;
+ 
+     if (InterlockedCompareExchange( &dpi_context, context, 0 ))
+     {

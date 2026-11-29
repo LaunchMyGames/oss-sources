@@ -1,0 +1,29 @@
+--- a/dlls/wow64win/user.c
++++ b/dlls/wow64win/user.c
+@@ -6416,6 +6416,25 @@
+         set_last_error32( ERROR_NOACCESS );
+         return FALSE;
+     }
++    error = RtlGetLastWin32Error();
++    TRACE( "PM171_ULW_VALUES hwnd=%#lx hdc_dst=%#lx hdc_src=%#lx key=%#lx flags=%#lx has_dst=%#lx dst_x=%#lx dst_y=%#lx has_size=%#lx size_cx=%#lx size_cy=%#lx has_src=%#lx src_x=%#lx src_y=%#lx has_blend=%#lx blend_op=%#lx blend_flags=%#lx blend_alpha=%#lx blend_format=%#lx has_dirty=%#lx dirty_left=%#lx dirty_top=%#lx dirty_right=%#lx dirty_bottom=%#lx\n",
++           (ULONG)(ULONG_PTR)hwnd, (ULONG)(ULONG_PTR)hdc_dst, (ULONG)(ULONG_PTR)hdc_src,
++           (ULONG)key, (ULONG)flags,
++           (ULONG)!!pts_dst, (ULONG)(LONG)(pts_dst ? owned_dst.x : 0),
++           (ULONG)(LONG)(pts_dst ? owned_dst.y : 0),
++           (ULONG)!!size, (ULONG)(LONG)(size ? owned_size.cx : 0),
++           (ULONG)(LONG)(size ? owned_size.cy : 0),
++           (ULONG)!!pts_src, (ULONG)(LONG)(pts_src ? owned_src.x : 0),
++           (ULONG)(LONG)(pts_src ? owned_src.y : 0),
++           (ULONG)!!blend, (ULONG)(blend ? owned_blend.BlendOp : 0),
++           (ULONG)(blend ? owned_blend.BlendFlags : 0),
++           (ULONG)(blend ? owned_blend.SourceConstantAlpha : 0),
++           (ULONG)(blend ? owned_blend.AlphaFormat : 0),
++           (ULONG)!!dirty, (ULONG)(LONG)(dirty ? owned_dirty.left : 0),
++           (ULONG)(LONG)(dirty ? owned_dirty.top : 0),
++           (ULONG)(LONG)(dirty ? owned_dirty.right : 0),
++           (ULONG)(LONG)(dirty ? owned_dirty.bottom : 0) );
++    RtlSetLastWin32Error( error );
+     ret = NtUserUpdateLayeredWindow( hwnd, hdc_dst, pts_dst ? &owned_dst : NULL,
+                                      size ? &owned_size : NULL, hdc_src, pts_src ? &owned_src : NULL,
+                                      key, blend ? &owned_blend : NULL, flags, dirty ? &owned_dirty : NULL );
+

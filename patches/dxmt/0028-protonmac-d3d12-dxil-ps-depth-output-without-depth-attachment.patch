@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac d3d12 helper <noreply@anthropic.com>
+Date: Tue, 10 Nov 2026 19:00:00 +0000
+Subject: [PATCH] d3d12: drop a DXIL pixel shader's depth output when the
+ pipeline has no depth attachment
+
+0043 for DXIL (SM 6.x) pixel shaders.  A PS that writes SV_Depth* in a
+pipeline whose DSVFormat is UNKNOWN made Metal refuse the DXIL pipeline
+("depthAttachmentPixelFormat is not valid and shader writes to depth").
+
+- DXIL2MSL_ARGS gains disable_depth_output (PS only).  It takes the four
+  bytes of padding after num_prev_linkage, so sizeof (64) and every other
+  offset are unchanged; a caller that zero-initialises the struct without
+  knowing the field leaves it 0, and an older converter ignores it (the
+  pipeline is then refused as before).  winemetal only passes the struct
+  through: winemetal.so and winemetal.dll build byte-identical.
+- InitializeDXIL sets it when the pipeline has no depth attachment and the
+  PS's output signature (OSG1 in a DXIL container) names SV_Depth*, the
+  check 0043 uses.  CompileDXIL forwards it.
+- The converter (Support/Repro/batch7/dxil/dxil2msl, locked separately in
+  ProtonMacDXILConverter.lock.json) maps it to SPIRV-Cross's
+  enable_frag_depth_builtin = false, which turns the depth output into a
+  local, as MoltenVK does for a subpass without depth, and keys its
+  conversion cache on it only when set, so existing entries stay valid.
+
+dxilprobe step 36, on a core0283 runtime clone: a DXIL PS (ps_depth.hlsl)
+that writes the root-constant colour and SV_Depth = 0.75 must draw green
+without a depth buffer, and with a D32 buffer cleared to 0.5 and a LESS
+test it must be rejected (the depth output kept).  With the stock
+d3d12.dll and converter, CreateGraphicsPipelineState fails with Metal's
+error; with this patch and the matching converter it passes, with the AIR
+and converter caches cold and warm, and steps 1-35 still pass.  airconv,
+d3d11.dll and dxgi.dll are unchanged.
+---
+ src/d3d12/d3d12_device.hpp            | 3 ++-
+ src/d3d12/d3d12_pipeline_graphics.cpp | 16 ++++++++++------
+ src/winemetal/dxil2msl.h              | 5 +++++
+ 3 files changed, 17 insertions(+), 7 deletions(-)
+
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -197,7 +197,8 @@
+       WMT::Device Device, D3D12_SHADER_BYTECODE Bytecode, ID3D12RootSignature *pRootSignature,
+       const struct DXIL2MSL_LINKAGE *pPrevLinkage, uint32_t NumPrevLinkage, struct DXIL2MSL_RESULT *pMeta,
+       WMT::Reference<WMT::Function> &Function, MTLD3D12DXILStageBindings &Bindings,
+-      const struct DXIL2MSL_INPUT_ELEMENT *pInputElements = nullptr, uint32_t NumInputElements = 0
++      const struct DXIL2MSL_INPUT_ELEMENT *pInputElements = nullptr, uint32_t NumInputElements = 0,
++      bool DisableDepthOutput = false
+   );
+ };
+ 
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -251,7 +251,7 @@
+     WMT::Device Device, D3D12_SHADER_BYTECODE Bytecode, ID3D12RootSignature *pRootSignature,
+     const DXIL2MSL_LINKAGE *pPrevLinkage, uint32_t NumPrevLinkage, DXIL2MSL_RESULT *pMeta,
+     WMT::Reference<WMT::Function> &Function, MTLD3D12DXILStageBindings &Bindings,
+-    const DXIL2MSL_INPUT_ELEMENT *pInputElements, uint32_t NumInputElements
++    const DXIL2MSL_INPUT_ELEMENT *pInputElements, uint32_t NumInputElements, bool DisableDepthOutput
+ ) {
+   DXIL2MSL_ARGS args{};
+   args.dxbc = Bytecode.pShaderBytecode;
+@@ -262,6 +262,7 @@
+   args.num_prev_linkage = NumPrevLinkage;
+   args.input_elements = pInputElements;
+   args.num_input_elements = NumInputElements;
++  args.disable_depth_output = DisableDepthOutput;
+ 
+   auto result = std::make_unique<DXIL2MSL_RESULT>();
+   if (DXILCompile(&args, result.get())) {
+@@ -484,10 +485,10 @@
+ }
+ 
+ /*
+- * Whether a DXBC pixel shader writes oDepth: its output signature (OSGN or OSG1) names SV_Depth,
+- * SV_DepthGreaterEqual or SV_DepthLessEqual. The parser folds those system values into UNDEFINED, so
+- * this matches the semantic. An unreadable signature counts as writing depth: disabling the depth output
+- * of a shader that has none changes nothing but the cache key.
++ * Whether a pixel shader writes oDepth: its output signature (OSGN or OSG1; DXIL containers carry OSG1
++ * too) names SV_Depth, SV_DepthGreaterEqual or SV_DepthLessEqual. The parser folds those system values
++ * into UNDEFINED, so this matches the semantic. An unreadable signature counts as writing depth: the
++ * flag is a no-op for a shader without oDepth, and only its cache key changes.
+  */
+ static bool
+ PixelShaderWritesDepth(D3D12_SHADER_BYTECODE Bytecode) {
+@@ -823,8 +824,11 @@
+       return hr;
+ 
+     if (pDesc->PS.pShaderBytecode) {
++      /* as for DXBC (CompilePixelShaderSM50): no depth attachment, so the converter drops SV_Depth* */
++      bool disable_depth_output =
++          info.depth_pixel_format == WMTPixelFormatInvalid && PixelShaderWritesDepth(pDesc->PS);
+       if (FAILED(hr = CompileDXIL(metal, pDesc->PS, pDesc->pRootSignature, vs_meta->linkage, vs_meta->num_linkage,
+-                                  nullptr, ps_func, DXILBindings[1])))
++                                  nullptr, ps_func, DXILBindings[1], nullptr, 0, disable_depth_output)))
+         return hr;
+     }
+ 
+diff --git a/src/winemetal/dxil2msl.h b/src/winemetal/dxil2msl.h
+--- a/src/winemetal/dxil2msl.h
++++ b/src/winemetal/dxil2msl.h
+@@ -100,6 +100,11 @@
+   /* PS only: the vertex stage's outputs (DXIL2MSL_RESULT.linkage of the VS). */
+   const struct DXIL2MSL_LINKAGE *prev_linkage;
+   uint32_t num_prev_linkage;
++  /* PS only, nonzero: the pipeline has no depth attachment, so the shader's SV_Depth* output is dropped
++   * (Metal refuses a pipeline whose fragment function writes depth without one; D3D12 discards it). It
++   * fills what was padding: sizeof and every other offset are unchanged, and a caller that
++   * zero-initialises the struct without knowing the field leaves it 0. */
++  uint32_t disable_depth_output;
+   /* VS only: the PSO's input layout; the converter emits vertex pulling from [[buffer(2)]]. */
+   const struct DXIL2MSL_INPUT_ELEMENT *input_elements;
+   uint32_t num_input_elements;
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,177 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -22,6 +22,7 @@
+ #include <assert.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <limits.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <string.h>
+@@ -242,6 +243,7 @@
+ 
+ #define PROTONMAC_SHADOW_ENV "PROTONMAC_SHADOW_ADDRESS_V1"
+ #define PROTONMAC_FIXED_IDENTITY_IMAGE_ENV "PROTONMAC_FIXED_IDENTITY_IMAGE_V1"
++#define PROTONMAC_PE_SHARED_SUBPAGE_PRIVATE_ENV "PROTONMAC_PE_SHARED_SUBPAGE_PRIVATE_V1"
+ #define PROTONMAC_KUSER_SHARED_DATA UINT64_C(0x000000007ffe0000)
+ #define PROTONMAC_SHADOW_GENERATION UINT64_C(2)
+ #define PROTONMAC_HOST_ALLOCATION_FLOOR UINT64_C(0x0000000400000000)
+@@ -255,6 +258,7 @@
+ 
+ static BOOL protonmac_shadow_enabled;
+ static BOOL protonmac_fixed_identity_image_enabled;
++static BOOL protonmac_pe_shared_subpage_private_enabled;
+ static BOOL protonmac_shadow_published;
+ static uintptr_t protonmac_shadow_aperture_base;
+ static uintptr_t protonmac_shadow_kuser_host;
+@@ -961,14 +965,18 @@
+ static void protonmac_shadow_init(void)
+ {
+     const char *value = getenv( PROTONMAC_SHADOW_ENV );
+     const char *fixed_identity = getenv( PROTONMAC_FIXED_IDENTITY_IMAGE_ENV );
++    const char *shared_subpage_private = getenv( PROTONMAC_PE_SHARED_SUBPAGE_PRIVATE_ENV );
+     void *aperture;
+     uintptr_t limit;
+ 
+     if (!value)
+     {
+         if (fixed_identity)
+             ERR( "%s requires active %s; fixed identity image mapping remains disabled\n",
+                  PROTONMAC_FIXED_IDENTITY_IMAGE_ENV, PROTONMAC_SHADOW_ENV );
++        if (shared_subpage_private)
++            ERR( "%s requires active %s; process-private PE shared-subpage fallback remains disabled\n",
++                 PROTONMAC_PE_SHARED_SUBPAGE_PRIVATE_ENV, PROTONMAC_SHADOW_ENV );
+         return;
+     }
+@@ -1113,15 +1121,25 @@
+     if (fixed_identity)
+     {
+         const char *medium_zone = getenv( "MallocMediumZone" );
+ 
+         if (strcmp( fixed_identity, "1" ))
+             ERR( "%s must be exactly 1; fixed identity image mapping remains disabled\n",
+                  PROTONMAC_FIXED_IDENTITY_IMAGE_ENV );
+         else if (!medium_zone || strcmp( medium_zone, "0" ))
+             ERR( "%s requires MallocMediumZone to be exactly 0; fixed identity image mapping remains disabled\n",
+                  PROTONMAC_FIXED_IDENTITY_IMAGE_ENV );
+         else protonmac_fixed_identity_image_enabled = TRUE;
+     }
++    if (shared_subpage_private)
++    {
++        if (strcmp( shared_subpage_private, "1" ))
++            ERR( "%s must be exactly 1; process-private PE shared-subpage fallback remains disabled\n",
++                 PROTONMAC_PE_SHARED_SUBPAGE_PRIVATE_ENV );
++        else if (host_page_size <= page_size)
++            ERR( "%s requires a host page larger than the Wine page; process-private PE shared-subpage fallback remains disabled\n",
++                 PROTONMAC_PE_SHARED_SUBPAGE_PRIVATE_ENV );
++        else protonmac_pe_shared_subpage_private_enabled = TRUE;
++    }
+ #else
+     (void)aperture;
+     (void)limit;
+@@ -6791,13 +6808,83 @@
+     return (IMAGE_BASE_RELOCATION *)reloc;  /* return address of next block */
+ }
+ 
++static BOOL protonmac_pe_shared_subpage_private_eligible( const struct file_view *view,
++                                                            const struct pe_image_info *image_info,
++                                                            const IMAGE_SECTION_HEADER *section,
++                                                            SIZE_T size, off_t offset )
++{
++    char *map_addr, *host_addr;
++    size_t map_size, host_size;
++
++    map_size = ROUND_SIZE( section->VirtualAddress, size, page_mask );
++    map_addr = ROUND_ADDR( (char *)view->base + section->VirtualAddress, page_mask );
++    host_addr = ROUND_ADDR( (char *)view->base + section->VirtualAddress, host_page_mask );
++    if (map_addr + map_size >= (char *)view->base + view->size) host_size = map_size;
++    else host_size = ROUND_SIZE( 0, map_size, host_page_mask );
++
++    return protonmac_pe_shared_subpage_private_enabled &&
++           protonmac_shadow_enabled &&
++           host_page_size == PM_SHADOW_HOST_SLOT_SIZE_V1 &&
++           page_size == PM_SHADOW_GUEST_PAGE_SIZE_V1 && host_page_size > page_size && size &&
++           image_info->machine == IMAGE_FILE_MACHINE_AMD64 &&
++           !(image_info->image_charact & IMAGE_FILE_DLL) &&
++           main_image_info.Machine == 0 &&
++           (section->Characteristics & (IMAGE_SCN_MEM_SHARED | IMAGE_SCN_MEM_WRITE)) ==
++           (IMAGE_SCN_MEM_SHARED | IMAGE_SCN_MEM_WRITE) &&
++           (host_addr != map_addr || host_size != map_size || ((UINT64)offset & host_page_mask));
++}
++
++/* This deliberately does not map the shared file.  Darwin cannot replace a
++ * 4 KiB PE subrange of a 16 KiB image page with a shared mapping.  The experimental
++ * fallback copies the exact shared-file bytes into the already-reserved image
++ * view, making this section process-private.  Final image protections remain
++ * the normal map_image_into_view() transaction below. */
++static NTSTATUS protonmac_copy_shared_subpage_private( struct file_view *view, int shared_fd,
++                                                        size_t start, size_t size, off_t offset )
++{
++    size_t granule_start, granule_end, granule_size, rounded_view_size;
++    ssize_t bytes;
++
++    if (!size || size > view->size || size > SSIZE_MAX || offset < 0 ||
++        (UINT64)offset > (UINT64)LLONG_MAX - (UINT64)size || start > view->size - size ||
++        size > ~(SIZE_T)0 - (start & host_page_mask) - host_page_mask ||
++        view->size > ~(SIZE_T)0 - host_page_mask)
++        return STATUS_INVALID_IMAGE_FORMAT;
++
++    granule_start = start & ~host_page_mask;
++    granule_size = ROUND_SIZE( start, size, host_page_mask );
++    rounded_view_size = ROUND_SIZE( 0, view->size, host_page_mask );
++    if (!granule_size || granule_start > rounded_view_size ||
++        granule_size > rounded_view_size - granule_start)
++        return STATUS_INVALID_IMAGE_FORMAT;
++    granule_end = granule_start + granule_size;
++
++    /* Do not update shared-file state or image vprot metadata here. */
++    if (mprotect( (char *)view->base + granule_start, granule_size, PROT_READ | PROT_WRITE ))
++    {
++        ERR_(module)( "Could not make private PE shared-subpage range %p-%p writable: %s\n",
++                      (char *)view->base + granule_start,
++                      (char *)view->base + granule_end, strerror( errno ) );
++        return STATUS_ACCESS_DENIED;
++    }
++    bytes = pread( shared_fd, (char *)view->base + start, size, offset );
++    if (bytes < 0 || (size_t)bytes != size)
++    {
++        ERR_(module)( "Could not exactly read private PE shared-subpage bytes at %p size %lx offset %lx: %s\n",
++                      (char *)view->base + start, size, (ULONG_PTR)offset,
++                      bytes < 0 ? strerror( errno ) : "short read" );
++        return STATUS_INVALID_IMAGE_FORMAT;
++    }
++    return STATUS_SUCCESS;
++}
++
+ 
+ /***********************************************************************
+  *           map_image_into_view
+  *
+  * Map an executable (PE format) image into an existing view.
+  * virtual_mutex must be held by caller.
+  */
+ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRING *nt_name, int fd,
+                                      struct pe_image_info *image_info, USHORT machine,
+                                      int shared_fd, BOOL removable )
+@@ -6920,6 +7007,21 @@
+                             debugstr_us(nt_name), sec[i].Name, ptr + sec[i].VirtualAddress,
+                             sec[i].PointerToRawData, (int)pos, file_size, map_size,
+                             sec[i].Characteristics );
++            if (protonmac_pe_shared_subpage_private_eligible( view, image_info, &sec[i], map_size, pos ))
++            {
++                TRACE_(module)( "%s copying process-private shared-subpage section %.8s at %p off %x size %lx\n",
++                                debugstr_us(nt_name), sec[i].Name, ptr + sec[i].VirtualAddress,
++                                (int)pos, map_size );
++                if (protonmac_copy_shared_subpage_private( view, shared_fd, sec[i].VirtualAddress,
++                                                           map_size, pos ) != STATUS_SUCCESS)
++                {
++                    ERR_(module)( "Could not copy process-private shared-subpage section %s %.8s\n",
++                                  debugstr_us(nt_name), sec[i].Name );
++                    goto done;
++                }
++                pos += map_size;
++                continue;
++            }
+             if (map_file_into_view( view, shared_fd, sec[i].VirtualAddress, map_size, pos,
+                                     VPROT_COMMITTED | VPROT_READ | VPROT_WRITE, FALSE ) != STATUS_SUCCESS)
+             {

@@ -1,0 +1,414 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -97,6 +97,7 @@
+ #include "wine/protonmac_wow64_dispatch_v1.h"
+ #include "wine/protonmac_wow64_stack_transaction_v1.h"
+ #include "wine/protonmac_wow64_thread_memory_v2.h"
++#include "wine/protonmac_wow64_gdi_shared_v1.h"
+ #include "wine/protonmac_wow64_opengl_lifecycle_v1.h"
+ #include "wine/protonmac_wow64_macdrv_lifecycle_v1.h"
+ 
+@@ -109,6 +110,7 @@
+ C_ASSERT( sizeof(PMWOW64MacdrvInitV1) == PM_WOW64_MACDRV_MAX_ARGUMENT_BYTES_V1 );
+ C_ASSERT( sizeof(PMWOW64MacdrvQuitV1) == 16 );
+ C_ASSERT( sizeof(PMWOW64MacdrvNativeProviderV1) == 48 );
++C_ASSERT( sizeof(PMWOW64GdiSharedMemoryV1) == 40 );
+ #include "wine/rbtree.h"
+ #include "unix_private.h"
+ #include "wine/debug.h"
+@@ -301,6 +303,7 @@
+ 
+ #define PROTONMAC_WOW64_BOOTSTRAP_IMAGE_LIMIT 32
+ #define PROTONMAC_WOW64_BOOTSTRAP_OBJECT_LIMIT 16
++#define PROTONMAC_WOW64_BOOTSTRAP_OBJECT_COUNT 7
+ #define PROTONMAC_WOW64_BOOTSTRAP_BLOCK_SIZE 0x4000
+ 
+ enum protonmac_wow64_shadow_object_kind
+@@ -310,7 +313,8 @@
+     PROTONMAC_WOW64_SHADOW_OBJECT_PEB32_BLOCK,
+     PROTONMAC_WOW64_SHADOW_OBJECT_TEB32_BLOCK,
+     PROTONMAC_WOW64_SHADOW_OBJECT_APISET,
+-    PROTONMAC_WOW64_SHADOW_OBJECT_BOP
++    PROTONMAC_WOW64_SHADOW_OBJECT_BOP,
++    PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED
+ };
+ 
+ /* The existing image descriptors remain specialised because their PE
+@@ -2827,11 +2831,11 @@
+ 
+ static BOOL protonmac_wow64_bootstrap_prerequisites_locked(void)
+ {
+-    unsigned int counts[PROTONMAC_WOW64_SHADOW_OBJECT_BOP + 1] = { 0 };
++    unsigned int counts[PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED + 1] = { 0 };
+     unsigned int i;
+ 
+     if (!protonmac_wow64_shadow_image_count ||
+-        protonmac_wow64_shadow_object_count != 6)
++        protonmac_wow64_shadow_object_count != PROTONMAC_WOW64_BOOTSTRAP_OBJECT_COUNT)
+         return FALSE;
+     for (i = 0; i < protonmac_wow64_shadow_object_count; ++i)
+     {
+@@ -2839,12 +2843,12 @@
+             protonmac_wow64_shadow_objects[i].kind;
+ 
+         if (kind < PROTONMAC_WOW64_SHADOW_OBJECT_PARAMS ||
+-            kind > PROTONMAC_WOW64_SHADOW_OBJECT_BOP)
++            kind > PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED)
+             return FALSE;
+         ++counts[kind];
+     }
+     for (i = PROTONMAC_WOW64_SHADOW_OBJECT_PARAMS;
+-         i <= PROTONMAC_WOW64_SHADOW_OBJECT_BOP; ++i)
++         i <= PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED; ++i)
+         if (counts[i] != 1) return FALSE;
+     return TRUE;
+ }
+@@ -3381,15 +3385,71 @@
+     return status;
+ }
+ 
++/* The GDI table is the aperture backing itself.  It has no high staging
++ * allocation: win32u.so writes the native aperture alias directly, so a
++ * bootstrap copy or later source refresh would make guest readers stale. */
++static NTSTATUS protonmac_wow64_add_gdi_shared_object_locked( ULONG_PTR *guest_base )
++{
++    struct protonmac_wow64_shadow_object object =
++        { PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED };
++    const SIZE_T size = PM_WOW64_GDI_SHARED_SIZE_V1;
++    const SIZE_T reserve_size = ROUND_SIZE( 0, size, granularity_mask );
++    const SIZE_T page_count = size / PM_SHADOW_GUEST_PAGE_SIZE_V1;
++    const SIZE_T governed_count = protonmac_shadow_governed_size( size ) /
++                                      PM_SHADOW_GUEST_PAGE_SIZE_V1;
++    ULONG_PTR base;
++    NTSTATUS status;
++
++    if (!guest_base || size & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1) ||
++        !reserve_size || reserve_size > UINT32_MAX ||
++        protonmac_wow64_find_object_kind_locked(
++            PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED ))
++        return STATUS_INVALID_DEVICE_STATE;
++    if (!(object.page_vprot = malloc( governed_count ))) return STATUS_NO_MEMORY;
++    memset( object.page_vprot, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED, page_count );
++    memset( object.page_vprot + page_count, 0, governed_count - page_count );
++    if ((status = protonmac_wow64_find_free_guest_range_locked( reserve_size, UINT32_MAX, &base )))
++        goto done;
++    if (!base || (base & granularity_mask) || base > UINT32_MAX ||
++        reserve_size > UINT32_MAX - base)
++    {
++        status = STATUS_NO_MEMORY;
++        goto done;
++    }
++    if ((status = protonmac_wow64_prepare_guest_slots_locked( base, size )))
++        goto done;
++
++    object.guest_base = base;
++    object.size = size;
++    object.reserve_size = reserve_size;
++    if ((status = protonmac_wow64_insert_object_locked( &object )))
++    {
++        if (protonmac_wow64_release_guest_slots_locked( base, size ))
++            status = STATUS_ACCESS_DENIED;
++        goto done;
++    }
++    object.page_vprot = NULL;
++    *guest_base = base;
++    status = STATUS_SUCCESS;
++done:
++    free( object.page_vprot );
++    return status;
++}
++
++static BOOL protonmac_wow64_object_has_vprot_locked(
++    const struct protonmac_wow64_shadow_object *object, BYTE expected );
++
+ static NTSTATUS protonmac_wow64_canonicalize_initial_blocks_locked( TEB *teb )
+ {
+     struct protonmac_wow64_shadow_object *params, *stack, *peb_block;
+-    struct protonmac_wow64_shadow_object *teb_block, *apiset;
++    struct protonmac_wow64_shadow_object *teb_block, *apiset, *gdi_shared;
+     struct protonmac_wow64_shadow_image *main_image;
+     ULONG guest_peb32_address, guest_teb32_address;
+     ULONG activation_stack, frame_list_cache;
+     PEB32 *guest_peb32;
+     TEB32 *guest_teb32;
++    PEB64 *guest_peb64;
++    ULONG64 *guest_teb64_peb;
+     WOW_TEB *source_teb32;
+ 
+     params = protonmac_wow64_find_object_kind_locked(
+@@ -3402,9 +3462,11 @@
+         PROTONMAC_WOW64_SHADOW_OBJECT_TEB32_BLOCK );
+     apiset = protonmac_wow64_find_object_kind_locked(
+         PROTONMAC_WOW64_SHADOW_OBJECT_APISET );
++    gdi_shared = protonmac_wow64_find_object_kind_locked(
++        PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED );
+     main_image = protonmac_wow64_find_host_image_locked( peb->ImageBaseAddress );
+     source_teb32 = get_wow_teb( teb );
+-    if (!params || !stack || !peb_block || !teb_block || !apiset || !main_image ||
++    if (!params || !stack || !peb_block || !teb_block || !apiset || !gdi_shared || !main_image ||
+         !source_teb32 || stack->owner_teb != teb ||
+         peb_block->size != PROTONMAC_WOW64_BOOTSTRAP_BLOCK_SIZE ||
+         teb_block->size != PROTONMAC_WOW64_BOOTSTRAP_BLOCK_SIZE ||
+@@ -3413,7 +3475,16 @@
+         main_image->size > UINT32_MAX - main_image->guest_base ||
+         params->guest_base > UINT32_MAX || params->size > UINT32_MAX - params->guest_base ||
+         stack->guest_base > UINT32_MAX || stack->size > UINT32_MAX - stack->guest_base ||
+-        apiset->guest_base > UINT32_MAX || apiset->size > UINT32_MAX - apiset->guest_base)
++        apiset->guest_base > UINT32_MAX || apiset->size > UINT32_MAX - apiset->guest_base ||
++        !gdi_shared->guest_base || (gdi_shared->guest_base & granularity_mask) ||
++        gdi_shared->guest_base > UINT32_MAX ||
++        gdi_shared->size != PM_WOW64_GDI_SHARED_SIZE_V1 ||
++        gdi_shared->reserve_size != ROUND_SIZE( 0, gdi_shared->size, granularity_mask ) ||
++        gdi_shared->size > PM_SHADOW_IDENTITY_FLOOR_V1 - gdi_shared->guest_base ||
++        gdi_shared->host_base || gdi_shared->host_view || gdi_shared->owner_teb ||
++        gdi_shared->owns_host_view || gdi_shared->host_sealed ||
++        !protonmac_wow64_object_has_vprot_locked(
++            gdi_shared, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED ))
+         return STATUS_NOT_MAPPED_VIEW;
+     if (wow_peb->ImageBaseAddress != main_image->guest_base ||
+         wow_peb->ProcessParameters != params->guest_base ||
+@@ -3432,13 +3503,21 @@
+                                                       sizeof(*guest_peb32) );
+     guest_teb32 = protonmac_wow64_guest_span_locked( guest_teb32_address,
+                                                       sizeof(*guest_teb32) );
+-    if (!guest_peb32 || !guest_teb32) return STATUS_NO_MEMORY;
++    guest_peb64 = protonmac_wow64_guest_span_locked( peb_block->guest_base,
++                                                      sizeof(*guest_peb64) );
++    guest_teb64_peb = protonmac_wow64_guest_span_locked(
++        teb_block->guest_base + offsetof( TEB64, Peb ), sizeof(*guest_teb64_peb) );
++    if (!guest_peb32 || !guest_teb32 || !guest_peb64 || !guest_teb64_peb)
++        return STATUS_NO_MEMORY;
+ 
+     /* Only the detached aperture snapshots are canonicalized.  The native
+      * PEB/PEB32 and TEB/TEB32 blocks remain live, writable Wine state. */
+     guest_peb32->ImageBaseAddress = main_image->guest_base;
+     guest_peb32->ProcessParameters = params->guest_base;
+     guest_peb32->ApiSetMap = apiset->guest_base;
++    guest_peb32->GdiSharedHandleTable = gdi_shared->guest_base;
++    guest_peb64->GdiSharedHandleTable = gdi_shared->guest_base;
++    *guest_teb64_peb = peb_block->guest_base;
+ 
+     activation_stack = guest_teb32_address + offsetof( TEB32, ActivationContextStack );
+     frame_list_cache = activation_stack +
+@@ -6535,6 +6614,17 @@
+                     memcmp( bop, "\xcd\x2e\xcd\x2e", 4 ) ||
+                     !protonmac_wow64_object_has_vprot_locked(
+                         object, VPROT_READ | VPROT_EXEC | VPROT_COMMITTED ))
++                    status = STATUS_INVALID_DEVICE_STATE;
++            }
++            else if (object->kind == PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED)
++            {
++                if (object->host_base || object->host_view || object->owner_teb ||
++                    object->owns_host_view || object->host_sealed ||
++                    object->size != PM_WOW64_GDI_SHARED_SIZE_V1 ||
++                    object->reserve_size != ROUND_SIZE( 0, object->size,
++                                                        granularity_mask ) ||
++                    !protonmac_wow64_object_has_vprot_locked(
++                        object, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED ))
+                     status = STATUS_INVALID_DEVICE_STATE;
+             }
+             else status = STATUS_INVALID_DEVICE_STATE;
+@@ -6685,6 +6775,8 @@
+             apiset_size = ROUND_SIZE( 0, map->Size, page_mask );
+             if (!apiset_size || apiset_size > UINT32_MAX) status = STATUS_NO_MEMORY;
+         }
++        if (!status)
++            status = protonmac_wow64_add_gdi_shared_object_locked( &guest_base );
+         if (!status)
+             status = protonmac_wow64_add_snapshot_object_locked(
+                 PROTONMAC_WOW64_SHADOW_OBJECT_PEB32_BLOCK, wow_peb,
+@@ -6797,8 +6889,65 @@
+              !protonmac_wow64_object_has_vprot_locked(
+                  object, VPROT_READ | VPROT_EXEC | VPROT_COMMITTED )))
+             return FALSE;
++        if (object->kind == PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED &&
++            (!object->guest_base || object->guest_base >= PM_SHADOW_IDENTITY_FLOOR_V1 ||
++             (object->guest_base & granularity_mask) ||
++             object->host_base || object->host_view || object->owner_teb ||
++             object->owns_host_view || object->host_sealed ||
++             object->size != PM_WOW64_GDI_SHARED_SIZE_V1 ||
++             object->reserve_size != ROUND_SIZE( 0, object->size, granularity_mask ) ||
++             object->size > PM_SHADOW_IDENTITY_FLOOR_V1 - object->guest_base ||
++             !protonmac_wow64_object_has_vprot_locked(
++                 object, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED )))
++            return FALSE;
+     }
+     return TRUE;
++}
++
++/* Native-only win32u accessor.  A normal Wine route reports unsupported;
++ * once C7 shadow mode was selected, an incomplete or mismatched catalog is a
++ * hard failure so win32u must not silently allocate a disconnected table. */
++NTSTATUS virtual_protonmac_get_wow64_gdi_shared_v1( PMWOW64GdiSharedMemoryV1 *memory )
++{
++    struct protonmac_wow64_shadow_object *object;
++    uintptr_t host;
++    NTSTATUS status = STATUS_INVALID_DEVICE_STATE;
++    sigset_t sigset;
++
++    if (!memory || memory->struct_size != sizeof(*memory) ||
++        memory->abi_version != PM_WOW64_GDI_SHARED_ABI_VERSION_V1 ||
++        memory->guest_address || memory->host_address || memory->size || memory->reserved)
++        return STATUS_INVALID_PARAMETER;
++    if (!protonmac_shadow_enabled || !is_wow64() || !wow_peb)
++        return STATUS_NOT_SUPPORTED;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    object = protonmac_wow64_find_object_kind_locked(
++        PROTONMAC_WOW64_SHADOW_OBJECT_GDI_SHARED );
++    if (protonmac_wow64_shadow_catalog_ready_locked() && object &&
++        !object->host_base && !object->host_view && !object->owner_teb &&
++        !object->owns_host_view && !object->host_sealed &&
++        object->guest_base && object->guest_base < PM_SHADOW_IDENTITY_FLOOR_V1 &&
++        !(object->guest_base & granularity_mask) &&
++        object->size == PM_WOW64_GDI_SHARED_SIZE_V1 &&
++        object->reserve_size == ROUND_SIZE( 0, object->size, granularity_mask ) &&
++        object->size <= PM_SHADOW_IDENTITY_FLOOR_V1 - object->guest_base &&
++        protonmac_wow64_object_has_vprot_locked(
++            object, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED ))
++    {
++        host = protonmac_shadow_host_address( object->guest_base );
++        if (host >= protonmac_shadow_aperture_base &&
++            host <= protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1 &&
++            object->size <= protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1 - host)
++        {
++            memory->guest_address = object->guest_base;
++            memory->host_address = host;
++            memory->size = object->size;
++            status = STATUS_SUCCESS;
++        }
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return status;
+ }
+ 
+ #if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
+@@ -11512,12 +11661,13 @@
+ #ifdef _WIN64
+     const SIZE_T size = 0x10000, count = size >> 12;
+     struct protonmac_wow64_dynamic_shadow_object *dynamic = NULL;
+-    struct protonmac_wow64_shadow_object *stack;
++    struct protonmac_wow64_shadow_object *stack, *peb_block;
+     struct protonmac_wow64_shadow_object object =
+         { PROTONMAC_WOW64_SHADOW_OBJECT_TEB32_BLOCK };
+     struct file_view *view = NULL;
+     WOW_TEB *native;
+     TEB32 *guest;
++    ULONG64 *guest_teb64_peb;
+     BYTE *pages = NULL;
+     BYTE *map_state = NULL;
+     ULONG_PTR base;
+@@ -11563,9 +11713,16 @@
+     object.host_base = view->base; object.host_view = view; object.owner_teb = teb;
+     object.owns_host_view = TRUE;
+     guest = protonmac_wow64_guest_span_locked( base, sizeof(*guest) );
++    guest_teb64_peb = protonmac_wow64_guest_span_locked(
++        base + teb_offset + offsetof( TEB64, Peb ), sizeof(*guest_teb64_peb) );
+     stack = protonmac_wow64_find_object_owner_locked(
+         PROTONMAC_WOW64_SHADOW_OBJECT_STACK32, teb );
+-    if (!guest || !stack || !protonmac_wow64_bootstrap_descriptor.guest_peb32)
++    peb_block = protonmac_wow64_find_object_kind_locked(
++        PROTONMAC_WOW64_SHADOW_OBJECT_PEB32_BLOCK );
++    if (!guest || !guest_teb64_peb || !stack ||
++        !peb_block || peb_block->guest_base > UINT32_MAX - PM_SHADOW_GUEST_PAGE_SIZE_V1 ||
++        protonmac_wow64_bootstrap_descriptor.guest_peb32 !=
++            peb_block->guest_base + PM_SHADOW_GUEST_PAGE_SIZE_V1)
+     { status = STATUS_INVALID_DEVICE_STATE; goto failed_slots; }
+     memcpy( guest, native, sizeof(*guest) );
+     guest->Tib.Self = base;
+@@ -11580,6 +11737,8 @@
+         guest->ActivationContextStack.FrameListCache.Flink;
+     guest->StaticUnicodeString.Buffer = base + offsetof( TEB32, StaticUnicodeBuffer );
+     guest->DeallocationStack = stack->guest_base;
++    guest->GdiBatchCount = base + teb_offset;
++    *guest_teb64_peb = peb_block->guest_base;
+     pthread_mutex_lock( &protonmac_wow64_mutable_epoch_mutex );
+     if (protonmac_wow64_mutable_validate_update_locked(
+             &protonmac_wow64_mutable_shadow_provider,
+--- a/dlls/win32u/gdiobj.c
++++ b/dlls/win32u/gdiobj.c
+@@ -28,6 +28,8 @@
+ #include <stdio.h>
+ #include <pthread.h>
+ 
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
+ #include "windef.h"
+ #include "winbase.h"
+ #include "wingdi.h"
+@@ -39,10 +41,13 @@
+ #include "ntgdi_private.h"
+ #include "wine/debug.h"
+ #include "wine/unixlib.h"
++#include "wine/protonmac_wow64_gdi_shared_v1.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(gdi);
+ 
+ #define FIRST_GDI_HANDLE 32
++
++C_ASSERT( sizeof(GDI_SHARED_MEMORY) == PM_WOW64_GDI_SHARED_SIZE_V1 );
+ 
+ static GDI_SHARED_MEMORY *gdi_shared;
+ static GDI_HANDLE_ENTRY *next_free;
+@@ -565,6 +570,23 @@
+ {
+     SIZE_T size = sizeof(*gdi_shared);
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++    PMWOW64GdiSharedMemoryV1 memory =
++        { sizeof(memory), PM_WOW64_GDI_SHARED_ABI_VERSION_V1 };
++    NTSTATUS status = virtual_protonmac_get_wow64_gdi_shared_v1( &memory );
++
++    if (!status)
++    {
++        if (memory.size != sizeof(*gdi_shared) || !memory.guest_address ||
++            memory.guest_address > UINT32_MAX || memory.host_address <= UINT32_MAX)
++            return;
++        gdi_shared = (GDI_SHARED_MEMORY *)(UINT_PTR)memory.host_address;
++        RtlGetCurrentPeb()->GdiSharedHandleTable = gdi_shared;
++        next_unused = gdi_shared->Handles + FIRST_GDI_HANDLE;
++        return;
++    }
++    if (status != STATUS_NOT_SUPPORTED) return;
++#endif
+     if (NtAllocateVirtualMemory( GetCurrentProcess(), (void **)&gdi_shared, zero_bits,
+                                  &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
+         return;
+--- /dev/null
++++ b/include/wine/protonmac_wow64_gdi_shared_v1.h
+@@ -0,0 +1,25 @@
++/* ProtonMac native WoW64 GDI shared-table ABI, version 1.
++ * This is an ntdll.so-to-win32u.so private interface, not a PE export. */
++#ifndef __WINE_PROTONMAC_WOW64_GDI_SHARED_V1_H
++#define __WINE_PROTONMAC_WOW64_GDI_SHARED_V1_H
++
++#include <stdint.h>
++#include "winnt.h"
++
++#define PM_WOW64_GDI_SHARED_ABI_VERSION_V1 UINT32_C(0x00010000)
++#define PM_WOW64_GDI_SHARED_SIZE_V1 UINT64_C(0x00180000)
++
++typedef struct PMWOW64GdiSharedMemoryV1
++{
++    uint32_t struct_size, abi_version;
++    uint64_t guest_address, host_address, size;
++    uint64_t reserved;
++} PMWOW64GdiSharedMemoryV1;
++
++_Static_assert( sizeof(PMWOW64GdiSharedMemoryV1) == 40,
++                "PMWOW64GdiSharedMemoryV1 ABI size" );
++
++__attribute__((visibility("default")))
++NTSTATUS virtual_protonmac_get_wow64_gdi_shared_v1( PMWOW64GdiSharedMemoryV1 *memory );
++
++#endif
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1140,6 +1140,7 @@
+ 	wine/protonmac_shadow_copy_v2.h \
+ 	wine/protonmac_shadow_logical_protection_v1.h \
+ 	wine/protonmac_shadow_mutable_v2.h \
++	wine/protonmac_wow64_gdi_shared_v1.h \
+ 	wine/protonmac_wow64_internal_mutation_v1.h \
+ 	wine/protonmac_wow64_apc_v1.h \
+ 	wine/protonmac_wow64_borrowed_continue_v1.h \

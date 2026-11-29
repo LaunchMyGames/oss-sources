@@ -1,0 +1,484 @@
+diff --git a/dlls/ntdll/tests/virtual.c b/dlls/ntdll/tests/virtual.c
+index 5d34639cf7cd673162f84c2e21f02eac0b4f1aa1..e0fc591ed93557e6b5f6e5b9c4cc10b7e2b5e268 100644
+--- a/dlls/ntdll/tests/virtual.c
++++ b/dlls/ntdll/tests/virtual.c
+@@ -314,6 +314,9 @@ static void test_NtAllocateVirtualMemoryEx(void)
+     NTSTATUS status;
+     ULONG_PTR count;
+     void *addr1;
++#ifdef __x86_64__
++    BOOL singleton_jit_contract = FALSE;
++#endif
+ 
+     if (!pNtAllocateVirtualMemoryEx)
+     {
+@@ -665,9 +668,11 @@ static void test_NtAllocateVirtualMemoryEx(void)
+     ext[0].ULong = 0;
+     ext[1].Type = MemExtendedParameterAttributeFlags;
+     ext[1].ULong = 0;
+-    size = 0x10000;
++    /* Match FEX's process-lifetime arena request, including its placement
++       hint. Darwin must satisfy this with one kernel-selected MAP_JIT view. */
++    size = (SIZE_T)2 * 1024 * 1024 * 1024;
+     addr1 = NULL;
+-    status = pNtAllocateVirtualMemoryEx( NtCurrentProcess(), &addr1, &size, MEM_RESERVE,
++    status = pNtAllocateVirtualMemoryEx( NtCurrentProcess(), &addr1, &size, MEM_RESERVE | MEM_TOP_DOWN,
+                                          PAGE_EXECUTE_READWRITE, ext, 1 );
+     ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+     NtFreeVirtualMemory( NtCurrentProcess(), &addr1, &size, MEM_DECOMMIT );
+@@ -690,10 +695,102 @@ static void test_NtAllocateVirtualMemoryEx(void)
+         pRtlGetNativeSystemInformation( SystemCpuInformation, &cpu_info, sizeof(cpu_info), NULL );
+         if (cpu_info.ProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64)
+         {
++            ULONG old_protect;
++
+             ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+             if (pRtlIsEcCode) ok( pRtlIsEcCode( addr1 ), "not EC code %p\n", addr1 );
++
++            p2 = NULL;
++            size2 = 0x10000;
++            status = pNtAllocateVirtualMemoryEx( NtCurrentProcess(), (void **)&p2, &size2, MEM_RESERVE,
++                                                 PAGE_EXECUTE_READWRITE, ext, 1 );
++            singleton_jit_contract = status == STATUS_NOT_SUPPORTED;
++            ok(status == STATUS_SUCCESS || singleton_jit_contract,
++               "Unexpected second EC_CODE reserve status %08lx.\n", status);
++            if (status == STATUS_SUCCESS)
++            {
++                size2 = 0;
++                NtFreeVirtualMemory( NtCurrentProcess(), (void **)&p2, &size2, MEM_RELEASE );
++            }
++
++            if (singleton_jit_contract)
++            {
++                ok(!((ULONG_PTR)addr1 & 0x3fff), "MAP_JIT arena base %p is not 16 KiB aligned.\n", addr1);
++                status = NtQueryVirtualMemory( NtCurrentProcess(), addr1, MemoryBasicInformation,
++                                               &mbi, sizeof(mbi), NULL );
++                ok(status == STATUS_SUCCESS, "Unexpected MAP_JIT query status %08lx.\n", status);
++                ok(mbi.AllocationBase == addr1, "MAP_JIT allocation base %p, expected %p.\n",
++                   mbi.AllocationBase, addr1);
++                ok(mbi.RegionSize == size, "MAP_JIT region size %Iu, expected %Iu.\n",
++                   mbi.RegionSize, size);
++                ok(mbi.State == MEM_RESERVE, "MAP_JIT state %#lx.\n", mbi.State);
++            }
++
++            /* ProtonMac's Darwin host must use one process-wide MAP_JIT view. */
++            p = addr1;
++            size2 = 0x4000;
++            status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&p, 0, &size2, MEM_COMMIT,
++                                              PAGE_EXECUTE_READWRITE );
++            ok(status == STATUS_SUCCESS, "Unexpected in-view commit status %08lx.\n", status);
++
++            p3 = (char *)addr1 + 0x5000;
++            size2 = 0x1000;
++            status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&p3, 0, &size2, MEM_COMMIT,
++                                              PAGE_EXECUTE_READWRITE );
++            ok(status == STATUS_SUCCESS || (singleton_jit_contract && status == STATUS_NOT_SUPPORTED),
++               "Unexpected host-unaligned commit status %08lx.\n", status);
++
++            p = addr1;
++            size2 = 0x4000;
++            status = NtProtectVirtualMemory( NtCurrentProcess(), (void **)&p, &size2,
++                                             PAGE_EXECUTE_READWRITE, &old_protect );
++            ok(status == STATUS_SUCCESS, "Unexpected same-protection status %08lx.\n", status);
++            status = NtProtectVirtualMemory( NtCurrentProcess(), (void **)&p, &size2,
++                                             PAGE_EXECUTE_READ, &old_protect );
++            ok(status == STATUS_SUCCESS || (singleton_jit_contract && status == STATUS_NOT_SUPPORTED),
++               "Unexpected protection contraction status %08lx.\n", status);
++            status = NtFreeVirtualMemory( NtCurrentProcess(), (void **)&p, &size2, MEM_DECOMMIT );
++            ok(status == STATUS_SUCCESS || (singleton_jit_contract && status == STATUS_NOT_SUPPORTED),
++               "Unexpected in-view decommit status %08lx.\n", status);
++
++            /* An ordinary translated executable view must not consume the JIT marker. */
++            p2 = NULL;
++            size2 = 0x10000;
++            status = pNtAllocateVirtualMemoryEx( NtCurrentProcess(), (void **)&p2, &size2, MEM_RESERVE,
++                                                 PAGE_EXECUTE_READWRITE, NULL, 0 );
++            ok(status == STATUS_SUCCESS, "Unexpected ordinary reserve status %08lx.\n", status);
++            if (status == STATUS_SUCCESS)
++            {
++                size2 = 0;
++                NtFreeVirtualMemory( NtCurrentProcess(), (void **)&p2, &size2, MEM_RELEASE );
++            }
++
++            if (singleton_jit_contract)
++            {
++                p = (char *)addr1 + 0x4000;
++                size2 = 0x4000;
++                status = NtFreeVirtualMemory( NtCurrentProcess(), (void **)&p, &size2, MEM_RELEASE );
++                ok(status == STATUS_NOT_SUPPORTED, "Unexpected partial release status %08lx.\n", status);
++
++                p = addr1;
++                size2 = 0x4000;
++                status = NtFreeVirtualMemory( NtCurrentProcess(), (void **)&p, &size2,
++                                              MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER );
++                ok(status == STATUS_NOT_SUPPORTED, "Unexpected placeholder release status %08lx.\n", status);
++            }
++
+             size = 0;
+-            NtFreeVirtualMemory( NtCurrentProcess(), &addr1, &size, MEM_RELEASE );
++            status = NtFreeVirtualMemory( NtCurrentProcess(), &addr1, &size, MEM_RELEASE );
++            ok(status == STATUS_SUCCESS, "Unexpected full release status %08lx.\n", status);
++
++            if (singleton_jit_contract)
++            {
++                size = 0x10000;
++                addr1 = NULL;
++                status = pNtAllocateVirtualMemoryEx( NtCurrentProcess(), &addr1, &size, MEM_RESERVE,
++                                                     PAGE_EXECUTE_READWRITE, ext, 1 );
++                ok(status == STATUS_NOT_SUPPORTED, "Unexpected lifetime EC_CODE re-reserve status %08lx.\n", status);
++            }
+ 
+             size = 0x10000;
+             addr1 = NULL;
+@@ -704,8 +801,9 @@ static void test_NtAllocateVirtualMemoryEx(void)
+             size = 0x1000;
+             status = pNtAllocateVirtualMemoryEx( NtCurrentProcess(), &addr1, &size, MEM_COMMIT,
+                                                  PAGE_EXECUTE_READWRITE, ext, 1 );
+-            ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+-            if (pRtlIsEcCode)
++            ok(status == STATUS_SUCCESS || (singleton_jit_contract && status == STATUS_NOT_SUPPORTED),
++               "Unexpected EC_CODE promotion status %08lx.\n", status);
++            if (status == STATUS_SUCCESS && pRtlIsEcCode)
+             {
+                 ok( pRtlIsEcCode( addr1 ), "not EC code %p\n", addr1 );
+                 ok( !pRtlIsEcCode( (char *)addr1 + 0x1000 ), "EC code %p\n", (char *)addr1 + 0x1000 );
+@@ -716,12 +814,17 @@ static void test_NtAllocateVirtualMemoryEx(void)
+             ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+             if (pRtlIsEcCode)
+             {
+-                ok( pRtlIsEcCode( addr1 ), "not EC code %p\n", addr1 );
++                if (singleton_jit_contract) ok( !pRtlIsEcCode( addr1 ), "EC code %p\n", addr1 );
++                else ok( pRtlIsEcCode( addr1 ), "not EC code %p\n", addr1 );
+                 ok( !pRtlIsEcCode( (char *)addr1 + 0x1000 ), "EC code %p\n", (char *)addr1 + 0x1000 );
+             }
+ 
+             NtFreeVirtualMemory( NtCurrentProcess(), &addr1, &size, MEM_DECOMMIT );
+-            if (pRtlIsEcCode) ok( pRtlIsEcCode( addr1 ), "not EC code %p\n", addr1 );
++            if (pRtlIsEcCode)
++            {
++                if (singleton_jit_contract) ok( !pRtlIsEcCode( addr1 ), "EC code %p\n", addr1 );
++                else ok( pRtlIsEcCode( addr1 ), "not EC code %p\n", addr1 );
++            }
+ 
+             size = 0x2000;
+             ext[0].ULong = 0;
+@@ -730,7 +833,8 @@ static void test_NtAllocateVirtualMemoryEx(void)
+             ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+             if (pRtlIsEcCode)
+             {
+-                ok( pRtlIsEcCode( addr1 ), "not EC code %p\n", addr1 );
++                if (singleton_jit_contract) ok( !pRtlIsEcCode( addr1 ), "EC code %p\n", addr1 );
++                else ok( pRtlIsEcCode( addr1 ), "not EC code %p\n", addr1 );
+                 ok( !pRtlIsEcCode( (char *)addr1 + 0x1000 ), "EC code %p\n", (char *)addr1 + 0x1000 );
+             }
+ 
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index aa671d36b8ffcc48d18a8e60e8d5993049f5fcb9..2a3d7ec42f3f98255198669b6af26563e928c1c7 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -144,6 +144,12 @@ struct file_view
+ #define VPROT_SYSTEM           0x0200  /* system view (underlying mmap not under our control) */
+ #define VPROT_PLACEHOLDER      0x0400
+ #define VPROT_FREE_PLACEHOLDER 0x0800
++#define VPROT_JIT              0x1000  /* anonymous Darwin MAP_JIT view */
++
++C_ASSERT( !(VPROT_JIT & 0xff) );
++C_ASSERT( !(VPROT_JIT & (VPROT_ARM64EC | VPROT_SYSTEM | VPROT_PLACEHOLDER |
++                          VPROT_FREE_PLACEHOLDER | SEC_FILE | SEC_IMAGE | SEC_RESERVE |
++                          SEC_COMMIT | SEC_NOCACHE | SEC_WRITECOMBINE)) );
+ 
+ /* Conversion from VPROT_* to Win32 flags */
+ static const BYTE VIRTUAL_Win32Flags[16] =
+@@ -201,6 +207,9 @@ static void *working_set_limit   = (void *)0x7fff0000;
+ static void *host_addr_space_limit;  /* top of the host virtual address space */
+ 
+ static struct file_view *arm64ec_view;
++#if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
++static BOOL darwin_jit_consumed;
++#endif
+ 
+ ULONG_PTR user_space_wow_limit = 0;
+ struct _KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
+@@ -282,11 +291,17 @@ void *anon_mmap_fixed( void *start, size_t size, int prot, int flags )
+ }
+ 
+ /* allocate anonymous mmap() memory at any address */
+-void *anon_mmap_alloc( size_t size, int prot )
++static void *anon_mmap_alloc_flags( size_t size, int prot, int flags )
+ {
+     assert( !(size & host_page_mask) );
+ 
+-    return mmap( NULL, size, prot, MAP_PRIVATE | MAP_ANON, -1, 0 );
++    return mmap( NULL, size, prot, MAP_PRIVATE | MAP_ANON | flags, -1, 0 );
++}
++
++/* allocate ordinary anonymous mmap() memory at any address */
++void *anon_mmap_alloc( size_t size, int prot )
++{
++    return anon_mmap_alloc_flags( size, prot, 0 );
+ }
+ 
+ #ifdef USE_UFFD_WRITEWATCH
+@@ -2283,7 +2298,8 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
+     }
+     else
+     {
+-        if (enable_write_exceptions && is_vprot_exec_write( vprot )) vprot |= VPROT_WRITEWATCH;
++        if (enable_write_exceptions && !(view->protect & VPROT_JIT) && is_vprot_exec_write( vprot ))
++            vprot |= VPROT_WRITEWATCH;
+         else if (use_kernel_writewatch && view->protect & VPROT_WRITEWATCH) vprot &= ~VPROT_WRITEWATCH;
+         set_page_vprot( base, size, vprot );
+     }
+@@ -2300,8 +2316,21 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
+ {
+     unsigned int vprot;
+     NTSTATUS status;
++    char *ptr;
+ 
+     if ((status = get_vprot_flags( protect, &vprot, view->protect & SEC_IMAGE ))) return status;
++    if (view->protect & VPROT_JIT)
++    {
++        const BYTE expected = VPROT_READ | VPROT_WRITE | VPROT_EXEC | VPROT_COMMITTED;
++
++        /* Hardened Darwin permits the initial PROT_NONE -> RWX expansion, but
++           rejects later protection contraction.  Only a verified no-op is safe. */
++        if ((UINT_PTR)base & host_page_mask || size & host_page_mask) return STATUS_NOT_SUPPORTED;
++        if (vprot != (VPROT_READ | VPROT_WRITE | VPROT_EXEC)) return STATUS_NOT_SUPPORTED;
++        for (ptr = base; ptr < (char *)base + size; ptr += page_size)
++            if (get_page_vprot( ptr ) != expected) return STATUS_NOT_SUPPORTED;
++        return STATUS_SUCCESS;
++    }
+     if (is_view_valloc( view ))
+     {
+         if (vprot & VPROT_WRITECOPY) return STATUS_INVALID_PAGE_PROTECTION;
+@@ -2317,6 +2346,42 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
+ }
+ 
+ 
++/***********************************************************************
++ *           commit_jit_pages
++ *
++ * Perform the sole supported protection transition for a MAP_JIT view:
++ * previously uncommitted PROT_NONE pages become RWX exactly once.
++ */
++#if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
++static NTSTATUS commit_jit_pages( struct file_view *view, void *base, SIZE_T size, ULONG protect )
++{
++    unsigned int vprot;
++    NTSTATUS status;
++    char *ptr;
++    BYTE old_vprot;
++
++    assert( view->protect & VPROT_JIT );
++    if ((UINT_PTR)base & host_page_mask || size & host_page_mask) return STATUS_NOT_SUPPORTED;
++    if ((status = get_vprot_flags( protect, &vprot, FALSE ))) return status;
++    if (vprot != (VPROT_READ | VPROT_WRITE | VPROT_EXEC)) return STATUS_NOT_SUPPORTED;
++    old_vprot = get_page_vprot( base );
++    for (ptr = base; ptr < (char *)base + size; ptr += page_size)
++        if ((get_page_vprot( ptr ) & VPROT_COMMITTED) || get_page_vprot( ptr ) != old_vprot)
++            return STATUS_NOT_SUPPORTED;
++
++    /* The host-aligned uniform range is changed by one mprotect call.  Restore
++       Wine metadata if that atomic one-way expansion fails. */
++    set_page_vprot( base, size, vprot | VPROT_COMMITTED );
++    if (mprotect_range( base, size, 0, 0 ))
++    {
++        set_page_vprot( base, size, old_vprot );
++        return STATUS_ACCESS_DENIED;
++    }
++    return STATUS_SUCCESS;
++}
++#endif
++
++
+ /***********************************************************************
+  *           commit_arm64ec_map
+  *
+@@ -2542,6 +2607,10 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+     int unix_prot = get_unix_prot( vprot );
+     NTSTATUS status;
+ 
++#if !defined(__APPLE__) || !defined(__aarch64__) || !defined(MAP_JIT)
++    assert( !(vprot & VPROT_JIT) );
++#endif
++
+     if (!align_mask) align_mask = granularity_mask;
+     assert( align_mask >= host_page_mask );
+ 
+@@ -2549,6 +2618,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+     {
+         struct file_view *view;
+ 
++        if (vprot & VPROT_JIT) return STATUS_NOT_SUPPORTED;
+         if (!(view = find_view( base, 0 ))) return STATUS_INVALID_PARAMETER;
+         if (view->base != base || view->size != size) return STATUS_CONFLICTING_ADDRESSES;
+         if (!(view->protect & VPROT_FREE_PLACEHOLDER)) return STATUS_INVALID_PARAMETER;
+@@ -2573,6 +2643,53 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+ 
+     unix_prot &= ~PROT_EXEC;
+ 
++#if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
++    if (vprot & VPROT_JIT)
++    {
++        size_t host_size = ROUND_SIZE( 0, size, host_page_mask );
++
++        /* Darwin rejects MAP_FIXED | MAP_JIT.  Let mmap choose the address for
++           the sole process-lifetime JIT view, then register that exact range
++           in Wine.  Unlike ordinary VirtualAlloc views, this private EC_CODE
++           arena is therefore host-page aligned rather than necessarily 64K
++           aligned; FEX validates and suballocates it at the 16K host granule.
++           MEM_TOP_DOWN is only a placement hint and cannot be honored by this
++           API. Never retry after mmap succeeds, even when its address is
++           unusable. */
++        if (base) return STATUS_NOT_SUPPORTED;
++        if (darwin_jit_consumed)
++        {
++            WARN( "refusing another MAP_JIT view base %p size %p; the process JIT region is already consumed\n",
++                  base, (void *)size );
++            return STATUS_NOT_SUPPORTED;
++        }
++        /* Fail closed for the lifetime of the process, including a failed
++           mmap or unusable kernel-selected address. */
++        darwin_jit_consumed = TRUE;
++        if ((ptr = anon_mmap_alloc_flags( host_size, unix_prot, MAP_JIT )) == MAP_FAILED)
++        {
++            status = (errno == ENOMEM) ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
++            ERR( "MAP_JIT mmap error %s, size %p, unix_prot %#x\n",
++                 strerror(errno), (void *)host_size, unix_prot );
++            return status;
++        }
++        if ((UINT_PTR)ptr & host_page_mask || ptr < address_space_start ||
++            is_beyond_limit( ptr, host_size, user_space_limit ) ||
++            is_beyond_limit( ptr, host_size, host_addr_space_limit ) ||
++            (limit_low && ptr < (void *)limit_low) ||
++            (limit_high && ((UINT_PTR)ptr > limit_high ||
++                            host_size - 1 > limit_high - (UINT_PTR)ptr)))
++        {
++            WARN( "kernel-selected MAP_JIT view %p-%p is outside the requested address limits\n",
++                  ptr, (char *)ptr + host_size );
++            munmap( ptr, host_size );
++            return STATUS_NO_MEMORY;
++        }
++        TRACE( "got kernel-selected MAP_JIT view %p-%p\n", ptr, (char *)ptr + size );
++        goto done;
++    }
++#endif
++
+     if (base)
+     {
+         if (is_beyond_limit( base, size, address_space_limit )) return STATUS_WORKING_SET_LIMIT_RANGE;
+@@ -2764,6 +2881,10 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size
+ {
+     char *host_end, *host_start = (char *)ROUND_SIZE( 0, base, host_page_mask );
+ 
++    /* Contracting a hardened MAP_JIT mapping back to PROT_NONE fails on
++       Darwin, and remapping would consume a second JIT region. */
++    if (view->protect & VPROT_JIT) return STATUS_NOT_SUPPORTED;
++
+     if (!size)
+     {
+         size = view->size;
+@@ -2787,6 +2908,7 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size
+ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size_t size )
+ {
+     assert( size < view->size );
++    assert( !(view->protect & VPROT_JIT) );
+ 
+     if (view->base != base && base + size != (char *)view->base + view->size)
+     {
+@@ -2836,6 +2958,7 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
+ {
+     NTSTATUS status;
+ 
++    if (view->protect & VPROT_JIT) return STATUS_NOT_SUPPORTED;
+     if (!size) return STATUS_INVALID_PARAMETER_3;
+     if (!(view->protect & VPROT_PLACEHOLDER)) return STATUS_CONFLICTING_ADDRESSES;
+     if (view->protect & VPROT_FREE_PLACEHOLDER && size == view->size) return STATUS_CONFLICTING_ADDRESSES;
+@@ -2882,6 +3005,8 @@ static NTSTATUS free_pages( struct file_view *view, char *base, size_t size )
+         return STATUS_SUCCESS;
+     }
+ 
++    if (view->protect & VPROT_JIT) return STATUS_NOT_SUPPORTED;
++
+     /* new view needs to start on page boundary */
+ 
+     if (view->base == base)  /* shrink from the start */
+@@ -5347,7 +5472,8 @@ void virtual_enable_write_exceptions( BOOL enable )
+     if (!enable_write_exceptions && enable)  /* change all existing views */
+     {
+         WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
+-            if (set_page_vprot_exec_write_protect( view->base, view->size ))
++            if (!(view->protect & VPROT_JIT) &&
++                set_page_vprot_exec_write_protect( view->base, view->size ))
+                 mprotect_range( view->base, view->size, 0, 0 );
+     }
+     enable_write_exceptions = enable;
+@@ -5484,6 +5610,23 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+ 
+     if (type & MEM_RESERVE_PLACEHOLDER && (protect != PAGE_NOACCESS)) return STATUS_INVALID_PARAMETER;
+     if (!arm64ec_view && (attributes & MEM_EXTENDED_PARAMETER_EC_CODE)) return STATUS_INVALID_PARAMETER;
++#if defined(__APPLE__) && defined(__aarch64__)
++    if (attributes & MEM_EXTENDED_PARAMETER_EC_CODE)
++    {
++# ifndef MAP_JIT
++        WARN( "ARM64EC code allocation requires MAP_JIT support on Darwin\n" );
++        return STATUS_NOT_SUPPORTED;
++# else
++        if (!size || base || align || !(type & MEM_RESERVE) || (type & ~(MEM_RESERVE | MEM_TOP_DOWN)) ||
++            protect != PAGE_EXECUTE_READWRITE || (size & host_page_mask))
++        {
++            WARN( "MAP_JIT requires a base-null, default-alignment, reserve-only PAGE_EXECUTE_READWRITE arena, "
++                  "base %p align %p type %#x protect %#x\n", base, (void *)align, type, protect );
++            return STATUS_NOT_SUPPORTED;
++        }
++# endif
++    }
++#endif
+ 
+     /* Reserve the memory */
+ 
+@@ -5497,6 +5640,9 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+             if (type & MEM_WRITE_WATCH) vprot |= VPROT_WRITEWATCH;
+             if (type & MEM_RESERVE_PLACEHOLDER) vprot |= VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
+             if (protect & PAGE_NOCACHE) vprot |= SEC_NOCACHE;
++#if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
++            if (attributes & MEM_EXTENDED_PARAMETER_EC_CODE) vprot |= VPROT_JIT;
++#endif
+ 
+             if (vprot & VPROT_WRITECOPY) status = STATUS_INVALID_PAGE_PROTECTION;
+             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
+@@ -5513,6 +5659,9 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+     else if (type & MEM_RESET)
+     {
+         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
++#if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
++        else if (view->protect & VPROT_JIT) status = STATUS_NOT_SUPPORTED;
++#endif
+         else madvise( base, size, MADV_DONTNEED );
+     }
+     else  /* commit the pages */
+@@ -5520,6 +5669,16 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
+         else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
+         else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
++#if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
++        else if (view->protect & VPROT_JIT)
++            status = commit_jit_pages( view, base, size, protect );
++        else if ((attributes & MEM_EXTENDED_PARAMETER_EC_CODE) && !(view->protect & VPROT_JIT))
++        {
++            WARN( "EC_CODE commit %p-%p is outside the sole MAP_JIT view\n",
++                  base, (char *)base + size );
++            status = STATUS_NOT_SUPPORTED;
++        }
++#endif
+         else if (!(status = set_protection( view, base, size, protect )) && (view->protect & SEC_RESERVE))
+         {
+             SERVER_START_REQ( add_mapping_committed_range )
+@@ -7284,6 +7443,7 @@ static NTSTATUS set_dirty_state_information( ULONG_PTR count, MEMORY_RANGE_ENTRY
+             ret = STATUS_MEMORY_NOT_ALLOCATED;
+             break;
+         }
++        if (view->protect & VPROT_JIT) continue;
+         if (use_kernel_writewatch) reset_write_watches( base, size );
+         else if (set_page_vprot_exec_write_protect( base, size ))
+             mprotect_range( base, size, 0, 0 );

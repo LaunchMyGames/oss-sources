@@ -1,0 +1,67 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] win32u: start the session in an emulated render mode
+
+  With display modes emulated (0667) a game that asks for a lower mode
+  renders at it and the picture is scaled to the screen, by DXMT's MetalFX
+  fit for Direct3D 11/12 and by the Mac driver's MetalFX for Vulkan
+  (0668).  A game that simply uses the desktop's mode renders at the
+  screen's full resolution, which a slower Mac cannot hold.
+
+  PROTONMAC_RENDER_MODE=<width>x<height> makes the primary display's
+  emulated current mode start at that size, so the whole session (Steam
+  and every game that follows the desktop mode) renders at it and is
+  scaled up.  The mode is taken only from win32u's emulated mode list,
+  only when it is smaller than the real mode, and only when the display
+  has no current mode yet, so a mode a program sets later stays, and a
+  reset returns to this mode because it is also what gets recorded as
+  the registry mode.  Unset, nothing changes.
+
+  Checked on a Mac mini M1 (1920x1080) with a scratch win32u.so in a
+  private clone of core0308: a probe reads the screen size as 1280x720
+  with the variable set to 1280x720, and as 1920x1080 with it unset or
+  set to 3840x2160.  Not yet run in a pipeline build or with a game.
+
+---
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -2345,11 +2345,40 @@
+     }
+     else
+     {
++        BOOL fresh = FALSE;
++
+         if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &virtual ) || is_detached_mode( &virtual ))
++        {
+             virtual = physical;
++            fresh = TRUE;
++        }
+ 
+         if ((virtual_modes = get_virtual_modes( current, &physical, host_modes, host_modes_count, &virtual_count )))
+         {
++            /* ProtonMac: PROTONMAC_RENDER_MODE=<width>x<height> starts the session's primary display in that
++               emulated mode, so games render at it and the Mac driver (with DXMT or its own MetalFX) scales the
++               picture to the real screen.  Only a mode from the emulated list that is smaller than the real one
++               is taken, and only when the display has no current mode yet: a mode a program set later stays. */
++            if (fresh && ctx->is_primary)
++            {
++                const char *env = getenv( "PROTONMAC_RENDER_MODE" );
++                unsigned int width = 0, height = 0, i;
++
++                if (env && sscanf( env, "%ux%u", &width, &height ) == 2 &&
++                    width <= physical.dmPelsWidth && height <= physical.dmPelsHeight &&
++                    (width < physical.dmPelsWidth || height < physical.dmPelsHeight))
++                {
++                    for (i = 0; i < virtual_count; i++)
++                    {
++                        if (virtual_modes[i].dmPelsWidth != width || virtual_modes[i].dmPelsHeight != height) continue;
++                        if (virtual_modes[i].dmBitsPerPel != physical.dmBitsPerPel) continue;
++                        if (virtual_modes[i].dmDisplayOrientation != physical.dmDisplayOrientation) continue;
++                        virtual.dmPelsWidth = width;
++                        virtual.dmPelsHeight = height;
++                        break;
++                    }
++                }
++            }
+             modes_count = virtual_count;
+             modes = virtual_modes;
+             current = &virtual;

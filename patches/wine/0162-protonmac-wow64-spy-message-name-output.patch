@@ -1,0 +1,120 @@
+--- a/dlls/wow64win/user.c
++++ b/dlls/wow64win/user.c
+@@ -4419,40 +4419,72 @@
+             ci.stateButton = ci32->stateButton;
+             ci.hwndCombo   = LongToHandle( ci32->hwndCombo );
+             ci.hwndItem    = LongToHandle( ci32->hwndItem );
+             ci.hwndList    = LongToHandle( ci32->hwndList );
+             ret = NtUserMessageCall( hwnd, msg, wparam, (LPARAM)&ci, result_info, type, ansi );
+             ci32->cbSize      = ci.cbSize;
+             ci32->rcItem      = ci.rcItem;
+             ci32->rcButton    = ci.rcButton;
+             ci32->stateButton = ci.stateButton;
+             ci32->hwndCombo   = HandleToLong( ci.hwndCombo );
+             ci32->hwndItem    = HandleToLong( ci.hwndItem );
+             ci32->hwndList    = HandleToLong( ci.hwndList );
+             return ret;
+         }
+ 
+     default:
+         return NtUserMessageCall( hwnd, msg, wparam, lparam, result_info, type, ansi );
+     }
+ }
+ 
++/* SpyGetMsgName has a bounded ANSI output, not a scalar result_info. */
++static LRESULT protonmac_spy_message_name_32to64( HWND hwnd, UINT msg, ULONG wparam,
++                                                ULONG lparam, void *result_info,
++                                                UINT type, BOOL ansi )
++{
++    char ignored = 0, *buffer;
++    ULONG bytes;
++    LRESULT ret;
++
++    /* Native Unix lstrcpynA interprets its count as UINT; only zero skips output. */
++    if (!wparam)
++        return NtUserMessageCall( hwnd, msg, wparam, lparam, &ignored, type, ansi );
++    if (!result_info || ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( result_info ), 1,
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE | PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY,
++            &ignored )) goto noaccess;
++    if (!(buffer = Wow64AllocateTemp( wparam )))
++    {
++        set_last_error32( ERROR_NOT_ENOUGH_MEMORY );
++        return 0;
++    }
++    buffer[0] = buffer[wparam - 1] = 0;
++    ret = NtUserMessageCall( hwnd, msg, wparam, lparam, buffer, type, ansi );
++    for (bytes = 0; bytes + 1 < wparam && buffer[bytes]; ++bytes) {}
++    ++bytes;  /* Copy only the string and its terminator, not untouched capacity. */
++    if (ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( result_info ), bytes,
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE, buffer )) goto noaccess;
++    return ret;
++noaccess:
++    set_last_error32( ERROR_NOACCESS );
++    return 0;
++}
++
+ NTSTATUS WINAPI wow64_NtUserMessageCall( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+     UINT msg = get_ulong( &args );
+     ULONG wparam = get_ulong( &args );
+     ULONG lparam = get_ulong( &args );
+     void *result_info = get_ptr( &args );
+     UINT type = get_ulong ( &args );
+     BOOL ansi = get_ulong( &args );
+ 
+     switch (type)
+     {
+     case NtUserGetDispatchParams:
+     case NtUserCallWindowProc:
+         {
+             struct win_proc_params32 params32;
+             struct win_proc_params params = {0};
+ 
+             C_ASSERT( sizeof(params32) == 44 );
+             if (!result_info || ProtonMacWow64CopyGuestMemoryV1( PtrToUlong( result_info ),
+@@ -4520,42 +4552,42 @@
+             ret = message_call_32to64( hwnd, msg, wparam, lparam, &params, type, ansi );
+             params32->result = params.result;
+             return ret;
+         }
+ 
+     case NtUserSendMessageCallback:
+         {
+             struct
+             {
+                 ULONG callback;
+                 ULONG data;
+             } *params32 = result_info;
+             struct send_message_callback_params params;
+ 
+             params.callback = UlongToPtr( params32->callback );
+             params.data = params32->data;
+             return message_call_32to64( hwnd, msg, wparam, lparam, &params, type, ansi );
+         }
+ 
+     case NtUserSpyGetMsgName:
+-        /* no argument conversion */
+-        return NtUserMessageCall( hwnd, msg, wparam, lparam, result_info, type, ansi );
++        return protonmac_spy_message_name_32to64( hwnd, msg, wparam, lparam,
++                                                  result_info, type, ansi );
+ 
+     case NtUserImeDriverCall:
+         {
+             struct
+             {
+                 ULONG himc;
+                 ULONG state;
+                 ULONG compstr;
+                 ULONG key_consumed;
+             } *params32 = result_info;
+             struct ime_driver_call_params params;
+             if (msg == WINE_IME_POST_UPDATE) ERR( "Unexpected WINE_IME_POST_UPDATE message\n" );
+             params.himc = UlongToPtr( params32->himc );
+             params.state = UlongToPtr( params32->state );
+             params.compstr = UlongToPtr( params32->compstr );
+             params.key_consumed = UlongToPtr( params32->key_consumed );
+             return NtUserMessageCall( hwnd, msg, wparam, lparam, &params, type, ansi );
+         }
+ 
+     case NtUserSystemTrayCall:

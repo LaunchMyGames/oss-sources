@@ -1,0 +1,227 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] win32u, gdi32: D3DKMT{Get,Set}ProcessSchedulingPriorityClass
+
+  OBS Studio (1905180) imports gdi32.D3DKMTSetProcessSchedulingPriorityClass
+  and calls it right after creating its D3D11 device (on DXMT) with
+  (GetCurrentProcess(), D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME).  gdi32 had
+  no such export, so the loader bound it to an "unimplemented function" stub
+  and OBS aborted with exception 80000100 as soon as the user pressed
+  "Launch Anyway" on its Wine warning.
+
+  Upstream Wine (11.11) still has both NtGdiDdDDI* entry points as
+  "@ stub -syscall".  Implement them as semi-stubs: Set validates the class
+  and returns STATUS_SUCCESS (GPU scheduling priority is not something the
+  Metal backends expose), Get reports NORMAL.  Adds the enum and prototypes,
+  the gdi32 forwards, the PE syscall wrappers, the wow64win thunks, and the
+  regenerated win32syscalls.h (tools/make_specfiles).
+
+  Verified: OBS 32.2.2 reaches its main window; a Color source renders in
+  the preview at 30/30 FPS (agent run obs-w1).
+
+---
+--- a/include/ddk/d3dkmthk.h
++++ b/include/ddk/d3dkmthk.h
+@@ -755,6 +755,16 @@
+         } DUMMYSTRUCTNAME;
+     } DUMMYUNIONNAME;
+ } D3DKMT_SETQUEUEDLIMIT;
++
++typedef enum _D3DKMT_SCHEDULINGPRIORITYCLASS
++{
++    D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE,
++    D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL,
++    D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL,
++    D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL,
++    D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH,
++    D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME,
++} D3DKMT_SCHEDULINGPRIORITYCLASS;
+ 
+ typedef enum _D3DKMT_ESCAPETYPE
+ {
+@@ -1267,6 +1277,8 @@
+ NTSTATUS WINAPI D3DKMTQueryVideoMemoryInfo(D3DKMT_QUERYVIDEOMEMORYINFO *desc);
+ NTSTATUS WINAPI D3DKMTReleaseKeyedMutex( D3DKMT_RELEASEKEYEDMUTEX *params );
+ NTSTATUS WINAPI D3DKMTReleaseKeyedMutex2( D3DKMT_RELEASEKEYEDMUTEX2 *params );
++NTSTATUS WINAPI D3DKMTGetProcessSchedulingPriorityClass(HANDLE process, D3DKMT_SCHEDULINGPRIORITYCLASS *priority);
++NTSTATUS WINAPI D3DKMTSetProcessSchedulingPriorityClass(HANDLE process, D3DKMT_SCHEDULINGPRIORITYCLASS priority);
+ NTSTATUS WINAPI D3DKMTSetQueuedLimit(D3DKMT_SETQUEUEDLIMIT *desc);
+ NTSTATUS WINAPI D3DKMTSetVidPnSourceOwner(const D3DKMT_SETVIDPNSOURCEOWNER *desc);
+ NTSTATUS WINAPI D3DKMTShareObjects( UINT count, const D3DKMT_HANDLE *handles, OBJECT_ATTRIBUTES *attr, UINT access, HANDLE *handle );
+--- a/include/ntgdi.h
++++ b/include/ntgdi.h
+@@ -558,6 +558,8 @@
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIQueryVideoMemoryInfo( D3DKMT_QUERYVIDEOMEMORYINFO *desc );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIReleaseKeyedMutex( D3DKMT_RELEASEKEYEDMUTEX *params );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIReleaseKeyedMutex2( D3DKMT_RELEASEKEYEDMUTEX2 *params );
++W32KAPI NTSTATUS WINAPI NtGdiDdDDIGetProcessSchedulingPriorityClass( HANDLE process, D3DKMT_SCHEDULINGPRIORITYCLASS *priority );
++W32KAPI NTSTATUS WINAPI NtGdiDdDDISetProcessSchedulingPriorityClass( HANDLE process, D3DKMT_SCHEDULINGPRIORITYCLASS priority );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDISetQueuedLimit( D3DKMT_SETQUEUEDLIMIT *desc );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDISetVidPnSourceOwner( const D3DKMT_SETVIDPNSOURCEOWNER *desc );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIShareObjects( UINT count, const D3DKMT_HANDLE *handles, OBJECT_ATTRIBUTES *attr, UINT access, HANDLE *handle );
+--- a/dlls/gdi32/gdi32.spec
++++ b/dlls/gdi32/gdi32.spec
+@@ -136,6 +136,7 @@
+ @ stdcall D3DKMTOpenSyncObjectFromNtHandle2(ptr) win32u.NtGdiDdDDIOpenSyncObjectFromNtHandle2
+ @ stdcall D3DKMTOpenSyncObjectNtHandleFromName(ptr) win32u.NtGdiDdDDIOpenSyncObjectNtHandleFromName
+ @ stdcall D3DKMTOpenSynchronizationObject(ptr) win32u.NtGdiDdDDIOpenSynchronizationObject
++@ stdcall D3DKMTGetProcessSchedulingPriorityClass(long ptr) win32u.NtGdiDdDDIGetProcessSchedulingPriorityClass
+ @ stdcall D3DKMTQueryAdapterInfo(ptr) win32u.NtGdiDdDDIQueryAdapterInfo
+ @ stdcall D3DKMTQueryResourceInfo(ptr) win32u.NtGdiDdDDIQueryResourceInfo
+ @ stdcall D3DKMTQueryResourceInfoFromNtHandle(ptr) win32u.NtGdiDdDDIQueryResourceInfoFromNtHandle
+@@ -143,6 +144,7 @@
+ @ stdcall D3DKMTQueryVideoMemoryInfo(ptr) win32u.NtGdiDdDDIQueryVideoMemoryInfo
+ @ stdcall D3DKMTReleaseKeyedMutex(ptr) win32u.NtGdiDdDDIReleaseKeyedMutex
+ @ stdcall D3DKMTReleaseKeyedMutex2(ptr) win32u.NtGdiDdDDIReleaseKeyedMutex2
++@ stdcall D3DKMTSetProcessSchedulingPriorityClass(long long) win32u.NtGdiDdDDISetProcessSchedulingPriorityClass
+ @ stdcall D3DKMTSetQueuedLimit(ptr) win32u.NtGdiDdDDISetQueuedLimit
+ @ stdcall D3DKMTSetVidPnSourceOwner(ptr) win32u.NtGdiDdDDISetVidPnSourceOwner
+ @ stdcall D3DKMTShareObjects(long ptr ptr long ptr) win32u.NtGdiDdDDIShareObjects
+--- a/dlls/win32u/win32u.spec
++++ b/dlls/win32u/win32u.spec
+@@ -275,7 +275,7 @@
+ @ stub -syscall NtGdiDdDDIGetPresentQueueEvent
+ @ stub -syscall NtGdiDdDDIGetProcessDeviceRemovalSupport
+ @ stub -syscall NtGdiDdDDIGetProcessSchedulingPriorityBand
+-@ stub -syscall NtGdiDdDDIGetProcessSchedulingPriorityClass
++@ stdcall -syscall NtGdiDdDDIGetProcessSchedulingPriorityClass(long ptr)
+ @ stub -syscall NtGdiDdDDIGetResourcePresentPrivateDriverData
+ @ stub -syscall NtGdiDdDDIGetRuntimeData
+ @ stub -syscall NtGdiDdDDIGetScanLine
+@@ -360,7 +360,7 @@
+ @ stub -syscall NtGdiDdDDISetMonitorColorSpaceTransform
+ @ stub -syscall NtGdiDdDDISetProcessDeviceRemovalSupport
+ @ stub -syscall NtGdiDdDDISetProcessSchedulingPriorityBand
+-@ stub -syscall NtGdiDdDDISetProcessSchedulingPriorityClass
++@ stdcall -syscall NtGdiDdDDISetProcessSchedulingPriorityClass(long long)
+ @ stdcall -syscall NtGdiDdDDISetQueuedLimit(ptr)
+ @ stub -syscall NtGdiDdDDISetStablePowerState
+ @ stub -syscall NtGdiDdDDISetStereoEnabled
+--- a/dlls/win32u/main.c
++++ b/dlls/win32u/main.c
+@@ -423,6 +423,16 @@
+ NTSTATUS SYSCALL_API NtGdiDdDDIReleaseKeyedMutex2( D3DKMT_RELEASEKEYEDMUTEX2 *params )
+ {
+     SYSCALL_FUNC( NtGdiDdDDIReleaseKeyedMutex2 );
++}
++
++NTSTATUS SYSCALL_API NtGdiDdDDIGetProcessSchedulingPriorityClass( HANDLE process, D3DKMT_SCHEDULINGPRIORITYCLASS *priority )
++{
++    SYSCALL_FUNC( NtGdiDdDDIGetProcessSchedulingPriorityClass );
++}
++
++NTSTATUS SYSCALL_API NtGdiDdDDISetProcessSchedulingPriorityClass( HANDLE process, D3DKMT_SCHEDULINGPRIORITYCLASS priority )
++{
++    SYSCALL_FUNC( NtGdiDdDDISetProcessSchedulingPriorityClass );
+ }
+ 
+ NTSTATUS SYSCALL_API NtGdiDdDDISetQueuedLimit( D3DKMT_SETQUEUEDLIMIT *desc )
+--- a/dlls/win32u/d3dkmt.c
++++ b/dlls/win32u/d3dkmt.c
+@@ -789,6 +789,28 @@
+     }
+ 
+     WARN( "Failed to find Vulkan physical device\n" );
++    return STATUS_SUCCESS;
++}
++
++/******************************************************************************
++ *           NtGdiDdDDIGetProcessSchedulingPriorityClass    (win32u.@)
++ */
++NTSTATUS WINAPI NtGdiDdDDIGetProcessSchedulingPriorityClass( HANDLE process, D3DKMT_SCHEDULINGPRIORITYCLASS *priority )
++{
++    FIXME( "(%p, %p): semi-stub\n", process, priority );
++    if (!priority) return STATUS_INVALID_PARAMETER;
++    *priority = D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL;
++    return STATUS_SUCCESS;
++}
++
++/******************************************************************************
++ *           NtGdiDdDDISetProcessSchedulingPriorityClass    (win32u.@)
++ */
++NTSTATUS WINAPI NtGdiDdDDISetProcessSchedulingPriorityClass( HANDLE process, D3DKMT_SCHEDULINGPRIORITYCLASS priority )
++{
++    FIXME( "(%p, %d): stub\n", process, priority );
++    if (priority < D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE || priority > D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME)
++        return STATUS_INVALID_PARAMETER;
+     return STATUS_SUCCESS;
+ }
+ 
+--- a/dlls/win32u/win32syscalls.h
++++ b/dlls/win32u/win32syscalls.h
+@@ -277,7 +277,7 @@
+     SYSCALL_ENTRY( 0x1111, NtGdiDdDDIGetPresentQueueEvent, 0 ) \
+     SYSCALL_ENTRY( 0x1112, NtGdiDdDDIGetProcessDeviceRemovalSupport, 0 ) \
+     SYSCALL_ENTRY( 0x1113, NtGdiDdDDIGetProcessSchedulingPriorityBand, 0 ) \
+-    SYSCALL_ENTRY( 0x1114, NtGdiDdDDIGetProcessSchedulingPriorityClass, 0 ) \
++    SYSCALL_ENTRY( 0x1114, NtGdiDdDDIGetProcessSchedulingPriorityClass, 8 ) \
+     SYSCALL_ENTRY( 0x1115, NtGdiDdDDIGetResourcePresentPrivateDriverData, 0 ) \
+     SYSCALL_ENTRY( 0x1116, NtGdiDdDDIGetRuntimeData, 0 ) \
+     SYSCALL_ENTRY( 0x1117, NtGdiDdDDIGetScanLine, 0 ) \
+@@ -362,7 +362,7 @@
+     SYSCALL_ENTRY( 0x1166, NtGdiDdDDISetMonitorColorSpaceTransform, 0 ) \
+     SYSCALL_ENTRY( 0x1167, NtGdiDdDDISetProcessDeviceRemovalSupport, 0 ) \
+     SYSCALL_ENTRY( 0x1168, NtGdiDdDDISetProcessSchedulingPriorityBand, 0 ) \
+-    SYSCALL_ENTRY( 0x1169, NtGdiDdDDISetProcessSchedulingPriorityClass, 0 ) \
++    SYSCALL_ENTRY( 0x1169, NtGdiDdDDISetProcessSchedulingPriorityClass, 8 ) \
+     SYSCALL_ENTRY( 0x116a, NtGdiDdDDISetQueuedLimit, 4 ) \
+     SYSCALL_ENTRY( 0x116b, NtGdiDdDDISetStablePowerState, 0 ) \
+     SYSCALL_ENTRY( 0x116c, NtGdiDdDDISetStereoEnabled, 0 ) \
+@@ -1819,7 +1819,7 @@
+     SYSCALL_ENTRY( 0x1111, NtGdiDdDDIGetPresentQueueEvent, 0 ) \
+     SYSCALL_ENTRY( 0x1112, NtGdiDdDDIGetProcessDeviceRemovalSupport, 0 ) \
+     SYSCALL_ENTRY( 0x1113, NtGdiDdDDIGetProcessSchedulingPriorityBand, 0 ) \
+-    SYSCALL_ENTRY( 0x1114, NtGdiDdDDIGetProcessSchedulingPriorityClass, 0 ) \
++    SYSCALL_ENTRY( 0x1114, NtGdiDdDDIGetProcessSchedulingPriorityClass, 16 ) \
+     SYSCALL_ENTRY( 0x1115, NtGdiDdDDIGetResourcePresentPrivateDriverData, 0 ) \
+     SYSCALL_ENTRY( 0x1116, NtGdiDdDDIGetRuntimeData, 0 ) \
+     SYSCALL_ENTRY( 0x1117, NtGdiDdDDIGetScanLine, 0 ) \
+@@ -1904,7 +1904,7 @@
+     SYSCALL_ENTRY( 0x1166, NtGdiDdDDISetMonitorColorSpaceTransform, 0 ) \
+     SYSCALL_ENTRY( 0x1167, NtGdiDdDDISetProcessDeviceRemovalSupport, 0 ) \
+     SYSCALL_ENTRY( 0x1168, NtGdiDdDDISetProcessSchedulingPriorityBand, 0 ) \
+-    SYSCALL_ENTRY( 0x1169, NtGdiDdDDISetProcessSchedulingPriorityClass, 0 ) \
++    SYSCALL_ENTRY( 0x1169, NtGdiDdDDISetProcessSchedulingPriorityClass, 16 ) \
+     SYSCALL_ENTRY( 0x116a, NtGdiDdDDISetQueuedLimit, 8 ) \
+     SYSCALL_ENTRY( 0x116b, NtGdiDdDDISetStablePowerState, 0 ) \
+     SYSCALL_ENTRY( 0x116c, NtGdiDdDDISetStereoEnabled, 0 ) \
+@@ -3311,7 +3311,6 @@
+     SYSCALL_STUB( NtGdiDdDDIGetPresentQueueEvent ) \
+     SYSCALL_STUB( NtGdiDdDDIGetProcessDeviceRemovalSupport ) \
+     SYSCALL_STUB( NtGdiDdDDIGetProcessSchedulingPriorityBand ) \
+-    SYSCALL_STUB( NtGdiDdDDIGetProcessSchedulingPriorityClass ) \
+     SYSCALL_STUB( NtGdiDdDDIGetResourcePresentPrivateDriverData ) \
+     SYSCALL_STUB( NtGdiDdDDIGetRuntimeData ) \
+     SYSCALL_STUB( NtGdiDdDDIGetScanLine ) \
+@@ -3375,7 +3374,6 @@
+     SYSCALL_STUB( NtGdiDdDDISetMonitorColorSpaceTransform ) \
+     SYSCALL_STUB( NtGdiDdDDISetProcessDeviceRemovalSupport ) \
+     SYSCALL_STUB( NtGdiDdDDISetProcessSchedulingPriorityBand ) \
+-    SYSCALL_STUB( NtGdiDdDDISetProcessSchedulingPriorityClass ) \
+     SYSCALL_STUB( NtGdiDdDDISetStablePowerState ) \
+     SYSCALL_STUB( NtGdiDdDDISetStereoEnabled ) \
+     SYSCALL_STUB( NtGdiDdDDISetSyncRefreshCountWaitTarget ) \
+--- a/dlls/wow64win/gdi.c
++++ b/dlls/wow64win/gdi.c
+@@ -1807,6 +1807,22 @@
+     status = NtGdiDdDDIReleaseKeyedMutex2( &desc );
+ 
+     return status;
++}
++
++NTSTATUS WINAPI wow64_NtGdiDdDDIGetProcessSchedulingPriorityClass( UINT *args )
++{
++    HANDLE process = get_handle( &args );
++    D3DKMT_SCHEDULINGPRIORITYCLASS *priority = get_ptr( &args );
++
++    return NtGdiDdDDIGetProcessSchedulingPriorityClass( process, priority );
++}
++
++NTSTATUS WINAPI wow64_NtGdiDdDDISetProcessSchedulingPriorityClass( UINT *args )
++{
++    HANDLE process = get_handle( &args );
++    D3DKMT_SCHEDULINGPRIORITYCLASS priority = get_ulong( &args );
++
++    return NtGdiDdDDISetProcessSchedulingPriorityClass( process, priority );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtGdiDdDDISetQueuedLimit( UINT *args )

@@ -1,0 +1,69 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: keep the Steam overlay's hooks out of d3d12.dll
+
+  0649 lets the Steam overlay patch the x64 fast-forward thunks of
+  ARM64EC images, so its hooks install in x64 games.  In a Direct3D 12
+  game the overlay then hooks the Direct3D 12 swap chain and command
+  queue and draws through them, and DXMT's Direct3D 12 shows a black
+  picture: Peolesa (Godot 4.7, Direct3D 12) and Cyberpunk 2077 scored
+  "no painted frame" on core0307 and passed on core0304.
+
+  Bisected on the Mac mini M1 with Peolesa on Direct3D 12, same bottle:
+  core0304 draws; core0306 is black; core0306 with core0304's DXMT is
+  black; core0306 with core0304's ntdll.so (core0306 without 0649)
+  draws.
+
+  Pages of the image whose export name is d3d12.dll now keep refusing
+  the writable request, as every hook target did before 0649.  The
+  overlay's Direct3D 12 hooks fail to install, as on core0304, and its
+  other hooks (Direct3D 11/DXGI, user32, kernel32) are unaffected.
+
+  Verified on the same machine: core0307 with this ntdll.so draws
+  Peolesa on Direct3D 12.  The overlay in a Direct3D 11 game has not
+  been rechecked with this build.
+
+---
+--- a/dlls/ntdll/unix/virtual.c	2026-11-19 23:41:51
++++ b/dlls/ntdll/unix/virtual.c	2026-11-19 23:41:51
+@@ -6080,6 +6080,31 @@
+ }
+ 
+ 
++/* ProtonMac: whether an image view is the module with this export name.  The Steam overlay patches the x64 thunks
++   of Direct3D 12 entry points once it is allowed to; drawing through its Direct3D 12 hooks leaves DXMT's
++   Direct3D 12 games with a black picture, so pages of d3d12.dll keep refusing the writable request (the state
++   before hook targets became writable), and the overlay stays out of Direct3D 12 games. */
++static BOOL view_image_export_name_is( const struct file_view *view, const char *name )
++{
++    const char *base = view->base;
++    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
++    const IMAGE_NT_HEADERS64 *nt;
++    const IMAGE_DATA_DIRECTORY *dir;
++    const IMAGE_EXPORT_DIRECTORY *exports;
++    size_t len = strlen( name ) + 1;
++
++    if (!(view->protect & SEC_IMAGE) || view->size < 0x1000) return FALSE;
++    if (dos->e_magic != IMAGE_DOS_SIGNATURE || (ULONG)dos->e_lfanew > 0x1000 - sizeof(*nt)) return FALSE;
++    nt = (const IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
++    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return FALSE;
++    if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT) return FALSE;
++    dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
++    if (!dir->VirtualAddress || dir->VirtualAddress > view->size - sizeof(*exports)) return FALSE;
++    exports = (const IMAGE_EXPORT_DIRECTORY *)(base + dir->VirtualAddress);
++    if (!exports->Name || exports->Name > view->size - len) return FALSE;
++    return !strncasecmp( base + exports->Name, name, len );
++}
++
+ static int get_view_unix_prot( const struct file_view *view, const void *addr,
+                                BYTE vprot, BOOL *invalid )
+ {
+@@ -6104,7 +6129,8 @@
+            EC bitmap nothing changes either. */
+         if (view && is_arm64ec() && (view->protect & VPROT_ARM64EC) && peb && peb->EcCodeBitMap &&
+             (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) &&
+-            !host_page_contains_arm64ec_code( addr ))
++            !host_page_contains_arm64ec_code( addr ) &&
++            !view_image_export_name_is( view, "d3d12.dll" ))
+             return prot & ~PROT_EXEC;
+         return prot;
+     }

@@ -1,0 +1,318 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac d3d12 helper <noreply@anthropic.com>
+Date: Sat, 14 Nov 2026 18:00:00 +0000
+Subject: [PATCH] d3d12: implement ID3D12PipelineLibrary / ID3D12PipelineLibrary1
+
+ID3D12Device1::CreatePipelineLibrary returned E_NOTIMPL. Cyberpunk 2077's
+AsyncMaterialCompiler retries the call forever when it fails (4.29 billion
+calls in 5 minutes on an M1), so the game never left initialisation and
+its 120 s engine watchdog killed it.
+
+The library keeps no compiled pipelines: Metal pipelines are rebuilt from
+the description the application passes to Load*, and DXMT's AIR cache
+makes the rebuild cheap. It tracks the set of stored names, which is what
+the D3D12 contract depends on:
+- LoadGraphicsPipeline/LoadComputePipeline/LoadPipeline of an unknown
+  name fail with E_INVALIDARG (the application creates the pipeline and
+  stores it); a known name creates the pipeline from the given description
+  (LoadPipeline through ID3D12Device2::CreatePipelineState);
+- StorePipeline of a name already stored fails with E_INVALIDARG;
+- GetSerializedSize/Serialize write a small versioned blob of the names,
+  which CreatePipelineLibrary accepts back; any other blob (another driver,
+  an older format) is refused with D3D12_ERROR_DRIVER_VERSION_MISMATCH, which
+  applications answer by creating an empty library.
+The bundled d3d12.h only declared CreatePipelineLibrary, so the two
+interfaces are declared here from Wine's d3d12.idl (same GUIDs).
+---
+ src/d3d12/d3d12_device.cpp           |   2 +-
+ src/d3d12/d3d12_device.hpp           |   3 +
+ src/d3d12/d3d12_pipeline_library.cpp | (new)
+ src/d3d12/meson.build                |   1 +
+ 4 files changed
+
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -1185,7 +1185,7 @@
+ 
+   HRESULT STDMETHODCALLTYPE
+   CreatePipelineLibrary(const void *blob, SIZE_T blob_size, REFIID iid, void **lib) {
+-    return E_NOTIMPL;
++    return dxmt::CreatePipelineLibrary(this, blob, blob_size, iid, lib);
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -321,6 +321,9 @@
+ HRESULT
+ CreateQueryHeap(MTLD3D12Device *pDevice, const D3D12_QUERY_HEAP_DESC *pDesc, REFIID riid, void **ppQueryHeap);
+ 
++HRESULT
++CreatePipelineLibrary(MTLD3D12Device *pDevice, const void *blob, SIZE_T blob_size, REFIID riid, void **ppLibrary);
++
+ HRESULT CreateCommittedTexture(
+     MTLD3D12Device *pDevice, const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags,
+     const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue,
+diff --git a/src/d3d12/meson.build b/src/d3d12/meson.build
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -11,6 +11,7 @@
+   'd3d12_heap.cpp',
+   'd3d12_pipeline_compute.cpp',
+   'd3d12_pipeline_graphics.cpp',
++  'd3d12_pipeline_library.cpp',
+   'd3d12_query_heap.cpp',
+   'd3d12_reserved.cpp',
+   'd3d12_resource_helper.cpp',
+diff --git a/src/d3d12/d3d12_pipeline_library.cpp b/src/d3d12/d3d12_pipeline_library.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/d3d12/d3d12_pipeline_library.cpp
+@@ -0,0 +1,243 @@
++/*
++ * ProtonMac: ID3D12PipelineLibrary / ID3D12PipelineLibrary1.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#include "com/com_pointer.hpp"
++#include "d3d12_device.hpp"
++#include "d3d12_device_child.hpp"
++#include "log/log.hpp"
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <unordered_set>
++
++/* The bundled d3d12.h only declares ID3D12Device1::CreatePipelineLibrary; the library interfaces come from
++ * Wine's d3d12.idl. */
++#ifndef __ID3D12PipelineLibrary_INTERFACE_DEFINED__
++#define __ID3D12PipelineLibrary_INTERFACE_DEFINED__
++MIDL_INTERFACE("c64226a8-9201-46af-b4cc-53fb9ff7414f")
++ID3D12PipelineLibrary : public ID3D12DeviceChild {
++  virtual HRESULT STDMETHODCALLTYPE StorePipeline(const WCHAR *name, ID3D12PipelineState *pipeline) = 0;
++  virtual HRESULT STDMETHODCALLTYPE LoadGraphicsPipeline(
++      const WCHAR *name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **pipeline_state
++  ) = 0;
++  virtual HRESULT STDMETHODCALLTYPE LoadComputePipeline(
++      const WCHAR *name, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID riid, void **pipeline_state
++  ) = 0;
++  virtual SIZE_T STDMETHODCALLTYPE GetSerializedSize() = 0;
++  virtual HRESULT STDMETHODCALLTYPE Serialize(void *data, SIZE_T data_size_in_bytes) = 0;
++};
++#ifdef __CRT_UUID_DECL
++__CRT_UUID_DECL(ID3D12PipelineLibrary, 0xc64226a8, 0x9201, 0x46af, 0xb4, 0xcc, 0x53, 0xfb, 0x9f, 0xf7, 0x41, 0x4f)
++#endif
++#endif
++
++#ifndef __ID3D12PipelineLibrary1_INTERFACE_DEFINED__
++#define __ID3D12PipelineLibrary1_INTERFACE_DEFINED__
++MIDL_INTERFACE("80eabf42-2568-4e5e-bd82-c37f86961dc3")
++ID3D12PipelineLibrary1 : public ID3D12PipelineLibrary {
++  virtual HRESULT STDMETHODCALLTYPE LoadPipeline(
++      const WCHAR *name, const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **pipeline_state
++  ) = 0;
++};
++#ifdef __CRT_UUID_DECL
++__CRT_UUID_DECL(ID3D12PipelineLibrary1, 0x80eabf42, 0x2568, 0x4e5e, 0xbd, 0x82, 0xc3, 0x7f, 0x86, 0x96, 0x1d, 0xc3)
++#endif
++#endif
++
++#ifndef D3D12_ERROR_DRIVER_VERSION_MISMATCH
++#define D3D12_ERROR_DRIVER_VERSION_MISMATCH ((HRESULT)0x887E0002L)
++#endif
++
++namespace dxmt {
++
++/*
++ * A pipeline library keeps no compiled pipelines: Metal pipelines are rebuilt from the descriptions the application
++ * passes to Load*, and DXMT's AIR cache already makes those rebuilds cheap. What the library tracks is the set of
++ * names an application stored, because the D3D12 contract hinges on it: Load* of an unknown name must fail with
++ * E_INVALIDARG (the application then creates the pipeline and stores it), StorePipeline of a known name must fail
++ * with E_INVALIDARG, and Serialize/CreatePipelineLibrary must round-trip the names. A blob from anything else (a
++ * different driver) is refused with D3D12_ERROR_DRIVER_VERSION_MISMATCH, which applications answer by creating an
++ * empty library.
++ */
++static constexpr uint32_t kLibraryMagic = 0x4C504D44;  /* "DMPL" */
++static constexpr uint32_t kLibraryVersion = 1;
++
++struct LibraryBlobHeader {
++  uint32_t magic;
++  uint32_t version;
++  uint32_t count;
++  uint32_t reserved;
++};
++
++class MTLD3D12PipelineLibrary : public MTLD3D12DeviceChild<ID3D12PipelineLibrary1> {
++public:
++  MTLD3D12PipelineLibrary(MTLD3D12Device *pDevice) : MTLD3D12DeviceChild<ID3D12PipelineLibrary1>(pDevice) {}
++
++  HRESULT
++  Initialize(const void *blob, SIZE_T blob_size) {
++    if (!blob_size)
++      return S_OK;
++    if (!blob || blob_size < sizeof(LibraryBlobHeader))
++      return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
++    LibraryBlobHeader header;
++    memcpy(&header, blob, sizeof(header));
++    if (header.magic != kLibraryMagic || header.version != kLibraryVersion)
++      return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
++    const char *cursor = static_cast<const char *>(blob) + sizeof(header);
++    const char *end = static_cast<const char *>(blob) + blob_size;
++    for (uint32_t i = 0; i < header.count; i++) {
++      uint32_t chars;
++      if (end - cursor < (ptrdiff_t)sizeof(chars))
++        return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
++      memcpy(&chars, cursor, sizeof(chars));
++      cursor += sizeof(chars);
++      if ((size_t)(end - cursor) < (size_t)chars * sizeof(WCHAR))
++        return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
++      std::u16string name(chars, u'\0');
++      memcpy(name.data(), cursor, (size_t)chars * sizeof(WCHAR));
++      cursor += (size_t)chars * sizeof(WCHAR);
++      names_.insert(std::move(name));
++    }
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  QueryInterface(REFIID riid, void **ppvObject) final {
++    if (ppvObject == nullptr)
++      return E_POINTER;
++    *ppvObject = nullptr;
++    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
++        riid == __uuidof(ID3D12PipelineLibrary) || riid == __uuidof(ID3D12PipelineLibrary1)) {
++      *ppvObject = ref(this);
++      return S_OK;
++    }
++    if (logQueryInterfaceError(__uuidof(ID3D12PipelineLibrary1), riid))
++      WARN("D3D12PipelineLibrary: Unknown interface query ", str::format(riid));
++    return E_NOINTERFACE;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  StorePipeline(const WCHAR *name, ID3D12PipelineState *pipeline) final {
++    if (!pipeline)
++      return E_INVALIDARG;
++    std::lock_guard<std::mutex> lock(mutex_);
++    std::u16string key = Key(name);
++    if (pipelines_.count(key) || names_.count(key))
++      return E_INVALIDARG;
++    pipelines_.emplace(key, Com<ID3D12PipelineState>(pipeline));
++    names_.insert(std::move(key));
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  LoadGraphicsPipeline(
++      const WCHAR *name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **pipeline_state
++  ) final {
++    if (!desc)
++      return E_INVALIDARG;
++    if (!Known(name))
++      return E_INVALIDARG;
++    return device_->CreateGraphicsPipelineState(desc, riid, pipeline_state);
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  LoadComputePipeline(
++      const WCHAR *name, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID riid, void **pipeline_state
++  ) final {
++    if (!desc)
++      return E_INVALIDARG;
++    if (!Known(name))
++      return E_INVALIDARG;
++    return device_->CreateComputePipelineState(desc, riid, pipeline_state);
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  LoadPipeline(
++      const WCHAR *name, const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **pipeline_state
++  ) final {
++    if (!desc)
++      return E_INVALIDARG;
++    if (!Known(name))
++      return E_INVALIDARG;
++    Com<ID3D12Device2> device2;
++    if (FAILED(device_->QueryInterface(IID_PPV_ARGS(&device2))))
++      return E_NOTIMPL;
++    return device2->CreatePipelineState(desc, riid, pipeline_state);
++  }
++
++  SIZE_T STDMETHODCALLTYPE
++  GetSerializedSize() final {
++    std::lock_guard<std::mutex> lock(mutex_);
++    SIZE_T size = sizeof(LibraryBlobHeader);
++    for (auto &name : names_)
++      size += sizeof(uint32_t) + name.size() * sizeof(WCHAR);
++    return size;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  Serialize(void *data, SIZE_T data_size_in_bytes) final {
++    if (!data)
++      return E_INVALIDARG;
++    std::lock_guard<std::mutex> lock(mutex_);
++    SIZE_T size = sizeof(LibraryBlobHeader);
++    for (auto &name : names_)
++      size += sizeof(uint32_t) + name.size() * sizeof(WCHAR);
++    if (data_size_in_bytes < size)
++      return E_INVALIDARG;
++    LibraryBlobHeader header = {kLibraryMagic, kLibraryVersion, (uint32_t)names_.size(), 0};
++    char *cursor = static_cast<char *>(data);
++    memcpy(cursor, &header, sizeof(header));
++    cursor += sizeof(header);
++    for (auto &name : names_) {
++      uint32_t chars = (uint32_t)name.size();
++      memcpy(cursor, &chars, sizeof(chars));
++      cursor += sizeof(chars);
++      memcpy(cursor, name.data(), name.size() * sizeof(WCHAR));
++      cursor += name.size() * sizeof(WCHAR);
++    }
++    return S_OK;
++  }
++
++private:
++  static std::u16string
++  Key(const WCHAR *name) {
++    if (!name)
++      return std::u16string();
++    size_t chars = 0;
++    while (name[chars])
++      chars++;
++    return std::u16string(reinterpret_cast<const char16_t *>(name), chars);
++  }
++
++  bool
++  Known(const WCHAR *name) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return names_.count(Key(name)) != 0;
++  }
++
++  std::mutex mutex_;
++  std::unordered_set<std::u16string> names_;
++  std::unordered_map<std::u16string, Com<ID3D12PipelineState>> pipelines_;
++};
++
++HRESULT
++CreatePipelineLibrary(MTLD3D12Device *pDevice, const void *blob, SIZE_T blob_size, REFIID riid, void **ppLibrary) {
++  if (ppLibrary)
++    *ppLibrary = nullptr;
++  auto library = Com(new MTLD3D12PipelineLibrary(pDevice));
++  HRESULT hr = library->Initialize(blob, blob_size);
++  if (FAILED(hr))
++    return hr;
++  if (!ppLibrary)
++    return S_FALSE;
++  return library->QueryInterface(riid, ppLibrary);
++}
++
++} // namespace dxmt
+-- 
+2.47.0

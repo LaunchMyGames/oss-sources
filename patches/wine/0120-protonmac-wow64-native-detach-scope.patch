@@ -1,0 +1,783 @@
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -173,200 +173,202 @@
+ };
+ 
+ SYSTEM_DLL_INIT_BLOCK *pLdrSystemDllInitBlock = NULL;
+ 
+ static WOW64INFO *wow64info;
+ static WORD ss32_sel;
+ const PMWOW64BootstrapDescriptorV1 *protonmac_wow64_bootstrap_descriptor;
+ BOOL protonmac_wow64_mutable_execution;
+ void *protonmac_wow64_native_ntdll_handle;
+ HMODULE protonmac_wow64_callable_native_ntdll_handle;
+ static const PMWOW64BopDescriptorV1 *protonmac_wow64_bop_descriptor;
+ static void *protonmac_bop_code;
+ static void *protonmac_unix_opcode;
+ static BOOL protonmac_initial_stack_transaction_proof;
+ 
+ struct protonmac_initial_stack_payload
+ {
+     ULONG frame[PM_WOW64_STACK_TRANSACTION_FRAME_WORD_COUNT_V1];
+     I386_CONTEXT context;
+ };
+ 
+ C_ASSERT( sizeof(I386_CONTEXT) ==
+           PM_WOW64_STACK_TRANSACTION_I386_CONTEXT_SIZE_V1 );
+ C_ASSERT( offsetof(struct protonmac_initial_stack_payload, context) ==
+           PM_WOW64_STACK_TRANSACTION_CONTEXT_OFFSET_V1 );
+ C_ASSERT( sizeof(struct protonmac_initial_stack_payload) ==
+           PM_WOW64_STACK_TRANSACTION_PAYLOAD_SIZE_V1 );
+ 
+ #define PM_WOW64_NATIVE_NTDLL_HANDLE_PROOF_ABI_VERSION_V1 UINT32_C(1)
+ 
+ typedef struct PMWOW64NativeNtdllHandleProofV1
+ {
+     uint32_t struct_size;
+     uint32_t abi_version;
+     uint64_t native_ntdll_handle;
+     uint64_t guest_ntdll_handle;
+     uint64_t catalog_generation;
+ } PMWOW64NativeNtdllHandleProofV1;
+ 
+ C_ASSERT( sizeof(PMWOW64NativeNtdllHandleProofV1) == 32 );
+ C_ASSERT( offsetof(PMWOW64NativeNtdllHandleProofV1, native_ntdll_handle) == 8 );
+ C_ASSERT( offsetof(PMWOW64NativeNtdllHandleProofV1, guest_ntdll_handle) == 16 );
+ C_ASSERT( offsetof(PMWOW64NativeNtdllHandleProofV1, catalog_generation) == 24 );
+ C_ASSERT( sizeof(PMWOW64WaitSingleObjectScopeV1) == 48 );
+ C_ASSERT( offsetof(PMWOW64WaitSingleObjectScopeV1, flags) == 8 );
+ C_ASSERT( offsetof(PMWOW64WaitSingleObjectScopeV1, scope_serial) == 16 );
+ C_ASSERT( sizeof(PMWOW64WaitMultipleObjectsScopeV1) == 48 );
+ C_ASSERT( offsetof(PMWOW64WaitMultipleObjectsScopeV1, flags) == 8 );
+ C_ASSERT( offsetof(PMWOW64WaitMultipleObjectsScopeV1, scope_serial) == 16 );
+ C_ASSERT( sizeof(PMWOW64DelayExecutionScopeV1) == 48 );
+ C_ASSERT( sizeof(PMWOW64WaitAlertThreadScopeV1) == 48 );
+ C_ASSERT( sizeof(struct FEXProtonMacWOW64ContextContinueV1) == 48 );
+ C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueV1, ServiceKind) == 16 );
+ C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueV1, LogicalContext) == 20 );
+ C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueV1, ContinueArgs) == 24 );
+ C_ASSERT( sizeof(struct FEXProtonMacWOW64ContextContinueResultV1) == 64 );
+ C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueResultV1, Disposition) == 12 );
+ C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueResultV1, Generation) == 16 );
+ C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueResultV1, SourceEpoch) == 24 );
+ C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueResultV1, ResultEpoch) == 32 );
+ C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueResultV1, CommitCount) == 40 );
+ C_ASSERT( offsetof(struct FEXProtonMacWOW64ContextContinueResultV1, Reserved2) == 48 );
+ 
+ /* cpu backend dll functions */
+ /* the function prototypes most likely differ from Windows */
+ static void *   (WINAPI *pBTCpuGetBopCode)(void);
+ static NTSTATUS (WINAPI *pBTCpuGetContext)(HANDLE,HANDLE,void *,void *);
+ static NTSTATUS (WINAPI *p__wine_protonmac_handle_wow64_deferred_fault_v1)(
+     EXCEPTION_RECORD *, CONTEXT *);
+ static BOOLEAN  (WINAPI *pBTCpuIsProcessorFeaturePresent)(UINT);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacConfigureShadowAddressProviderV1)(const void *);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacConfigureShadowCopyExtensionV2)(const void *);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacConfigureShadowMutableExtensionV2)(
+     const PMShadowProviderV1 *, const PMShadowMutableExtensionV2 *,
+     const PMShadowLogicalProtectionDescriptorV1 *);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacConfigureWOW64BootstrapDescriptorV1)(const void *);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacConfigureBopDescriptorV1)(const PMWOW64BopDescriptorV1 *);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacCompleteNativeNtdllHandleProofV1)(const PMWOW64NativeNtdllHandleProofV1 *);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacCompleteDispatcherPublicationProofV1)(const PMWOW64DispatcherPublicationV1 *);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacCompleteInitialStackTransactionProofV1)(const PMWOW64InitialStackTransactionV1 *);
+ static NTSTATUS (WINAPI *p__wine_protonmac_publish_wow64_initial_stack_v1)(PMWOW64InitialStackTransactionV1 *);
+ static void     (WINAPI *pBTCpuProcessInit)(void);
+ static NTSTATUS (WINAPI *pBTCpuSetContext)(HANDLE,HANDLE,void *,void *);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacEnterWOW64UserCallbackV1)(
+     const struct FEXProtonMacWOW64UserCallbackEnterV1*, struct FEXProtonMacWOW64UserCallbackEnterResultV1*);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacReturnWOW64UserCallbackV1)(
+     const struct FEXProtonMacWOW64UserCallbackReturnV1*, struct FEXProtonMacWOW64UserCallbackReturnResultV1*);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacEnterWOW64ApcV1)(
+     const struct FEXProtonMacWOW64ApcEnterV1 *, struct FEXProtonMacWOW64ApcEnterResultV1 *);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacContinueWOW64ApcV1)(
+     const struct FEXProtonMacWOW64ApcContinueV1 *, struct FEXProtonMacWOW64ApcContinueResultV1 *);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacEnterWOW64ExceptionV1)(
+     const struct FEXProtonMacWOW64ExceptionEnterV1 *,
+     struct FEXProtonMacWOW64ExceptionEnterResultV1 *);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacContinueWOW64ExceptionV1)(
+     const struct FEXProtonMacWOW64ExceptionContinueV1 *,
+     struct FEXProtonMacWOW64ExceptionContinueResultV1 *);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacContinueWOW64ContextV1)(
+     const struct FEXProtonMacWOW64ContextContinueV1 *,
+     struct FEXProtonMacWOW64ContextContinueResultV1 *);
++static NTSTATUS (WINAPI *pProtonMacWow64WinNativeScalarPolicyV1)( ULONG_PTR,
++                                                                    ULONG, ULONG, ULONG * );
+ static void     (WINAPI *pBTCpuThreadInit)(void);
+ static NTSTATUS (WINAPI *pBTCpuProtonMacActivateWOW64ThreadV1)(PMWOW64ThreadActivationV1 *);
+ static void     (WINAPI *pBTCpuSimulate)(void) __attribute__((used));
+ static void *   (WINAPI *p__wine_get_unix_opcode)(void);
+ static void *   (WINAPI *pKiRaiseUserExceptionDispatcher)(void);
+ void     (WINAPI *pBTCpuFlushInstructionCache2)( const void *, SIZE_T ) = NULL;
+ void     (WINAPI *pBTCpuFlushInstructionCacheHeavy)( const void *, SIZE_T ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuNotifyMapViewOfSection)( void *, void *, void *, SIZE_T, ULONG, ULONG ) = NULL;
+ void     (WINAPI *pBTCpuNotifyMemoryAlloc)( void *, SIZE_T, ULONG, ULONG, BOOL, NTSTATUS ) = NULL;
+ void     (WINAPI *pBTCpuNotifyMemoryDirty)( void *, SIZE_T ) = NULL;
+ void     (WINAPI *pBTCpuNotifyMemoryFree)( void *, SIZE_T, ULONG, BOOL, NTSTATUS ) = NULL;
+ void     (WINAPI *pBTCpuNotifyMemoryProtect)( void *, SIZE_T, ULONG, BOOL, NTSTATUS ) = NULL;
+ void     (WINAPI *pBTCpuNotifyReadFile)( HANDLE, void *, SIZE_T, BOOL, NTSTATUS ) = NULL;
+ void     (WINAPI *pBTCpuNotifyUnmapViewOfSection)( void *, SIZE_T, BOOL, NTSTATUS ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuResetToConsistentState)( EXCEPTION_POINTERS * ) = NULL;
+ void     (WINAPI *pBTCpuUpdateProcessorInformation)( SYSTEM_CPU_INFORMATION * ) = NULL;
+ void     (WINAPI *pBTCpuProcessTerm)( HANDLE, BOOL, NTSTATUS ) = NULL;
+ void     (WINAPI *pBTCpuThreadTerm)( HANDLE, LONG ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64ThreadCreateV2)( void ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacAbortWOW64ThreadCreateV2)( void ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacCompleteWOW64ThreadCreateV2)( HANDLE, const PMWOW64ThreadMemoryDescriptorV2 * ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64ThreadTeardownV2)( HANDLE ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacCompleteWOW64ThreadTeardownV2)( HANDLE, TEB * ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64WaitSingleObjectV1)( PMWOW64WaitSingleObjectScopeV1 * ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacEndWOW64WaitSingleObjectV1)( const PMWOW64WaitSingleObjectScopeV1 * ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64WaitMultipleObjectsV1)( PMWOW64WaitMultipleObjectsScopeV1 * ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacEndWOW64WaitMultipleObjectsV1)( const PMWOW64WaitMultipleObjectsScopeV1 * ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64DelayExecutionV1)( PMWOW64DelayExecutionScopeV1 * ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacEndWOW64DelayExecutionV1)( const PMWOW64DelayExecutionScopeV1 * ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64WaitAlertThreadV1)( PMWOW64WaitAlertThreadScopeV1 * ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacEndWOW64WaitAlertThreadV1)( const PMWOW64WaitAlertThreadScopeV1 * ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacBeginWOW64InternalMutationV1)( PMWOW64InternalMutationV1 * ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuProtonMacEndWOW64InternalMutationV1)( const PMWOW64InternalMutationV1 *, NTSTATUS, BOOLEAN ) = NULL;
+ NTSTATUS (WINAPI *p__wine_protonmac_get_wow64_thread_staging_v2)( TEB *, PMWOW64ThreadMemoryDescriptorV2 * ) = NULL;
+ NTSTATUS (WINAPI *p__wine_protonmac_get_wow64_thread_guest_teb_v1)( TEB *, ULONG * ) = NULL;
+ NTSTATUS (WINAPI *p__wine_protonmac_release_wow64_thread_memory_v2)( TEB * ) = NULL;
+ NTSTATUS (WINAPI *p__wine_protonmac_query_wow64_image_catalog_map_v1)( const void *, SIZE_T, ULONG_PTR *, BOOL * ) = NULL;
+ NTSTATUS (WINAPI *p__wine_protonmac_rollback_wow64_image_catalog_map_v1)( const void * ) = NULL;
+ 
+ C_ASSERT( sizeof(struct FEXProtonMacWOW64ExceptionEnterV1) == 72 );
+ C_ASSERT( offsetof(struct FEXProtonMacWOW64ExceptionEnterV1, NativeFrame) == 16 );
+ C_ASSERT( offsetof(struct FEXProtonMacWOW64ExceptionEnterV1, LogicalFrame) == 24 );
+ C_ASSERT( sizeof(struct FEXProtonMacWOW64ExceptionEnterResultV1) == 48 );
+ C_ASSERT( sizeof(struct FEXProtonMacWOW64ExceptionContinueV1) == 32 );
+ C_ASSERT( sizeof(struct FEXProtonMacWOW64ExceptionContinueResultV1) == 32 );
+ 
+ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, void *reserved )
+ {
+     if (reason == DLL_PROCESS_ATTACH) LdrDisableThreadCalloutsForDll( inst );
+     return TRUE;
+ }
+ 
+ void __cdecl DECLSPEC_NORETURN __wine_spec_unimplemented_stub( const char *module, const char *function )
+ {
+     EXCEPTION_RECORD record;
+ 
+     record.ExceptionCode    = EXCEPTION_WINE_STUB;
+     record.ExceptionFlags   = EXCEPTION_NONCONTINUABLE;
+     record.ExceptionRecord  = NULL;
+     record.ExceptionAddress = __wine_spec_unimplemented_stub;
+     record.NumberParameters = 2;
+     record.ExceptionInformation[0] = (ULONG_PTR)module;
+     record.ExceptionInformation[1] = (ULONG_PTR)function;
+     for (;;) RtlRaiseException( &record );
+ }
+ 
+ static void DECLSPEC_NORETURN stub_syscall( const char *name )
+ {
+     __wine_spec_unimplemented_stub( "ntdll", name );
+ }
+ 
+ #define SYSCALL_STUB(name) NTSTATUS WINAPI wow64_ ## name( UINT *args ) { stub_syscall( #name ); }
+ ALL_SYSCALL_STUBS
+ 
+ static EXCEPTION_RECORD *exception_record_32to64( const EXCEPTION_RECORD32 *rec32 )
+ {
+     EXCEPTION_RECORD *rec;
+     unsigned int i;
+ 
+     rec = Wow64AllocateTemp( sizeof(*rec) );
+     rec->ExceptionCode = rec32->ExceptionCode;
+     rec->ExceptionFlags = rec32->ExceptionFlags;
+     rec->ExceptionRecord = rec32->ExceptionRecord ? exception_record_32to64( ULongToPtr(rec32->ExceptionRecord) ) : NULL;
+     rec->ExceptionAddress = ULongToPtr( rec32->ExceptionAddress );
+     rec->NumberParameters = rec32->NumberParameters;
+     for (i = 0; i < EXCEPTION_MAXIMUM_PARAMETERS; i++)
+         rec->ExceptionInformation[i] = rec32->ExceptionInformation[i];
+     return rec;
+ }
+ 
+ 
+ static void exception_record_64to32( EXCEPTION_RECORD32 *rec32, const EXCEPTION_RECORD *rec )
+ {
+     unsigned int i;
+ 
+     rec32->ExceptionCode    = rec->ExceptionCode;
+     rec32->ExceptionFlags   = rec->ExceptionFlags;
+     rec32->ExceptionRecord  = PtrToUlong( rec->ExceptionRecord );
+     rec32->ExceptionAddress = PtrToUlong( rec->ExceptionAddress );
+     rec32->NumberParameters = rec->NumberParameters;
+@@ -1785,200 +1787,201 @@
+         ERR( "ProtonMac WoW64 proof modes conflict\n" );
+         NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_PARAMETER );
+         return FALSE;
+     }
+ 
+     RtlWow64GetProcessMachines( GetCurrentProcess(), &current_machine, &native_machine );
+     if (!current_machine) current_machine = native_machine;
+     args_alignment = (current_machine == IMAGE_FILE_MACHINE_I386) ? sizeof(ULONG) : sizeof(ULONG64);
+     NtQuerySystemInformation( SystemEmulationBasicInformation, &info, sizeof(info), NULL );
+     highest_user_address = (ULONG_PTR)info.HighestUserAddress;
+     default_zero_bits = (ULONG_PTR)info.HighestUserAddress | 0x7fffffff;
+     NtQueryInformationProcess( GetCurrentProcess(), ProcessWow64Information, &peb32, sizeof(peb32), NULL );
+     wow64info = (WOW64INFO *)(peb32 + 1);
+     wow64info->NativeSystemPageSize = 0x1000;
+     wow64info->NativeMachineType    = native_machine;
+     wow64info->EmulatedMachineType  = current_machine;
+     NtCurrentTeb()->TlsSlots[WOW64_TLS_WOW64INFO] = wow64info;
+ 
+ #define GET_PTR(name) p ## name = RtlFindExportedRoutineByName( module, #name )
+ 
+     LdrGetDllHandle( NULL, 0, &str, &module );
+     callable_native_ntdll = module;
+     GET_PTR( LdrSystemDllInitBlock );
+     GET_PTR( __wine_protonmac_shadow_required_v1 );
+     GET_PTR( __wine_protonmac_wow64_shadow_address_provider_v1 );
+     GET_PTR( __wine_protonmac_wow64_shadow_copy_extension_v2 );
+     GET_PTR( __wine_protonmac_wow64_shadow_mutable_provider_v1 );
+     GET_PTR( __wine_protonmac_wow64_shadow_mutable_extension_v2 );
+     GET_PTR( __wine_protonmac_wow64_shadow_logical_protection_v1 );
+     GET_PTR( __wine_protonmac_wow64_bootstrap_descriptor_v1 );
+     GET_PTR( __wine_protonmac_wow64_native_ntdll_handle_v1 );
+     GET_PTR( __wine_protonmac_wow64_bop_descriptor_v1 );
+     GET_PTR( __wine_protonmac_publish_wow64_dispatchers_v1 );
+     GET_PTR( __wine_protonmac_publish_wow64_initial_stack_v1 );
+     GET_PTR( __wine_protonmac_register_wow64_internal_mutation_v1 );
+     GET_PTR( __wine_protonmac_handle_wow64_deferred_fault_v1 );
+     GET_PTR( __wine_protonmac_get_wow64_thread_staging_v2 );
+     GET_PTR( __wine_protonmac_get_wow64_thread_guest_teb_v1 );
+     GET_PTR( __wine_protonmac_release_wow64_thread_memory_v2 );
+     GET_PTR( __wine_protonmac_query_wow64_image_catalog_map_v1 );
+     GET_PTR( __wine_protonmac_rollback_wow64_image_catalog_map_v1 );
+     protonmac_shadow_required = p__wine_protonmac_shadow_required_v1 &&
+                                 *p__wine_protonmac_shadow_required_v1;
+ 
+     module = load_64bit_module( get_cpu_dll_name() );
+     GET_PTR( BTCpuGetBopCode );
+     GET_PTR( BTCpuGetContext );
+     GET_PTR( BTCpuIsProcessorFeaturePresent );
+     GET_PTR( BTCpuProtonMacConfigureShadowAddressProviderV1 );
+     GET_PTR( BTCpuProtonMacConfigureShadowCopyExtensionV2 );
+     GET_PTR( BTCpuProtonMacConfigureShadowMutableExtensionV2 );
+     GET_PTR( BTCpuProtonMacConfigureWOW64BootstrapDescriptorV1 );
+     GET_PTR( BTCpuProtonMacConfigureBopDescriptorV1 );
+     GET_PTR( BTCpuProtonMacCompleteNativeNtdllHandleProofV1 );
+     GET_PTR( BTCpuProtonMacCompleteDispatcherPublicationProofV1 );
+     GET_PTR( BTCpuProtonMacCompleteInitialStackTransactionProofV1 );
+     GET_PTR( BTCpuProcessInit );
+     GET_PTR( BTCpuThreadInit );
+     GET_PTR( BTCpuProtonMacActivateWOW64ThreadV1 );
+     GET_PTR( BTCpuResetToConsistentState );
+     GET_PTR( BTCpuSetContext );
+     GET_PTR( BTCpuProtonMacEnterWOW64UserCallbackV1 );
+     GET_PTR( BTCpuProtonMacReturnWOW64UserCallbackV1 );
+     GET_PTR( BTCpuProtonMacEnterWOW64ApcV1 );
+     GET_PTR( BTCpuProtonMacContinueWOW64ApcV1 );
+     GET_PTR( BTCpuProtonMacEnterWOW64ExceptionV1 );
+     GET_PTR( BTCpuProtonMacContinueWOW64ExceptionV1 );
+     GET_PTR( BTCpuProtonMacContinueWOW64ContextV1 );
+     GET_PTR( BTCpuSimulate );
+     GET_PTR( BTCpuFlushInstructionCache2 );
+     GET_PTR( BTCpuFlushInstructionCacheHeavy );
+     GET_PTR( BTCpuNotifyMapViewOfSection );
+     GET_PTR( BTCpuNotifyMemoryAlloc );
+     GET_PTR( BTCpuNotifyMemoryDirty );
+     GET_PTR( BTCpuNotifyMemoryFree );
+     GET_PTR( BTCpuNotifyMemoryProtect );
+     GET_PTR( BTCpuNotifyReadFile );
+     GET_PTR( BTCpuNotifyUnmapViewOfSection );
+     GET_PTR( BTCpuUpdateProcessorInformation );
+     GET_PTR( BTCpuProcessTerm );
+     GET_PTR( BTCpuThreadTerm );
+     GET_PTR( BTCpuProtonMacBeginWOW64ThreadCreateV2 );
+     GET_PTR( BTCpuProtonMacAbortWOW64ThreadCreateV2 );
+     GET_PTR( BTCpuProtonMacCompleteWOW64ThreadCreateV2 );
+     GET_PTR( BTCpuProtonMacBeginWOW64ThreadTeardownV2 );
+     GET_PTR( BTCpuProtonMacCompleteWOW64ThreadTeardownV2 );
+     GET_PTR( BTCpuProtonMacBeginWOW64WaitSingleObjectV1 );
+     GET_PTR( BTCpuProtonMacEndWOW64WaitSingleObjectV1 );
+     GET_PTR( BTCpuProtonMacBeginWOW64WaitMultipleObjectsV1 );
+     GET_PTR( BTCpuProtonMacEndWOW64WaitMultipleObjectsV1 );
+     GET_PTR( BTCpuProtonMacBeginWOW64DelayExecutionV1 );
+     GET_PTR( BTCpuProtonMacEndWOW64DelayExecutionV1 );
+     GET_PTR( BTCpuProtonMacBeginWOW64WaitAlertThreadV1 );
+     GET_PTR( BTCpuProtonMacEndWOW64WaitAlertThreadV1 );
+     GET_PTR( BTCpuProtonMacBeginWOW64InternalMutationV1 );
+     GET_PTR( BTCpuProtonMacEndWOW64InternalMutationV1 );
+     GET_PTR( __wine_get_unix_opcode );
+ 
+     module = load_64bit_module( L"wow64win.dll" );
+     GET_PTR( sdwhwin32 );
++    GET_PTR( ProtonMacWow64WinNativeScalarPolicyV1 );
+     syscall_tables[1] = *psdwhwin32;
+ 
+     /* The production mutable provider is the only execution admission path.
+      * Retained C4 diagnostic proofs remain disjoint and terminate before
+      * translated execution, so they never mix a frozen and mutable provider. */
+     if (p__wine_protonmac_shadow_required_v1 &&
+         *p__wine_protonmac_shadow_required_v1 &&
+         !dispatcher_proof && !initial_stack_transaction_proof)
+     {
+         const PMShadowProviderV1 *provider =
+             p__wine_protonmac_wow64_shadow_mutable_provider_v1 ?
+             *p__wine_protonmac_wow64_shadow_mutable_provider_v1 : NULL;
+         const PMShadowMutableExtensionV2 *extension =
+             p__wine_protonmac_wow64_shadow_mutable_extension_v2 ?
+             *p__wine_protonmac_wow64_shadow_mutable_extension_v2 : NULL;
+         const PMShadowLogicalProtectionDescriptorV1 *logical_protection =
+             p__wine_protonmac_wow64_shadow_logical_protection_v1 ?
+             *p__wine_protonmac_wow64_shadow_logical_protection_v1 : NULL;
+         const PMWOW64BootstrapDescriptorV1 *bootstrap_descriptor =
+             p__wine_protonmac_wow64_bootstrap_descriptor_v1 ?
+             *p__wine_protonmac_wow64_bootstrap_descriptor_v1 : NULL;
+         const PMWOW64BopDescriptorV1 *bop_descriptor =
+             p__wine_protonmac_wow64_bop_descriptor_v1 ?
+             *p__wine_protonmac_wow64_bop_descriptor_v1 : NULL;
+ 
+         if (!provider || !extension || !logical_protection ||
+             !bootstrap_descriptor || !bop_descriptor ||
+             !validate_protonmac_shadow_mutable_extension_v2(
+                 extension, provider ) ||
+             !validate_protonmac_shadow_logical_protection_v1(
+                 logical_protection, provider ) ||
+             !validate_protonmac_wow64_bootstrap_descriptor(
+                 bootstrap_descriptor ) ||
+             !validate_protonmac_wow64_bop_descriptor(
+                 bop_descriptor, provider,
+                 bootstrap_descriptor->catalog_generation ) ||
+             !pBTCpuProtonMacConfigureShadowMutableExtensionV2 ||
+             !pBTCpuProtonMacConfigureWOW64BootstrapDescriptorV1 ||
+             !pBTCpuProtonMacConfigureBopDescriptorV1 ||
+             !pBTCpuProtonMacBeginWOW64WaitSingleObjectV1 ||
+             !pBTCpuProtonMacEndWOW64WaitSingleObjectV1 ||
+             !pBTCpuProtonMacBeginWOW64WaitMultipleObjectsV1 ||
+             !pBTCpuProtonMacEndWOW64WaitMultipleObjectsV1 ||
+             !pBTCpuProtonMacBeginWOW64DelayExecutionV1 ||
+             !pBTCpuProtonMacEndWOW64DelayExecutionV1 ||
+             !pBTCpuProtonMacBeginWOW64WaitAlertThreadV1 ||
+             !pBTCpuProtonMacEndWOW64WaitAlertThreadV1 ||
+             !pBTCpuProtonMacBeginWOW64InternalMutationV1 ||
+             !pBTCpuProtonMacEndWOW64InternalMutationV1 ||
+             !pBTCpuProtonMacEnterWOW64ApcV1 ||
+             !pBTCpuProtonMacContinueWOW64ApcV1 ||
+             !pBTCpuProtonMacEnterWOW64ExceptionV1 ||
+             !pBTCpuProtonMacContinueWOW64ExceptionV1 ||
+             !pBTCpuProtonMacContinueWOW64ContextV1 ||
+             !p__wine_protonmac_register_wow64_internal_mutation_v1 ||
+             !p__wine_protonmac_handle_wow64_deferred_fault_v1 ||
+             !p__wine_protonmac_get_wow64_thread_staging_v2 ||
+             !p__wine_protonmac_get_wow64_thread_guest_teb_v1 ||
+             !p__wine_protonmac_release_wow64_thread_memory_v2 ||
+             !p__wine_protonmac_query_wow64_image_catalog_map_v1 ||
+             !p__wine_protonmac_rollback_wow64_image_catalog_map_v1 ||
+             !p__wine_protonmac_wow64_native_ntdll_handle_v1 ||
+             !*p__wine_protonmac_wow64_native_ntdll_handle_v1 ||
+             (uintptr_t)*p__wine_protonmac_wow64_native_ntdll_handle_v1 <
+                 PM_SHADOW_IDENTITY_FLOOR_V1 ||
+             !callable_native_ntdll ||
+             (uintptr_t)callable_native_ntdll <
+                 PM_SHADOW_IDENTITY_FLOOR_V1 ||
+             !pBTCpuProcessInit || !pBTCpuThreadInit ||
+             !pBTCpuProtonMacActivateWOW64ThreadV1)
+             status = STATUS_NOT_SUPPORTED;
+         else
+             status = pBTCpuProtonMacConfigureShadowMutableExtensionV2(
+                 provider, extension, logical_protection );
+         if (!status)
+             status = pBTCpuProtonMacConfigureWOW64BootstrapDescriptorV1(
+                 bootstrap_descriptor );
+         if (!status)
+             status = pBTCpuProtonMacConfigureBopDescriptorV1(
+                 bop_descriptor );
+         if (status)
+         {
+             ERR( "ProtonMac mutable-provider admission failed, status %08lx\n",
+                  status );
+             NtTerminateProcess( GetCurrentProcess(), status );
+             return FALSE;
+         }
+ 
+         protonmac_shadow_aperture_base = provider->shadow_aperture_base;
+         protonmac_shadow_identity_floor = provider->identity_floor;
+         protonmac_shadow_logical_table =
+             (const PMShadowLogicalProtectionBitsV1 *)(ULONG_PTR)
+                 logical_protection->table_address;
+         protonmac_shadow_logical_table_size = logical_protection->table_size;
+         if (!protonmac_shadow_aperture_base ||
+             protonmac_shadow_identity_floor != PM_SHADOW_IDENTITY_FLOOR_V1 ||
+             !protonmac_shadow_logical_table ||
+             protonmac_shadow_logical_table_size !=
+                 PM_SHADOW_LOGICAL_PROTECTION_TABLE_SIZE_V1)
+         {
+@@ -2458,200 +2461,228 @@
+  *           wow64_syscall
+  */
+ #ifdef __aarch64__
+ NTSTATUS wow64_syscall( UINT *args, ULONG_PTR thunk );
+ __ASM_GLOBAL_FUNC( wow64_syscall,
+                    "stp x29, x30, [sp, #-16]!\n\t"
+                    ".seh_save_fplr_x 16\n\t"
+                    ".seh_endprologue\n\t"
+                    ".seh_handler wow64_syscall_handler, @except\n"
+                    "blr x1\n\t"
+                    "b 1f\n"
+                    "wow64_syscall_ret:\n\t"
+                    "eor w1, w0, #0xc0000000\n\t"
+                    "cmp w1, #8\n\t"                /* STATUS_INVALID_HANDLE */
+                    "b.ne 1f\n\t"
+                    "bl call_raise_user_exception_dispatcher\n"
+                    "1:\tldp x29, x30, [sp], #16\n\t"
+                    "ret" )
+ __ASM_GLOBAL_FUNC( wow64_syscall_handler,
+                    "stp x29, x30, [sp, #-16]!\n\t"
+                    ".seh_save_fplr_x 16\n\t"
+                    ".seh_endprologue\n\t"
+                    "ldr w4, [x0, #4]\n\t"          /* record->ExceptionFlags */
+                    "tst w4, #6\n\t"                /* EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND */
+                    "b.ne 1f\n\t"
+                    "mov x2, x0\n\t"                /* record */
+                    "mov x0, x1\n\t"                /* frame */
+                    "adr x1, wow64_syscall_ret\n\t" /* target */
+                    "ldr w3, [x2]\n\t"              /* retval = record->ExceptionCode */
+                    "bl RtlUnwind\n\t"
+                    "1:\tmov w0, #1\n\t"            /* ExceptionContinueSearch */
+                    "ldp x29, x30, [sp], #16\n\t"
+                    "ret" )
+ #else
+ NTSTATUS wow64_syscall( UINT *args, ULONG_PTR thunk );
+ __ASM_GLOBAL_FUNC( wow64_syscall,
+                    "subq $0x28, %rsp\n\t"
+                    ".seh_stackalloc 0x28\n\t"
+                    ".seh_endprologue\n\t"
+                    ".seh_handler wow64_syscall_handler, @except\n\t"
+                    "call *%rdx\n\t"
+                    "jmp 1f\n"
+                    "wow64_syscall_ret:\n\t"
+                    "cmpl $0xc0000008,%eax\n\t"     /* STATUS_INVALID_HANDLE */
+                    "jne 1f\n\t"
+                    "movl %eax,%ecx\n\t"
+                    "call call_raise_user_exception_dispatcher\n"
+                    "1:\taddq $0x28, %rsp\n\t"
+                    "ret" )
+ __ASM_GLOBAL_FUNC( wow64_syscall_handler,
+                    "subq $0x28,%rsp\n\t"
+                    ".seh_stackalloc 0x28\n\t"
+                    ".seh_endprologue\n\t"
+                    "movl (%rcx),%r9d\n\t"          /* retval = rec->ExceptionCode */
+                    "movq %rcx,%r8\n\t"             /* rec */
+                    "movq %rdx,%rcx\n\t"            /* frame */
+                    "leaq wow64_syscall_ret(%rip),%rdx\n\t"
+                    "call RtlUnwind\n\t"
+                    "int3" )
+ #endif
+ 
+ 
+ /**********************************************************************
+  *           Wow64SystemServiceEx  (wow64.@)
+  */
+ NTSTATUS WINAPI Wow64SystemServiceEx( UINT num, UINT *args )
+ {
+     NTSTATUS status;
+     UINT id = num & 0xfff;
+     const SYSTEM_SERVICE_TABLE *table = &syscall_tables[(num >> 12) & 3];
+ 
+     if (id >= table->ServiceLimit)
+     {
+         ERR( "unsupported syscall %04x\n", num );
+         return STATUS_INVALID_SYSTEM_SERVICE;
+     }
+     status = wow64_syscall( args, table->ServiceTable[id] );
+     free_temp_data();
+     return status;
+ }
+ 
+ /**********************************************************************
+  * ProtonMacWow64SystemServiceArgumentsSize  (wow64.@)
+  *
+  * Return the authoritative 32-bit word-vector size for a service.  FEX uses
+  * this before copying a logical stack vector; do not infer it from a thunk.
+  */
+ NTSTATUS WINAPI ProtonMacWow64SystemServiceArgumentsSize( UINT num, ULONG *size )
+ {
+     UINT id = num & 0xfff;
+     const SYSTEM_SERVICE_TABLE *table = &syscall_tables[(num >> 12) & 3];
+ 
+     if (!size || id >= table->ServiceLimit || !table->ArgumentTable)
+         return STATUS_INVALID_SYSTEM_SERVICE;
+     *size = table->ArgumentTable[id];
+     return STATUS_SUCCESS;
+ }
+ 
+ 
+ /**********************************************************************
++ * ProtonMacWow64NativeScalarPolicyV1  (wow64.@)
++ *
++ * Delegate only an exact table-1 native scalar thunk to wow64win, after
++ * checking the published service selector and argument-vector size.
++ */
++NTSTATUS WINAPI ProtonMacWow64NativeScalarPolicyV1( UINT num, ULONG bytes,
++                                                     ULONG scalar, ULONG *flags )
++{
++    const SYSTEM_SERVICE_TABLE *table;
++    UINT id, table_index;
++
++    if (!flags || *flags) return STATUS_INVALID_PARAMETER;
++    *flags = 0;
++    if (num & ~0x3fff) return STATUS_INVALID_SYSTEM_SERVICE;
++    table_index = num >> 12;
++    table = &syscall_tables[table_index];
++    id = num & 0xfff;
++    if (!table->ServiceTable || !table->ArgumentTable || id >= table->ServiceLimit ||
++        table->ArgumentTable[id] != bytes)
++        return STATUS_INVALID_SYSTEM_SERVICE;
++    if (table_index != 1) return STATUS_SUCCESS;
++    if (!pProtonMacWow64WinNativeScalarPolicyV1) return STATUS_INVALID_SYSTEM_SERVICE;
++    return pProtonMacWow64WinNativeScalarPolicyV1(
++        (ULONG_PTR)table->ServiceTable[id], bytes, scalar, flags );
++}
++
++
++/**********************************************************************
+  * ProtonMacWow64BorrowedContinuePolicyV1  (wow64.@)
+  *
+  * Identify only the two actual service-table thunks that can consume an
+  * active FEX execution borrow.  This intentionally compares the published
+  * thunk address instead of baking any syscall number into the ABI.
+  */
+ NTSTATUS WINAPI ProtonMacWow64BorrowedContinuePolicyV1(
+     UINT num, struct FEXProtonMacWOW64BorrowedContinuePolicyV1 *policy )
+ {
+     UINT id = num & 0xfff;
+     const SYSTEM_SERVICE_TABLE *table = &syscall_tables[(num >> 12) & 3];
+     syscall_thunk thunk;
+ 
+     if (!policy || policy->StructSize != sizeof(*policy) ||
+         policy->ABIVersion != FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_ABI_V1 ||
+         policy->Action || policy->Reserved)
+         return STATUS_INVALID_PARAMETER;
+     if (id >= table->ServiceLimit) return STATUS_INVALID_SYSTEM_SERVICE;
+     thunk = (syscall_thunk)table->ServiceTable[id];
+     policy->Action = FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_DENY_V1;
+     if (thunk == wow64_NtContinue)
+         policy->Action = FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_NTCONTINUE_V1;
+     else if (thunk == wow64_NtContinueEx)
+         policy->Action = FEX_PROTONMAC_WOW64_BORROWED_CONTINUE_NTCONTINUEEX_V1;
+     return STATUS_SUCCESS;
+ }
+ 
+ 
+ /* FEX binds callback-return consumption to the exact published Wine thunk. */
+ NTSTATUS WINAPI ProtonMacWow64IsCallbackReturnV1( UINT num, ULONG *is_return )
+ {
+     UINT id = num & 0xfff;
+     const SYSTEM_SERVICE_TABLE *table = &syscall_tables[(num >> 12) & 3];
+     if (!is_return || *is_return || id >= table->ServiceLimit) return STATUS_INVALID_PARAMETER;
+     *is_return = (syscall_thunk)table->ServiceTable[id] == wow64_NtCallbackReturn;
+     return STATUS_SUCCESS;
+ }
+ 
+ /**********************************************************************
+  *           cpu_simulate
+  */
+ #ifdef __aarch64__
+ extern void DECLSPEC_NORETURN cpu_simulate(void);
+ __ASM_GLOBAL_FUNC( cpu_simulate,
+                    "stp x29, x30, [sp, #-16]!\n\t"
+                    ".seh_save_fplr_x 16\n\t"
+                    ".seh_endprologue\n\t"
+                    ".seh_handler cpu_simulate_handler, @except\n"
+                    ".Lcpu_simulate_loop:\n\t"
+                    "adrp x16, pBTCpuSimulate\n\t"
+                    "ldr x16, [x16, :lo12:pBTCpuSimulate]\n\t"
+                    "blr x16\n\t"
+                    "b .Lcpu_simulate_loop" )
+ __ASM_GLOBAL_FUNC( cpu_simulate_handler,
+                    "stp x29, x30, [sp, #-48]!\n\t"
+                    ".seh_save_fplr_x 48\n\t"
+                    "stp x19, x20, [sp, #16]\n\t"
+                    ".seh_save_regp x19, 16\n\t"
+                    ".seh_endprologue\n\t"
+                    "mov x19, x0\n\t"            /* record */
+                    "mov x20, x1\n\t"            /* frame */
+                    "ldr w4, [x0, #4]\n\t"       /* record->ExceptionFlags */
+                    "tst w4, #6\n\t"             /* EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND */
+                    "b.ne 1f\n\t"
+                    "stp x0, x2, [sp, #32]\n\t"  /* record, context */
+                    "add x0, sp, #32\n\t"
+                    "bl Wow64PassExceptionToGuest\n\t"
+                    "mov x0, x20\n\t"            /* frame */
+                    "adr x1, .Lcpu_simulate_loop\n\t" /* target */
+                    "mov x2, x19\n\t"            /* record */
+                    "bl RtlUnwind\n\t"
+                    "1:\tmov w0, #1\n\t"         /* ExceptionContinueSearch */
+                    "ldp x19, x20, [sp, #16]\n\t"
+                    "ldp x29, x30, [sp], #48\n\t"
+                    "ret" )
+ #else
+ extern void DECLSPEC_NORETURN cpu_simulate(void);
+ __ASM_GLOBAL_FUNC( cpu_simulate,
+                    "subq $0x28, %rsp\n\t"
+                    ".seh_stackalloc 0x28\n\t"
+                    ".seh_endprologue\n\t"
+                    ".seh_handler cpu_simulate_handler, @except\n\t"
+                    ".Lcpu_simulate_loop:\n\t"
+                    "call *pBTCpuSimulate(%rip)\n\t"
+                    "jmp .Lcpu_simulate_loop" )
+ __ASM_GLOBAL_FUNC( cpu_simulate_handler,
+                    "subq $0x38, %rsp\n\t"
+                    ".seh_stackalloc 0x38\n\t"
+                    ".seh_endprologue\n\t"
+                    "movq %rcx,%rsi\n\t"         /* record */
+                    "movq %rcx,0x20(%rsp)\n\t"
+                    "movq %rdx,%rdi\n\t"         /* frame */
+                    "movq %r8,0x28(%rsp)\n\t"    /* context */
+                    "leaq 0x20(%rsp),%rcx\n\t"
+                    "call Wow64PassExceptionToGuest\n\t"
+                    "movq %rdi,%rcx\n\t"         /* frame */
+                    "leaq .Lcpu_simulate_loop(%rip), %rdx\n\t"  /* target */
+                    "movq %rsi,%r8\n\t"          /* record */
+                    "call RtlUnwind\n\t"
+                    "int3" )
+--- a/dlls/wow64/wow64.spec
++++ b/dlls/wow64/wow64.spec
+@@ -1,34 +1,35 @@
+ @ stub Wow64AllocThreadHeap
+ @ stub Wow64AllocateHeap
+ @ stdcall Wow64AllocateTemp(long)
+ @ stdcall Wow64ApcRoutine(long long long ptr)
+ @ stub Wow64CheckIfNXEnabled
+ @ stub Wow64EmulateAtlThunk
+ @ stub Wow64FreeHeap
+ @ stub Wow64FreeThreadHeap
+ @ stub Wow64GetWow64ImageOption
+ @ stub Wow64IsControlFlowGuardEnforced
+ @ stub Wow64IsStackExtentsCheckEnforced
+ @ stdcall Wow64KiUserCallbackDispatcher(long ptr long ptr ptr)
+ @ stdcall Wow64LdrpInitialize(ptr)
+ @ stub Wow64LogPrint
+ @ stub Wow64NotifyUnsimulateComplete
+ @ stdcall Wow64PassExceptionToGuest(ptr)
+ @ stub Wow64PrepareForDebuggerAttach
+ @ stdcall -norelay Wow64PrepareForException(ptr ptr)
+ @ stdcall Wow64ProcessPendingCrossProcessItems()
+ @ stdcall Wow64RaiseException(long ptr)
+ @ stub Wow64ShallowThunkAllocObjectAttributes32TO64_FNC
+ @ stub Wow64ShallowThunkAllocSecurityQualityOfService32TO64_FNC
+ @ stub Wow64ShallowThunkSIZE_T32TO64
+ @ stub Wow64ShallowThunkSIZE_T64TO32
+ @ stub Wow64SuspendLocalThread
+ @ stdcall -norelay Wow64SystemServiceEx(long ptr)
+ @ stdcall ProtonMacWow64SystemServiceArgumentsSize(long ptr)
++@ stdcall ProtonMacWow64NativeScalarPolicyV1(long long long ptr)
+ @ stdcall ProtonMacWow64BorrowedContinuePolicyV1(long ptr)
+ @ stdcall ProtonMacWow64TranslateGuestPointerV1(long long long ptr)
+ @ stdcall ProtonMacWow64CopyGuestMemoryV1(long long long ptr)
+ @ stub Wow64ValidateUserCallTarget
+ @ stub Wow64ValidateUserCallTargetFilter
+ 
+ @ stdcall ProtonMacWow64IsCallbackReturnV1(long ptr)
+--- a/dlls/wow64win/syscall.c
++++ b/dlls/wow64win/syscall.c
+@@ -1,77 +1,99 @@
+ /*
+  * WoW64 syscall wrapping
+  *
+  * Copyright 2021 Alexandre Julliard
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+  * License as published by the Free Software Foundation; either
+  * version 2.1 of the License, or (at your option) any later version.
+  *
+  * This library is distributed in the hope that it will be useful,
+  * but WITHOUT ANY WARRANTY; without even the implied warranty of
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  * Lesser General Public License for more details.
+  *
+  * You should have received a copy of the GNU Lesser General Public
+  * License along with this library; if not, write to the Free Software
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+ #include <stdarg.h>
+ 
+ #include "ntstatus.h"
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winnt.h"
+ #include "winternl.h"
+ #include "rtlsupportapi.h"
+ #include "wow64win_private.h"
+ 
+ static void DECLSPEC_NORETURN stub_syscall( const char *name )
+ {
+     EXCEPTION_RECORD record;
+ 
+     record.ExceptionCode    = EXCEPTION_WINE_STUB;
+     record.ExceptionFlags   = EXCEPTION_NONCONTINUABLE;
+     record.ExceptionRecord  = NULL;
+     record.ExceptionAddress = stub_syscall;
+     record.NumberParameters = 2;
+     record.ExceptionInformation[0] = (ULONG_PTR)"win32u";
+     record.ExceptionInformation[1] = (ULONG_PTR)name;
+     for (;;) RtlRaiseException( &record );
+ }
+ 
+ #define SYSCALL_STUB(name) NTSTATUS WINAPI wow64_ ## name( UINT *args ) { stub_syscall( #name ); }
+ ALL_SYSCALL_STUBS
+ 
+ static void * const win32_syscalls[] =
+ {
+ #define SYSCALL_ENTRY(id,name,args) wow64_ ## name,
+     ALL_SYSCALLS32
+ #undef SYSCALL_ENTRY
+ };
+ 
+ static BYTE arguments[ARRAY_SIZE(win32_syscalls)] =
+ {
+ #define SYSCALL_ENTRY(id,name,args) args,
+     ALL_SYSCALLS32
+ #undef SYSCALL_ENTRY
+ };
+ 
+ const SYSTEM_SERVICE_TABLE sdwhwin32 =
+ {
+     (ULONG_PTR *)win32_syscalls,
+     NULL,
+     ARRAY_SIZE(win32_syscalls),
+     arguments
+ };
+ 
+ 
++/**********************************************************************
++ * ProtonMacWow64WinNativeScalarPolicyV1  (wow64win.@)
++ *
++ * Bind the one native scalar operation whose owner has audited its
++ * callback-capable detach behavior.  This consumes no guest pointer.
++ */
++NTSTATUS WINAPI ProtonMacWow64WinNativeScalarPolicyV1( ULONG_PTR thunk,
++                                                        ULONG bytes, ULONG scalar,
++                                                        ULONG *flags )
++{
++    if (!flags || *flags) return STATUS_INVALID_PARAMETER;
++    *flags = 0;
++
++    if (thunk != (ULONG_PTR)wow64_NtUserCallNoParam ||
++        bytes != sizeof(ULONG) || scalar != NtUserThreadDetach)
++        return STATUS_SUCCESS;
++
++    *flags = 1;
++    return STATUS_SUCCESS;
++}
++
++
+ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, void *reserved )
+ {
+     if (reason != DLL_PROCESS_ATTACH) return TRUE;
+     LdrDisableThreadCalloutsForDll( inst );
+     NtCurrentTeb()->Peb->KernelCallbackTable = user_callbacks;
+     return TRUE;
+ }
+--- a/dlls/wow64win/wow64win.spec
++++ b/dlls/wow64win/wow64win.spec
+@@ -1,2 +1,3 @@
+ #@ extern sdwhcon
+ @ extern sdwhwin32
++@ stdcall ProtonMacWow64WinNativeScalarPolicyV1(ptr long long ptr)
+

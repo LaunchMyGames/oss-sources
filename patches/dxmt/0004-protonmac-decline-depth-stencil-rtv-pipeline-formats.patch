@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac Feasibility Spike <noreply@protonmac.local>
+Date: Sat, 19 Sep 2026 13:32:00 +0100
+Subject: [PATCH] d3d12: refuse a depth/stencil format named as a colour render target
+
+ID3D12GraphicsPipelineState_DESC names its colour attachments by DXGI_FORMAT,
+and DXGI carries no type that separates a depth format from a colour one, so a
+title is free to walk the format enum and ask for a graphics pipeline whose
+RTVFormats[0] is R32G8X24_TYPELESS, D32_FLOAT_S8X24_UINT, R24G8_TYPELESS or
+D24_UNORM_S8_UINT.  ConvertDepthFormat maps those to a depth pixel format --
+correct as a resource format -- and the RTV loop copies it straight into
+info.colors[0].pixel_format, so the host passes it to
+MTLRenderPipelineDescriptor.colorAttachments[0].pixelFormat.  The validator does
+not fail that pipeline; it aborts the device:
+
+  validateWithDevice:5044: failed assertion `Render Pipeline Descriptor
+  Validation ... pixelFormat, for color render target(0),
+  MTLPixelFormatDepth32Float_Stencil8 is not color renderable.'
+
+which Wine reports as EXCEPTION_WINE_ASSERTION (0x80000101) and the guest dies
+thirteen seconds after Steam tracks it.  This was witnessed live: the last line
+before the assert is the descriptor itself, dxgi=19 wmt=260 numRT=1 dsv=0, and
+the pipeline never gets built.  Civ VI walks DXGI_FORMAT 1 through 19 ascending,
+one graphics PSO each, eighteen of them fine -- the nineteenth is the first depth
+format, so the shape is a startup capability scan, not a mid-frame mistake.
+
+DepthStencilPlanarFlags() already names every one of those formats for
+ClearDepthStencilView and for the DSVFormat path below, and D3D12 answers an
+invalid RTVFormats[] entry with E_INVALIDARG rather than crashing.  Refuse it the
+same way the blend capability check a few lines down does, so the game gets the
+"not supported" answer it is asking for and keeps running.  No game that wants a
+depth target loses anything: D3D12 never allowed one there.
+
+ src/d3d12/d3d12_pipeline_graphics.cpp | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 22d5638..2a57b85 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -292,6 +292,24 @@ public:
+       if (FAILED(hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), Format, format_desc))) {
+         return hr;
+       }
++      /*
++       * A depth or stencil plane is never colour renderable, yet DXGI carries
++       * no type that separates a depth format from a colour one, so a game may
++       * name R32G8X24_TYPELESS or D24_UNORM_S8_UINT in RTVFormats[] and the
++       * mapping above hands Metal a depth pixel format as a colour attachment.
++       * The validator does not fail that pipeline, it aborts the device:
++       * validateWithDevice:5044 "MTLPixelFormatDepth32Float_Stencil8 is not
++       * color renderable", and the guest dies with EXCEPTION_WINE_ASSERTION.
++       * DepthStencilPlanarFlags() already names these formats for
++       * ClearDepthStencilView and the DSV path below, and D3D12 answers an
++       * invalid RTVFormats[] entry with E_INVALIDARG, so refuse it here the way
++       * the blend capability check a few lines down does.
++       */
++      if (DepthStencilPlanarFlags(format_desc.PixelFormat)) {
++        WARN("CreateGraphicsPipelineState: pixel format ", unsigned(format_desc.PixelFormat),
++            " is not colour renderable\n");
++        return E_INVALIDARG;
++      }
+       rt.pixel_format = format_desc.PixelFormat;
+ 
+       auto renderTarget = pDesc->BlendState.RenderTarget[pDesc->BlendState.IndependentBlendEnable ? i : 0];

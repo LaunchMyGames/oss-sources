@@ -1,0 +1,146 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: keep IL-only PE32 images out of 64-bit shadows; relocate them in WoW64
+
+  Two failures stopped .NET from loading its framework assemblies, each
+  STATUS_CONFLICTING_ADDRESSES (c0000018) on the second assembly:
+
+  1. 64-bit processes.  virtual_map_image() and map_image_view() treated
+     every i386 image as a WoW64 guest image whenever the shadow address
+     space was enabled, even in a process with no WoW64 guest.  The x64
+     (ARM64EC) Mono loads PE32 IL-only assemblies; each was catalogued at its
+     preferred base, and every Wine Mono assembly prefers 0x10000000, so the
+     second collided.  protonmac_wow64_image_is_guest() now requires a WoW64
+     process.  wow_peb exists only once the main image is mapped, so the main
+     image is judged by its CLR flags: an AnyCPU IL-only image becomes an x64
+     process (Wine 0232) and needs no guest copy; every other i386 main image
+     is catalogued exactly as before.
+
+  2. WoW64 processes.  The server assigns no dynamic base to CLR images
+     (mapping.c: "&& !clr_dir"), so the guest base was always the header
+     base and the second assembly collided in the guest catalog, where
+     Windows would relocate it.  Once the bootstrap catalog is final, an
+     IL-only image whose preferred guest range is taken now gets a free
+     range below the WoW64 user limit, published as map_addr, so
+     map_image_into_view() rebases the staging header and relocations the
+     way it already does for a server-assigned dynamic base.
+     virtual_map_image() accepts the resulting STATUS_IMAGE_NOT_AT_BASE for
+     that image only.
+
+  Native PE32 images (every 32-bit game DLL) keep the fail-closed collision
+  path unchanged: the relocation is limited to images with
+  IMAGE_FLAGS_ComPlusILOnly, and the WoW64 catalog decision is unchanged
+  for every image a WoW64 process maps.
+
+  Reproducers (scratch runtime, private prefix, with Wine 0232):
+    x64 MonoMulti (System, System.Core, System.Xml): before, the x64 Mono
+    fails loading System.dll (c0000018 -> c0000184); after, MONO_OK.
+    x86 MonoOk: before, mscorlib fails c0000018 ("mscorlib.dll was not
+    found"); after, mscorlib is rebased to a free guest range and the
+    runtime starts.
+
+---
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -7416,6 +7416,23 @@
+     struct file_view *view = find_view( base, size );
+     return mprotect_range_transaction( view, base, size, set, clear,
+                                        MPROTECT_TARGET_METADATA, 0 );
++}
++
++/* ProtonMac (Wine 0233): does this PE32 image belong in the WoW64 guest?
++ * Only a WoW64 process has a 32-bit guest address space.  A 64-bit process
++ * maps PE32 images only as IL-only .NET assemblies (or as resources), which
++ * its own loader converts in place; cataloguing them as guest images placed
++ * every Wine Mono assembly at its shared preferred base 0x10000000 and failed
++ * the second with STATUS_CONFLICTING_ADDRESSES.  wow_peb exists only once the
++ * main image is mapped, so the main image is judged by its CLR flags: an
++ * AnyCPU IL-only image becomes an x64 process (Wine 0232). */
++static BOOL protonmac_wow64_image_is_guest( const struct pe_image_info *image_info )
++{
++    if (!protonmac_shadow_enabled || image_info->machine != IMAGE_FILE_MACHINE_I386) return FALSE;
++    if (is_wow64()) return TRUE;
++    if (main_image_info.Machine) return FALSE;
++    return !((image_info->image_flags & IMAGE_FLAGS_ComPlusNativeReady) &&
++             !(image_info->image_flags & IMAGE_FLAGS_ComPlusPrefer32bit));
+ }
+ 
+ static NTSTATUS protonmac_wow64_image_guest_base( const struct file_view *view,
+@@ -7426,7 +7443,7 @@
+     const IMAGE_NT_HEADERS32 *nt;
+     ULONG_PTR base;
+ 
+-    if (!protonmac_shadow_enabled || image_info->machine != IMAGE_FILE_MACHINE_I386)
++    if (!protonmac_wow64_image_is_guest( image_info ))
+         return STATUS_NOT_SUPPORTED;
+     if ((ULONG_PTR)view->base < PROTONMAC_HOST_ALLOCATION_FLOOR ||
+         view->size < sizeof(*dos) ||
+@@ -11777,9 +11794,9 @@
+     }
+ 
+ #if defined(__APPLE__) && defined(__aarch64__)
+-    if (protonmac_shadow_enabled && image_info->machine == IMAGE_FILE_MACHINE_I386)
++    if (protonmac_wow64_image_is_guest( image_info ))
+     {
+-        const ULONG_PTR guest_base = image_info->map_addr ?
++        ULONG_PTR guest_base = image_info->map_addr ?
+             image_info->map_addr : image_info->base;
+         const ULONG_PTR guest_limit_low = max( limit_low, (ULONG_PTR)0x10000 );
+         const ULONG_PTR guest_limit_high = limit_high ?
+@@ -11801,6 +11818,31 @@
+             guest_limit_low > guest_limit_high || guest_base < guest_limit_low ||
+             guest_base > guest_limit_high || size - 1 > guest_limit_high - guest_base)
+             return STATUS_CONFLICTING_ADDRESSES;
++        /* ProtonMac (Wine 0233): the server gives CLR images no dynamic base,
++           so every IL-only assembly asks for its header base (0x10000000 for
++           all of Wine Mono) and the second one collided in the guest catalog.
++           Windows relocates such an image; do the same for IL-only images
++           once the bootstrap catalog is final: pick a free guest range and
++           publish it as map_addr, so map_image_into_view() rebases the staging
++           header and relocations exactly as for a server-assigned dynamic
++           base.  Native PE32 images keep the fail-closed collision path. */
++        if ((image_info->image_flags & IMAGE_FLAGS_ComPlusILOnly) &&
++            !(image_info->image_charact & IMAGE_FILE_RELOCS_STRIPPED) &&
++            protonmac_wow64_shadow_images_finalized &&
++            protonmac_wow64_guest_range_conflicts_locked( guest_base, size ))
++        {
++            ULONG_PTR relocated;
++            NTSTATUS reloc_status = protonmac_wow64_find_free_guest_range_locked(
++                ROUND_SIZE( 0, size, granularity_mask ),
++                min( guest_limit_high, get_wow_user_space_limit() - 1 ), &relocated );
++
++            if (reloc_status) return STATUS_CONFLICTING_ADDRESSES;
++            TRACE_(module)( "relocating IL-only PE32 guest image %lx -> %lx size %lx\n",
++                            (unsigned long)guest_base, (unsigned long)relocated,
++                            (unsigned long)size );
++            image_info->map_addr = relocated;
++            guest_base = relocated;
++        }
+         return map_view( view_ret, NULL, size, top_down ? MEM_TOP_DOWN : 0,
+                          vprot, PROTONMAC_HOST_ALLOCATION_FLOOR,
+                          protonmac_shadow_aperture_base - 1, 0, FALSE );
+@@ -11950,7 +11992,7 @@
+                                   machine, shared_fd, needs_close );
+     if (status == STATUS_SUCCESS)
+     {
+-        if (protonmac_shadow_enabled && pe_mapping->image.machine == IMAGE_FILE_MACHINE_I386)
++        if (protonmac_wow64_image_is_guest( &pe_mapping->image ))
+         {
+             if (offset) status = STATUS_NOT_SUPPORTED;
+             else
+@@ -11986,7 +12028,15 @@
+             status = wine_server_call( req );
+         }
+         SERVER_END_REQ;
+-        if (shadow_image && status == STATUS_IMAGE_NOT_AT_BASE)
++        /* ProtonMac (Wine 0233): an IL-only image rebased off a taken guest
++           range (map_image_view) is legitimately not at its base; its staging
++           header already names the new base, so the guest loader has nothing
++           left to relocate. */
++        if (shadow_image && status == STATUS_IMAGE_NOT_AT_BASE &&
++            (pe_mapping->image.image_flags & IMAGE_FLAGS_ComPlusILOnly) &&
++            pe_mapping->image.map_addr == shadow_guest_base)
++            ;
++        else if (shadow_image && status == STATUS_IMAGE_NOT_AT_BASE)
+         {
+             ERR_(module)( "wineserver rejected ProtonMac PE32 guest image base %p\n",
+                           (void *)shadow_guest_base );

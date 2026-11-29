@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac dxmt helper <noreply@anthropic.com>
+Date: Fri, 20 Nov 2026 16:10:00 +0000
+Subject: [PATCH] d3d12: admit a command buffer to the in-flight ring under the commit lock
+
+The command queue keeps at most 32 command buffers in flight in a ring
+indexed by sequence number. StartCommitting waited for the count to
+leave 32 and only then took the commit lock, so two submitting threads
+could both pass at 31. The second then reused the slot of the oldest
+command buffer while it was still in flight; the waiting thread later
+cleared that slot, and the completion of one command buffer was lost.
+For a Present that is the frame-latency semaphore release, after which a
+game that waits on the latency object never presents again.
+
+The count only grows under the commit lock, so the check now happens
+there: wait, lock, and retry if the ring is full after all.
+
+This was found by reading the code while looking for a freeze in
+Cyberpunk 2077 with an earlier frame-generation design whose pacer
+thread committed on this queue (0081 no longer does). The freeze was not
+reproduced and this race is not proven to be its cause. Probe, MacBook
+M3 Max: 10,000 presents with two extra threads calling
+ID3D12CommandQueue::Signal, a waitable swap chain waited on every frame
+and frame generation on, and 3,000 with it off: no hang, same frame rate.
+
+---
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index def04b2..46891fd 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -157,16 +157,33 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     }
+   };
+ 
++  /*
++   * ProtonMac: take the commit lock with a free slot in the in-flight ring.  The count only grows under this lock,
++   * so checking it here keeps at most kCommandQueueSize command buffers in flight.  Checking before taking the
++   * lock (as before) let two submitting threads both pass at kCommandQueueSize - 1; the second then reused the
++   * slot of a command buffer that was still in flight, and the waiting thread dropped its completion (for a
++   * Present: the frame-latency semaphore release).
++   */
++  static std::unique_lock<dxmt::mutex>
++  LockWithFreeSlot(MTLD3D12CommandQueueImpl *queue) {
++    for (;;) {
++      queue->inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
++      std::unique_lock<dxmt::mutex> lock(queue->mutex_commit_);
++      if (queue->inflight_cmdbuf_count_.load(std::memory_order_acquire) < kCommandQueueSize)
++        return lock;
++    }
++  }
++
+   struct CommittingScope {
+     MTLD3D12CommandQueueImpl *queue;
+-    std::lock_guard<dxmt::mutex> lock;
++    std::unique_lock<dxmt::mutex> lock;
+     uint64_t seq;
+     InflightCommandBuffer &inflight;
+     WMT::Reference<WMT::Object> pool;
+ 
+     CommittingScope(MTLD3D12CommandQueueImpl *queue) :
+         queue(queue),
+-        lock(queue->mutex_commit_),
++        lock(LockWithFreeSlot(queue)),
+         seq(queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed)),
+         inflight(queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize]),
+         pool(WMT::MakeAutoreleasePool()) {
+@@ -183,7 +200,6 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+ 
+   CommittingScope
+   StartCommitting() {
+-    inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
+     return CommittingScope(this);
+   }
+ 

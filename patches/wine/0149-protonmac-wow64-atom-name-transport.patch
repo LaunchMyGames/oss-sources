@@ -1,0 +1,79 @@
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -761,6 +761,56 @@
+ #endif
+ 
+ 
++/* Keep atom names and the result in native storage across the server call.
++ * Native atom parsing also accepts arbitrarily long decimal #integer names.
++ * Handle that case in bounded storage rather than truncating it to 255 chars. */
++static NTSTATUS protonmac_atom_name( ULONG name_guest, ULONG length, ULONG atom_guest, BOOL add )
++{
++    WCHAR name[256] = {0}, ch;
++    RTL_ATOM atom = 0, integral = 0;
++    const WCHAR *native_name = name;
++    ULONG count = length / sizeof(WCHAR), i;
++    NTSTATUS status;
++
++    if (ProtonMacWow64CopyGuestMemoryV1( atom_guest, sizeof(atom),
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE |
++            PROTONMAC_WOW64_GUEST_COPY_CHECK_ONLY, &atom ))
++        return STATUS_ACCESS_VIOLATION;
++    if (!(name_guest >> 16)) native_name = ULongToPtr( name_guest );
++    else if (count > 255)
++    {
++        if (ProtonMacWow64CopyGuestMemoryV1( name_guest, sizeof(ch),
++                PROTONMAC_WOW64_GUEST_ACCESS_READ, &ch ))
++            return STATUS_ACCESS_VIOLATION;
++        if (ch != '#') return STATUS_INVALID_PARAMETER;
++        for (i = 1; i < count; i++)
++        {
++            ULONG_PTR address = (ULONG_PTR)name_guest + (ULONG_PTR)i * sizeof(WCHAR);
++            if (address != (ULONG)address ||
++                ProtonMacWow64CopyGuestMemoryV1( (ULONG)address, sizeof(ch),
++                    PROTONMAC_WOW64_GUEST_ACCESS_READ, &ch ))
++                return STATUS_ACCESS_VIOLATION;
++            if (ch < '0' || ch > '9') return STATUS_INVALID_PARAMETER;
++            integral = integral * 10 + ch - '0';
++        }
++        native_name = ULongToPtr( integral );
++        length = 0;
++    }
++    else if (count && ProtonMacWow64CopyGuestMemoryV1( name_guest, length,
++            PROTONMAC_WOW64_GUEST_ACCESS_READ, name ))
++        return STATUS_ACCESS_VIOLATION;
++
++    status = add ? NtAddAtom( native_name, length, &atom ) :
++                   NtFindAtom( native_name, length, &atom );
++    if (!status && ProtonMacWow64CopyGuestMemoryV1( atom_guest, sizeof(atom),
++            PROTONMAC_WOW64_GUEST_ACCESS_WRITE, &atom ))
++    {
++        if (add) NtDeleteAtom( atom );
++        return STATUS_ACCESS_VIOLATION;
++    }
++    return status;
++}
++
+ /**********************************************************************
+  *           wow64_NtAddAtom
+  */
+@@ -769,6 +819,9 @@
+     const WCHAR *name = get_ptr( &args );
+     ULONG len = get_ulong( &args );
+     RTL_ATOM *atom = get_ptr( &args );
++
++    if (protonmac_shadow_required)
++        return protonmac_atom_name( PtrToUlong( name ), len, PtrToUlong( atom ), TRUE );
+ 
+     return NtAddAtom( name, len, atom );
+ }
+@@ -1220,6 +1273,9 @@
+     const WCHAR *name = get_ptr( &args );
+     ULONG len = get_ulong( &args );
+     RTL_ATOM *atom = get_ptr( &args );
++
++    if (protonmac_shadow_required)
++        return protonmac_atom_name( PtrToUlong( name ), len, PtrToUlong( atom ), FALSE );
+ 
+     return NtFindAtom( name, len, atom );
+ }

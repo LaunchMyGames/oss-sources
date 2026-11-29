@@ -1,0 +1,28 @@
+diff --git a/dlls/wow64/system.c b/dlls/wow64/system.c
+index a5f845aebbf2729c81d83ac1fcff57988606802d..d1173119a9b8c8540b7a2269990c2a5c3f2b8d88 100644
+--- a/dlls/wow64/system.c
++++ b/dlls/wow64/system.c
+@@ -638,6 +638,23 @@ NTSTATUS WINAPI wow64_NtQuerySystemInformationEx( UINT *args )
+     HANDLE handle;
+     NTSTATUS status;
+ 
++    if (protonmac_shadow_required)
++    {
++        void *logical_query = query;
++        void *logical_ptr = ptr;
++        ULONG *logical_retlen = retlen;
++        query = query_len ? protonmac_wow64_guest_ptr_optional(
++            query, query_len, PROTONMAC_WOW64_GUEST_ACCESS_READ ) : NULL;
++        ptr = len ? protonmac_wow64_guest_ptr_optional(
++            ptr, len, PROTONMAC_WOW64_GUEST_ACCESS_WRITE ) : NULL;
++        retlen = protonmac_wow64_guest_ptr_optional(
++            retlen, sizeof(*retlen), PROTONMAC_WOW64_GUEST_ACCESS_WRITE );
++        if ((logical_query && query_len && !query) ||
++            (len && (!logical_ptr || !ptr)) ||
++            (logical_retlen && !retlen))
++            return STATUS_ACCESS_VIOLATION;
++    }
++
+     switch (class)
+     {
+     case SystemProcessorIdleCycleTimeInformation:

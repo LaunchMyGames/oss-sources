@@ -1,0 +1,40 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: Explicit builtin load order finds ARM64X builtins for plain x64 DLLs
+
+  load_builtin() searches the builtin directory of the machine of the file
+  it found.  On ARM64EC that is only redirected for hybrid images, so when
+  an x64 process finds a plain x64 DLL of its own (a game-local
+  vulkan-1.dll, dxgi.dll, ...) and the load order explicitly asks for the
+  builtin ("vulkan-1=b" or "b,n"), the search goes to x86_64-windows, which
+  an ARM64EC runtime does not have, and the import fails with
+  STATUS_DLL_NOT_FOUND.  DDNet (412220) statically imports vulkan-1.dll and
+  ships the Khronos loader beside DDNet.exe; with the recipe Vulkan opt-in
+  "vulkan-1=b" it still exits 0xc0000135:
+
+    get_load_order_value got environment b for L"vulkan-1"
+    find_builtin_dll looking for "vulkan-1.dll" for file
+      L"\??\C:\...\DDraceNetwork\ddnet\vulkan-1.dll"
+    cannot find builtin library ... status=c0000135
+
+  An x86_64 Wine would use its x86_64 builtin here.  On ARM64EC the
+  builtins are the ARM64X modules, so search those (current_machine) when
+  the load order explicitly prefers the builtin.  The default native-first
+  order, and every hybrid or non-x64 image, is unchanged.
+
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1457,6 +1457,14 @@
+     }
+ 
+     if (is_arm64ec() && pe_mapping->image.is_hybrid && search_machine == IMAGE_FILE_MACHINE_AMD64)
++        search_machine = current_machine;
++    /* An ARM64EC runtime has no x86_64 builtins: its builtins are the ARM64X
++     * modules.  When the load order explicitly asks for the builtin of a
++     * plain x64 DLL (e.g. a game's own vulkan-1.dll under "vulkan-1=b"),
++     * search those, as an x86_64 Wine would search its x86_64 builtins.
++     * The default native-first order keeps the native file it found. */
++    else if (is_arm64ec() && search_machine == IMAGE_FILE_MACHINE_AMD64 &&
++             (loadorder == LO_BUILTIN || loadorder == LO_BUILTIN_NATIVE))
+         search_machine = current_machine;
+ 
+     switch (loadorder)

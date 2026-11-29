@@ -1,0 +1,99 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: keep the Windows ZeroBits ceiling for 64-bit callers and name the refusal
+
+  Windows interprets ZeroBits 1..31 from bit 31 in every process, 64-bit
+  ones included: ZeroBits = 1 means "below 2 GiB" (upstream Wine's
+  get_zero_bits_limit and its ntdll tests encode exactly that).  Callers
+  ask for it because they keep pointers in 32 bits: non-GC64 LuaJIT
+  allocates every arena with NtAllocateVirtualMemory(ZeroBits = 1) and
+  refuses a first block that does not fit in 32 bits.
+
+  0192 widened the value for native 64-bit callers to shift = zero_bits,
+  so ZeroBits = 1 became a ceiling of 0x7fffffffffffffff.  That did not
+  give anyone low memory; it turned an unsatisfiable request into a
+  success at an address the caller cannot represent (measured on core0154
+  and core0221: ZeroBits = 1 returns STATUS_SUCCESS at 0x400d20000, and
+  all tier0-style ladder rungs land above 4 GiB).  A caller that checks
+  the pointer fails anyway; one that does not truncates it silently.
+
+  The request cannot be met on this host.  XNU requires a hard 4 GiB
+  __PAGEZERO in every arm64 executable (the wine loader's is
+  0x100000000), so no mapping below 4 GiB exists in any native process.
+  The shadow aperture only works for WoW64, where every guest access is
+  translated by FEX and every pointer crossing into 64-bit code goes
+  through a thunk.  A native x64 process shares raw pointers between
+  FEX-translated code, ARM64EC PE code and the Unix side, so a low guest
+  address would fault in whichever of those did not translate it.
+
+  Restore the upstream derivation, byte for byte, for all callers (WoW64
+  was never changed by 0192 and is unchanged here).  In map_view's empty
+  search band, name the first refusal of a native 64-bit request whose
+  ceiling is below the host floor with one ERR per process, so that
+  verdicts can attribute "Lua unable to create VM"-style failures to the
+  host limit instead of to a missing door.  The status stays
+  STATUS_NO_MEMORY, which is what Windows returns when the low range is
+  exhausted.
+
+  This does not make Dota 2 (570) work.  It makes the contract honest and
+  the failure attributable; the availability of memory below 2 GiB for
+  x64 guests is a host blocker (docs/triage/core0221/x64-below-2gib.md).
+
+---
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -671,18 +671,14 @@
+ 
+     if (zero_bits == 0) return 0;
+ 
+-    if (zero_bits < 32)
+-    {
+-        /* ZeroBits counts high-order bits of the *guest* address space that must
+-         * be zero, so the shift is relative to that address space's width, not to
+-         * the constant 32. Deriving it from 32 here capped every 64-bit caller
+-         * that passes ZeroBits=1 -- Dota 2 does exactly that, through its own
+-         * reservation ladder -- at ~0 >> 33 = 0x7fffffff, i.e. a 2 GiB ceiling the
+-         * caller never asked for and cannot see. A WoW64 (32-bit) caller keeps the
+-         * existing value byte for byte: its address space really is 32 bits wide,
+-         * and the epoch placements Steam depends on are derived from that. */
+-        shift = (is_win64 && !is_wow64()) ? zero_bits : 32 + zero_bits;
+-    }
++    /* ProtonMac (Wine 0223): Windows counts ZeroBits 1..31 from bit 31 in every
++     * process, 64-bit ones included: ZeroBits = 1 means "below 2 GiB", which is
++     * exactly what non-GC64 LuaJIT (NTAVM_ZEROBITS 1) and similar callers ask
++     * for because they keep pointers in 32 bits.  Widening it for native
++     * 64-bit callers (former 0192) turned an unsatisfiable request into a
++     * success at an address the caller cannot represent.  Keep the upstream
++     * derivation; map_view names the refusal instead. */
++    if (zero_bits < 32) shift = 32 + zero_bits;
+     else
+     {
+         shift = 63;
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -10447,6 +10447,26 @@
+                                   start, end, (void *)host_size, (void *)limit_low,
+                                   (void *)limit_high, (void *)align_mask, vprot, alloc_type,
+                                   protonmac_namer_ra( __builtin_return_address( 0 ) ) );
++            /* ProtonMac (Wine 0223): a native 64-bit process cannot own memory
++             * below the host floor.  XNU requires a 4 GiB __PAGEZERO in every
++             * arm64 executable, and the low-guest shadow aperture exists only
++             * for WoW64, where every guest access is translated.  x64 guest code
++             * shares raw pointers with ARM64EC and Unix code, so no aperture can
++             * stand in.  ZeroBits 1..31 and HighestEndingAddress below 4 GiB
++             * therefore fail here with the status Windows returns when the low
++             * range is exhausted.  Name it once per process so verdicts can
++             * attribute it (non-GC64 LuaJIT, 32-bit pointer packing). */
++            if (protonmac_shadow_enabled && !is_wow64() && limit_high &&
++                limit_high < PROTONMAC_HOST_ALLOCATION_FLOOR)
++            {
++                static int named;
++
++                if (!__atomic_exchange_n( &named, 1, __ATOMIC_RELAXED ))
++                    ERR( "x64 low-memory request unsatisfiable on this host: ceiling %p, size %p; "
++                         "memory below %p is __PAGEZERO or reserved (first occurrence named, "
++                         "STATUS_NO_MEMORY)\n", (void *)limit_high, (void *)size,
++                         (void *)(ULONG_PTR)PROTONMAC_HOST_ALLOCATION_FLOOR );
++            }
+             return STATUS_NO_MEMORY;
+         }
+ 

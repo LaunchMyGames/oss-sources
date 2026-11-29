@@ -1,0 +1,148 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] opengl32: recycle WoW64 guest-visible GL buffer blocks instead of mutating per free
+
+  Every DIB-memory allocate or release (Wine 0218's guest-visible GL buffer
+  memory) is a guest memory mutation, and each one parks every translated
+  thread until its execution pin drops.  A 32-bit renderer that creates and
+  deletes mapped buffers every frame then spends nearly all its time parked:
+  Portal 2's wined3d_cs thread sat ~97% in glDeleteBuffers -> buffer_vm_free
+  -> virtual_protonmac_wow64_dib_memory_v1 (sampled at 60/180/245 s), and
+  the first painted frame came 117-128 s after the game process appeared,
+  with the Valve intro still crawling at 7 minutes.
+
+  Freed guest-visible blocks now go to a small bounded pool (64 blocks,
+  64 MiB, blocks over 16 MiB are released at once) and are handed to the
+  next buffer needing between 1x and 2x the block's size, so steady-state
+  create/delete mutates nothing.  A pooled block keeps its owner cookie and
+  is released normally on eviction.  Contents are not preserved across
+  reuse; every map path fills the block.  With it the first frame paints
+  26-37 s after the process appears (5/5 cold starts) and the intro
+  completes.
+
+---
+--- a/dlls/opengl32/unix_wgl.c
++++ b/dlls/opengl32/unix_wgl.c
+@@ -410,9 +410,106 @@
+  * buffer comes from the same FEX-coordinated private allocation 32-bit DIB
+  * sections use.  vm_ptr stays the guest address; wow64_gl_ptr() gives its
+  * host alias. */
++/* ProtonMac (Wine 0224): every DIB-memory allocate or release is a guest
++ * memory mutation, and each one parks every translated thread until its
++ * execution pin drops.  A 32-bit renderer that creates and deletes mapped
++ * buffers every frame (Portal 2's intro video, through wined3d) then spends
++ * nearly all its time parked: the command-stream thread sat 97% in
++ * buffer_vm_free's release, and start-up took minutes.  Freed guest-visible
++ * blocks are therefore kept in a small bounded pool and handed to the next
++ * buffer that fits, so steady-state create/delete mutates nothing.  A pooled
++ * block keeps its owner cookie and is released normally when it is evicted.
++ * Contents are not preserved across reuse; every map path fills the block. */
++#define PROTONMAC_VM_POOL_MAX_BLOCKS 64
++#define PROTONMAC_VM_POOL_MAX_BYTES  (64u << 20)
++
++struct protonmac_vm_block
++{
++    void *ptr;
++    SIZE_T size;
++    UINT64 cookie;
++};
++
++static pthread_mutex_t protonmac_vm_pool_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct protonmac_vm_block protonmac_vm_pool[PROTONMAC_VM_POOL_MAX_BLOCKS];
++static unsigned int protonmac_vm_pool_count;
++static SIZE_T protonmac_vm_pool_bytes;
++
++static void protonmac_vm_release_block( void *ptr, UINT64 cookie )
++{
++    PMWOW64DibMemoryRequestV1 request =
++    {
++        .struct_size = sizeof(request),
++        .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1,
++        .operation = PM_WOW64_DIB_RELEASE_V1,
++        .owner_cookie = cookie,
++    };
++    PMWOW64DibMemoryCallV1 call = { .struct_size = sizeof(call), .abi_version = PM_WOW64_DIB_MEMORY_ABI_VERSION_V1 };
++    BOOL selected = FALSE;
++    NTSTATUS status = virtual_protonmac_wow64_dib_memory_v1( &request, &selected, &call );
++
++    if (status) WARN( "releasing buffer memory %p failed: %#x\n", ptr, (unsigned int)status );
++}
++
++/* Take a pooled block of at least size and at most twice size. */
++static BOOL protonmac_vm_pool_take( SIZE_T size, struct protonmac_vm_block *out )
++{
++    unsigned int i, best = PROTONMAC_VM_POOL_MAX_BLOCKS;
++
++    pthread_mutex_lock( &protonmac_vm_pool_lock );
++    for (i = 0; i < protonmac_vm_pool_count; i++)
++    {
++        SIZE_T have = protonmac_vm_pool[i].size;
++        if (have < size || have / 2 > size) continue;
++        if (best == PROTONMAC_VM_POOL_MAX_BLOCKS || have < protonmac_vm_pool[best].size) best = i;
++    }
++    if (best != PROTONMAC_VM_POOL_MAX_BLOCKS)
++    {
++        *out = protonmac_vm_pool[best];
++        protonmac_vm_pool_bytes -= out->size;
++        protonmac_vm_pool[best] = protonmac_vm_pool[--protonmac_vm_pool_count];
++    }
++    pthread_mutex_unlock( &protonmac_vm_pool_lock );
++    return best != PROTONMAC_VM_POOL_MAX_BLOCKS;
++}
++
++/* Keep a freed block; on overflow evict the oldest.  Returns FALSE when the
++ * block itself is too large to pool and must be released by the caller. */
++static BOOL protonmac_vm_pool_give( void *ptr, SIZE_T size, UINT64 cookie )
++{
++    struct protonmac_vm_block evicted[PROTONMAC_VM_POOL_MAX_BLOCKS];
++    unsigned int n_evicted = 0, i;
++
++    if (size > PROTONMAC_VM_POOL_MAX_BYTES / 4) return FALSE;
++    pthread_mutex_lock( &protonmac_vm_pool_lock );
++    while (protonmac_vm_pool_count &&
++           (protonmac_vm_pool_count == PROTONMAC_VM_POOL_MAX_BLOCKS ||
++            protonmac_vm_pool_bytes + size > PROTONMAC_VM_POOL_MAX_BYTES))
++    {
++        evicted[n_evicted++] = protonmac_vm_pool[0];
++        protonmac_vm_pool_bytes -= protonmac_vm_pool[0].size;
++        protonmac_vm_pool[0] = protonmac_vm_pool[--protonmac_vm_pool_count];
++    }
++    protonmac_vm_pool[protonmac_vm_pool_count].ptr = ptr;
++    protonmac_vm_pool[protonmac_vm_pool_count].size = size;
++    protonmac_vm_pool[protonmac_vm_pool_count].cookie = cookie;
++    protonmac_vm_pool_count++;
++    protonmac_vm_pool_bytes += size;
++    pthread_mutex_unlock( &protonmac_vm_pool_lock );
++    for (i = 0; i < n_evicted; i++) protonmac_vm_release_block( evicted[i].ptr, evicted[i].cookie );
++    return TRUE;
++}
++
+ static void buffer_vm_free( struct buffer *buffer )
+ {
+     if (!buffer->vm_ptr) return;
++    if (buffer->vm_cookie && protonmac_vm_pool_give( buffer->vm_ptr, buffer->vm_size, buffer->vm_cookie ))
++    {
++        buffer->vm_ptr = NULL;
++        buffer->vm_size = 0;
++        buffer->vm_cookie = 0;
++        return;
++    }
+     if (buffer->vm_cookie)
+     {
+         PMWOW64DibMemoryRequestV1 request =
+@@ -2030,6 +2127,16 @@
+ 
+     if (buffer->vm_size >= size) return TRUE;
+     buffer_vm_free( buffer );
++    {
++        struct protonmac_vm_block block;
++        if (protonmac_vm_pool_take( size, &block ))
++        {
++            buffer->vm_ptr = block.ptr;
++            buffer->vm_size = block.size;
++            buffer->vm_cookie = block.cookie;
++            return TRUE;
++        }
++    }
+     status = virtual_protonmac_wow64_dib_memory_v1( &request, &selected, &call );
+     if (selected)
+     {

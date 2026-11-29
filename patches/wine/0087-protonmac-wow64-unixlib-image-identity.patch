@@ -1,0 +1,83 @@
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4065,30 +4065,47 @@
+     return *funcs || *entry ? STATUS_SUCCESS : STATUS_ENTRYPOINT_NOT_FOUND;
+ }
+ 
+ 
+ /***********************************************************************
+  *           load_builtin_unixlib
+  */
+ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs )
+ {
+     NTSTATUS (*entry)(void) = NULL;
+     sigset_t sigset;
+     NTSTATUS status = STATUS_DLL_NOT_FOUND;
+     struct builtin_module *builtin;
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (wow && protonmac_shadow_enabled && (ULONG_PTR)module <= UINT32_MAX)
++    {
++        struct protonmac_wow64_shadow_image *image =
++            protonmac_wow64_find_guest_image_locked( (ULONG_PTR)module );
++        struct file_view *view;
++
++        /* The builtin registry retains the native staging image. Accept only
++         * its exact live logical image base, never an interior pointer or an
++         * arbitrary address translated through the guest aperture. */
++        if (!image || image->guest_base != (ULONG_PTR)module ||
++            !(view = find_view( image->host_base, image->size )) ||
++            view->base != image->host_base || view->size != image->size ||
++            !(view->protect & SEC_IMAGE))
++            goto done;
++        TRACE_(module)( "ProtonMac WoW64 unixlib image %p -> %p\n", module, image->host_base );
++        module = image->host_base;
++    }
+     if ((builtin = get_builtin_module( module )))
+     {
+         if (builtin->unix_path && !builtin->unix_handle)
+         {
+             builtin->unix_handle = dlopen( builtin->unix_path, RTLD_NOW );
+             if (!builtin->unix_handle)
+                 WARN_(module)( "failed to load %s: %s\n", debugstr_a(builtin->unix_path), dlerror() );
+         }
+         if (builtin->unix_handle) status = get_unixlib_funcs( builtin->unix_handle, wow, funcs, &entry );
+         if (!status && wow && !builtin->opengl_instance)
+         {
+             const PMWOW64OpenGLNativeProviderV1 *provider;
+             Dl_info image;
+             char actual[PATH_MAX], expected[PATH_MAX], ntdll[PATH_MAX], *slash;
+             int length;
+@@ -4106,30 +4123,31 @@
+                 provider->max_argument_bytes == PM_WOW64_OPENGL_MAX_ARGUMENT_BYTES_V1 &&
+                 provider->guest_table == *funcs && provider->entry && !provider->reserved)
+             {
+                 static UINT64 next_opengl_instance = 1;
+                 if (next_opengl_instance == UINT64_MAX) goto no_opengl_provider;
+                 if (!dladdr( provider->entry, &image ) || !image.dli_fname ||
+                     !realpath( image.dli_fname, actual ) || strcmp( actual, expected ))
+                     goto no_opengl_provider;
+                 builtin->opengl_table = *funcs;
+                 builtin->opengl_entry = provider->entry;
+                 builtin->opengl_instance = next_opengl_instance++;
+             }
+ no_opengl_provider:;
+         }
+     }
++done:
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     if (!status && entry) status = entry();
+     return status;
+ }
+ 
+ NTSTATUS virtual_protonmac_wow64_opengl_lifecycle( PMWOW64OpenGLCallV1 *params )
+ {
+     struct builtin_module *builtin;
+     PMWOW64OpenGLNativeEntryV1 entry = NULL;
+     void *loan = NULL;
+     PMWOW64OpenGLValueV1 *value = params->args, native_value;
+     sigset_t sigset;
+     ULONG guest_teb;
+     NTSTATUS status = STATUS_INVALID_PARAMETER;
+ 

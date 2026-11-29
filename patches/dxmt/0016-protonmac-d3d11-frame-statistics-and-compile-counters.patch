@@ -1,0 +1,326 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac stutter helper <noreply@anthropic.com>
+Date: Sat, 10 Oct 2026 22:38:22 +0100
+Subject: [PATCH 1/2] d3d11: optional per-frame statistics line with shader/PSO
+ compile and wait counters
+
+PROTONMAC_DXMT_FRAME_STATS=1 makes the swapchain log one line per presented
+frame (for the previous, complete frame), with a wall-clock epoch so it
+lines up with the Metal HUD log.  It goes through DXMT's logger
+(__wine_dbg_output, the process's Unix stderr): a game Steam starts has no
+usable Win32 stderr, so a plain fprintf(stderr) is lost.
+
+  info:  dxmt-frame: <epoch> <frame> commit= sync=/<n> lat= enc=<prep>+<flush>
+  drw= cb= rp= psow=<n>/<ms> pso=<n>/<ms>/max<ms> shc=<n>/<ms> shh=<n>/<ms>
+
+commit/sync/lat are the game thread blocked on a free command chunk, on
+GPU/CPU sync and on frame latency; enc and drw are the encoder thread's
+prepare+flush time and its wait in nextDrawable (DXMT's existing
+FrameStatistics).  New process-wide counters, reported as deltas: psow =
+times and milliseconds the encoder found a pipeline not yet compiled and
+blocked in GetPipeline; pso = render/compute pipelines created and their
+newRender/ComputePipelineState time (and the longest); shc/shh = shader
+variants compiled from DXBC (airconv + newLibrary) or loaded from DXMT's
+SQLite AIR cache.
+
+Without the variable nothing is printed; the counters cost a few relaxed
+atomic adds per compile and one load per pipeline lookup.
+---
+ src/d3d11/d3d11_pipeline.cpp      | 11 +++--
+ src/d3d11/d3d11_pipeline_gs.cpp   |  6 ++-
+ src/d3d11/d3d11_pipeline_ts.cpp   |  5 ++-
+ src/d3d11/d3d11_shader.cpp        | 14 +++++++
+ src/d3d11/d3d11_swapchain.cpp     | 35 ++++++++++++++++
+ src/dxmt/dxmt_protonmac_stats.hpp | 69 +++++++++++++++++++++++++++++++
+ 6 files changed, 133 insertions(+), 7 deletions(-)
+ create mode 100644 src/dxmt/dxmt_protonmac_stats.hpp
+
+diff --git a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
+index 8ea32be..c050a61 100644
+--- a/src/d3d11/d3d11_pipeline.cpp
++++ b/src/d3d11/d3d11_pipeline.cpp
+@@ -1,4 +1,5 @@
+ #include "Metal.hpp"
++#include "dxmt_protonmac_stats.hpp"
+ #include "d3d11_private.h"
+ #include "d3d11_pipeline.hpp"
+ #include "d3d11_device.hpp"
+@@ -47,7 +48,7 @@ public:
+   }
+ 
+   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
+-    ready_.wait(false, std::memory_order_acquire);
++    protonmac_wait_ready(ready_);
+     *pPipeline = {state_};
+   }
+ 
+@@ -96,8 +97,9 @@ public:
+     info.immutable_vertex_buffers = (1 << 16) | (1 << 29) | (1 << 30);
+     info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
+ 
++    auto protonmac_t0 = protonmac_now_ns();
+     state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+-
++    protonmac_record_pso(protonmac_t0);
+     if (state_ == nullptr) {
+       ERR("Failed to create PSO: ", err.description().getUTF8String());
+       return this;
+@@ -151,7 +153,7 @@ public:
+   }
+ 
+   void GetPipeline(MTL_COMPILED_COMPUTE_PIPELINE *pPipeline) final {
+-    ready_.wait(false, std::memory_order_acquire);
++    protonmac_wait_ready(ready_);
+     *pPipeline = {state_};
+   }
+ 
+@@ -172,8 +174,9 @@ public:
+     info.tgsize_is_multiple_of_sgwidth = tgsize_is_multiple_of_sgwidth;
+     info.immutable_buffers = (1 << 29) | (1 << 30);
+ 
++    auto protonmac_t0 = protonmac_now_ns();
+     state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
+-
++    protonmac_record_pso(protonmac_t0);
+     if (!state_) {
+       ERR("Failed to create compute PSO: ", err.description().getUTF8String());
+       return this;
+diff --git a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
+index efa605e..b1f866d 100644
+--- a/src/d3d11/d3d11_pipeline_gs.cpp
++++ b/src/d3d11/d3d11_pipeline_gs.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "Metal.hpp"
++#include "dxmt_protonmac_stats.hpp"
+ #include "airconv_public.h"
+ #include "d3d11_device.hpp"
+ #include "d3d11_pipeline.hpp"
+@@ -63,7 +64,7 @@ public:
+   }
+ 
+   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
+-    ready_.wait(false, std::memory_order_acquire);
++    protonmac_wait_ready(ready_);
+     *pPipeline = {state_mesh_};
+   }
+ 
+@@ -131,8 +132,9 @@ public:
+ 
+     info.raster_sample_count = SampleCount;
+ 
++    auto protonmac_t0 = protonmac_now_ns();
+     state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+-
++    protonmac_record_pso(protonmac_t0);
+     if (state_mesh_ == nullptr) {
+       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
+       return this;
+diff --git a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
+index 8b7f1f3..6ee20a5 100644
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "Metal.hpp"
++#include "dxmt_protonmac_stats.hpp"
+ #include "airconv_public.h"
+ #include "config/config.hpp"
+ #include "d3d11_device.hpp"
+@@ -91,7 +92,7 @@ public:
+   }
+ 
+   void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
+-    ready_.wait(false, std::memory_order_acquire);
++    protonmac_wait_ready(ready_);
+     *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement,
+                   hull_reflection.ThreadsPerPatch};
+   }
+@@ -173,8 +174,10 @@ public:
+ 
+     {
+       std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
++      auto protonmac_t0 = protonmac_now_ns();
+       state_rasterization_ =
+           device_->GetMTLDevice().newRenderPipelineState(info, err);
++      protonmac_record_pso(protonmac_t0);
+     }
+     if (state_rasterization_ == nullptr) {
+       ERR("Failed to create tessellation raster PSO: ",
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index 5b7b742..b3d35c7 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -3,6 +3,7 @@
+ #include "airconv_public.h"
+ #include "config/config.hpp"
+ #include "d3d11_input_layout.hpp"
++#include "dxmt_protonmac_stats.hpp"
+ #include "sha1/sha1_util.hpp"
+ #include <mutex>
+ 
+@@ -47,6 +48,18 @@ public:
+ 
+   ThreadpoolWork *
+   RunThreadpoolWork() {
++    auto protonmac_t0 = protonmac_now_ns();
++    bool protonmac_compiled = false;
++    auto ret = RunThreadpoolWorkImpl(protonmac_compiled);
++    auto &stats = g_protonmac_compile_stats;
++    (protonmac_compiled ? stats.shader_compiled : stats.shader_cached).fetch_add(1, std::memory_order_relaxed);
++    (protonmac_compiled ? stats.shader_compiled_ns : stats.shader_cached_ns)
++        .fetch_add(protonmac_now_ns() - protonmac_t0, std::memory_order_relaxed);
++    return ret;
++  }
++
++  ThreadpoolWork *
++  RunThreadpoolWorkImpl(bool &protonmac_compiled) {
+     auto pool = WMT::MakeAutoreleasePool();
+     WMT::Reference<WMT::Error> err;
+     WMT::Reference<WMT::DispatchData> lib_data = shader_->find_cached_variant(variant_digest_);
+@@ -71,6 +84,7 @@ public:
+     }
+ 
+     if (!lib_data) {
++      protonmac_compiled = true;
+       SM50_COMPILED_BITCODE bitcode;
+       sm50_bitcode_t compile_result = proc(func_name.c_str(), &sm50_common);
+ 
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index d182587..5e3bf55 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -8,6 +8,7 @@
+ #include "d3d11_context.hpp"
+ #include "dxmt_context.hpp"
+ #include "dxmt_hud_state.hpp"
++#include "dxmt_protonmac_stats.hpp"
+ #include "dxmt_statistics.hpp"
+ #include "dxmt_presenter.hpp"
+ #include "log/log.hpp"
+@@ -816,7 +817,40 @@ public:
+     return hr;
+   };
+ 
++  // ProtonMac: one log line per frame (the previous one, which is complete) when
++  // PROTONMAC_DXMT_FRAME_STATS=1. Wall-clock epoch so it lines up with the Metal HUD log.
++  // ms: commit = game thread waiting for a free command chunk, sync = game thread waiting on
++  // GPU/CPU sync (Map, queries), lat = present waiting for frame latency, enc = encoder
++  // prepare+flush, drw = encoder blocked in nextDrawable, psow = encoder blocked on PSOs.
++  // Compile counters are process-wide deltas since the previous line.
++  void LogProtonMacFrameStatistics(const FrameStatistics &frame, uint64_t frame_id) {
++    auto &cs = g_protonmac_compile_stats;
++    uint64_t now[9] = {cs.pso_waits.load(), cs.pso_wait_ns.load(), cs.pso_compiled.load(), cs.pso_compiled_ns.load(),
++                       cs.shader_compiled.load(), cs.shader_compiled_ns.load(), cs.shader_cached.load(),
++                       cs.shader_cached_ns.load(), cs.pso_max_ns.exchange(0)};
++    uint64_t d[8];
++    for (unsigned i = 0; i < 8; i++)
++      d[i] = now[i] - protonmac_last_stats_[i];
++    for (unsigned i = 0; i < 8; i++)
++      protonmac_last_stats_[i] = now[i];
++    auto ms = [](clock::duration v) { return v.count() / 1000000.0; };
++    double epoch = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
++    char line[512];
++    snprintf(line, sizeof(line),
++            "dxmt-frame: %.3f %llu commit=%.2f sync=%.2f/%u lat=%.2f enc=%.2f+%.2f drw=%.2f cb=%u rp=%u "
++            "psow=%llu/%.2f pso=%llu/%.2f/max%.2f shc=%llu/%.2f shh=%llu/%.2f",
++            epoch, (unsigned long long)(frame_id - 1), ms(frame.commit_interval), ms(frame.sync_interval),
++            frame.sync_count, ms(frame.present_latency_interval), ms(frame.encode_prepare_interval),
++            ms(frame.encode_flush_interval), ms(frame.drawable_blocking_interval), frame.command_buffer_count,
++            frame.render_pass_count, (unsigned long long)d[0], d[1] / 1e6, (unsigned long long)d[2], d[3] / 1e6,
++            now[8] / 1e6, (unsigned long long)d[4], d[5] / 1e6, (unsigned long long)d[6], d[7] / 1e6);
++    // Through __wine_dbg_output (DXMT's logger): a game Steam starts has no usable Win32 stderr.
++    Logger::info(line);
++  }
++
+   void UpdateStatistics(const FrameStatisticsContainer& statistics, uint64_t frame_id) {
++    if (protonmac_frame_stats_enabled())
++      LogProtonMacFrameStatistics(statistics.at(frame_id - 1), frame_id);
+     hud.begin();
+     auto &frame = statistics.at(frame_id - 1); // show the previous one frame statistics
+     auto &average = statistics.average();
+@@ -1072,6 +1106,7 @@ private:
+   Com<D3D11ResourceCommon, false> backbuffer_;
+   HANDLE present_semaphore_;
+   std::unique_ptr<CpuFence> frame_latency_fence_;
++  uint64_t protonmac_last_stats_[8] = {};
+   HWND hWnd;
+   HMONITOR monitor_;
+   Com<IDXGIOutput1> target_;
+diff --git a/src/dxmt/dxmt_protonmac_stats.hpp b/src/dxmt/dxmt_protonmac_stats.hpp
+new file mode 100644
+index 0000000..9ea3b7e
+--- /dev/null
++++ b/src/dxmt/dxmt_protonmac_stats.hpp
+@@ -0,0 +1,69 @@
++#pragma once
++
++// ProtonMac: process-wide shader/pipeline compile counters and an optional per-frame stats
++// line on stderr (PROTONMAC_DXMT_FRAME_STATS=1). Used to attribute frame-time spikes; costs a
++// few relaxed atomic adds per compile and nothing per draw.
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++
++namespace dxmt {
++
++struct ProtonMacCompileStats {
++  std::atomic<uint64_t> shader_compiled{0};     // DXBC -> AIR (airconv) + newLibrary
++  std::atomic<uint64_t> shader_compiled_ns{0};
++  std::atomic<uint64_t> shader_cached{0};       // AIR from DXMT's SQLite cache + newLibrary
++  std::atomic<uint64_t> shader_cached_ns{0};
++  std::atomic<uint64_t> pso_compiled{0};        // newRender/ComputePipelineState
++  std::atomic<uint64_t> pso_compiled_ns{0};
++  std::atomic<uint64_t> pso_max_ns{0};
++  std::atomic<uint64_t> pso_waits{0};           // encoder found the PSO not ready
++  std::atomic<uint64_t> pso_wait_ns{0};
++};
++
++inline ProtonMacCompileStats g_protonmac_compile_stats;
++
++inline uint64_t
++protonmac_now_ns() {
++  return std::chrono::duration_cast<std::chrono::nanoseconds>(
++             std::chrono::steady_clock::now().time_since_epoch())
++      .count();
++}
++
++inline void
++protonmac_record_pso(uint64_t t0) {
++  auto d = protonmac_now_ns() - t0;
++  auto &s = g_protonmac_compile_stats;
++  s.pso_compiled.fetch_add(1, std::memory_order_relaxed);
++  s.pso_compiled_ns.fetch_add(d, std::memory_order_relaxed);
++  auto m = s.pso_max_ns.load(std::memory_order_relaxed);
++  while (d > m && !s.pso_max_ns.compare_exchange_weak(m, d, std::memory_order_relaxed)) {
++  }
++}
++
++// Wraps `ready.wait(false)` for a pipeline the encoder needs now.
++template <typename Atomic>
++inline void
++protonmac_wait_ready(Atomic &ready) {
++  if (ready.load(std::memory_order_acquire))
++    return;
++  auto t0 = protonmac_now_ns();
++  ready.wait(false, std::memory_order_acquire);
++  auto &s = g_protonmac_compile_stats;
++  s.pso_waits.fetch_add(1, std::memory_order_relaxed);
++  s.pso_wait_ns.fetch_add(protonmac_now_ns() - t0, std::memory_order_relaxed);
++}
++
++inline bool
++protonmac_frame_stats_enabled() {
++  static const bool enabled = [] {
++    const char *v = std::getenv("PROTONMAC_DXMT_FRAME_STATS");
++    return v && v[0] == '1';
++  }();
++  return enabled;
++}
++
++} // namespace dxmt

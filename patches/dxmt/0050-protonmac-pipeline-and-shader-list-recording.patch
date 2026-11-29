@@ -1,0 +1,607 @@
+Subject: [PATCH] protonmac: optional pipeline recording hook ABI
+
+Expose thin LGPL pipeline-recording hooks in winemetal_unix.c that
+delegate to an optional external libprotonmac_telemetry.dylib via
+dlopen and act as safe no-ops when absent.
+---
+diff --git a/src/winemetal/dxil2msl.h b/src/winemetal/dxil2msl.h
+index 43951d9..ba9d60c 100644
+--- a/src/winemetal/dxil2msl.h
++++ b/src/winemetal/dxil2msl.h
+@@ -115,6 +115,10 @@ struct DXIL2MSL_ARGS {
+  * converter interface: DXMT's winemetal.so dlopens a converter dylib and resolves them by name. */
+ int dxil2msl_compile(const struct DXIL2MSL_ARGS *args, struct DXIL2MSL_RESULT *result);
+ void dxil2msl_free(struct DXIL2MSL_RESULT *result);
++/* Optional (a host resolves it with dlsym and skips it when absent): the Windows executable's name, for the
++ * per-executable shader list <cache dir>/lists/<name>.txt. Call before the first dxil2msl_compile. */
++void dxil2msl_set_process_name(const char *name);
++typedef void (*PFN_dxil2msl_set_process_name)(const char *);
+ typedef int (*PFN_dxil2msl_compile)(const struct DXIL2MSL_ARGS *, struct DXIL2MSL_RESULT *);
+ typedef void (*PFN_dxil2msl_free)(struct DXIL2MSL_RESULT *);
+ 
+diff --git a/src/winemetal/main.c b/src/winemetal/main.c
+index 8c7e00f..e3bce39 100644
+--- a/src/winemetal/main.c
++++ b/src/winemetal/main.c
+@@ -2,12 +2,29 @@
+ #include "winbase.h"
+ #include "wineunixlib.h"
+ 
++extern void WMTSetProcessName(const char *name);
++
+ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
+   if (reason != DLL_PROCESS_ATTACH)
+     return TRUE;
+ 
+   DisableThreadLibraryCalls(instance);
+-  return !__wine_init_unix_call();
++  if (__wine_init_unix_call())
++    return FALSE;
++  {
++    /* ProtonMac: tell the unix side which executable this is (file name only, ASCII; others become '_') */
++    const UNICODE_STRING *image = &NtCurrentTeb()->ProcessEnvironmentBlock->ProcessParameters->ImagePathName;
++    unsigned len = image->Length / sizeof(WCHAR), start = len, n = 0;
++    char name[160];
++    while (start && image->Buffer[start - 1] != '\\' && image->Buffer[start - 1] != '/')
++      start--;
++    for (; start < len && n + 1 < sizeof(name); start++)
++      name[n++] = image->Buffer[start] < 0x80 ? (char)image->Buffer[start] : '_';
++    name[n] = 0;
++    if (n)
++      WMTSetProcessName(name);
++  }
++  return TRUE;
+ }
+ 
+ extern BOOL WINAPI DllMainCRTStartup(HANDLE hDllHandle, DWORD dwReason,
+diff --git a/src/winemetal/unix/pipeline_record.h b/src/winemetal/unix/pipeline_record.h
+new file mode 100644
+index 0000000..c9d3f9a
+--- /dev/null
++++ b/src/winemetal/unix/pipeline_record.h
+@@ -0,0 +1,184 @@
++/*
++ * ProtonMac Shared ABI v1 — Optional pipeline recording & telemetry hook loader.
++ *
++ * Thin C ABI loaded via dlopen("libprotonmac_telemetry.dylib") by winemetal.so.
++ * When libprotonmac_telemetry.dylib is absent, every hook is a safe no-op while
++ * the process name is still retained locally for optional DXIL converter hooks.
++ */
++#ifndef PIPELINE_RECORD_H
++#define PIPELINE_RECORD_H
++
++#include "pipeline_record_format.h"
++#include "../winemetal.h"
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define PM_TELEMETRY_ABI_VERSION 1u
++
++struct wmt_record_function_ref {
++  uint32_t info_offset; /* byte offset of the obj_handle_t field inside the info struct */
++  uint64_t function;    /* the MTLFunction used; 0 = none */
++};
++_Static_assert(sizeof(struct wmt_record_function_ref) == 16 && offsetof(struct wmt_record_function_ref, function) == 8, "wmt_record_function_ref ABI");
++
++struct pm_frame_stats_sample_v1 {
++  uint64_t interval_ns;
++  uint64_t present_ns;
++  uint32_t api;
++  uint32_t flags;
++  uint32_t render_width;
++  uint32_t render_height;
++  uint32_t output_width;
++  uint32_t output_height;
++  uint32_t scaler_input_width;
++  uint32_t scaler_input_height;
++};
++
++_Static_assert(sizeof(struct WMTRenderPipelineInfo) == 168, "WMTRenderPipelineInfo ABI");
++_Static_assert(sizeof(struct WMTMeshRenderPipelineInfo) == 176, "WMTMeshRenderPipelineInfo ABI");
++_Static_assert(sizeof(struct WMTComputePipelineInfo) == 32, "WMTComputePipelineInfo ABI");
++_Static_assert(sizeof(struct WMTTileRenderPipelineInfo) == 72, "WMTTileRenderPipelineInfo ABI");
++_Static_assert(sizeof(struct wmt_record_pass_info) == 124, "wmt_record_pass_info ABI");
++_Static_assert(sizeof(struct WMTTextureInfo) == 48, "WMTTextureInfo ABI");
++_Static_assert(sizeof(struct WMTRenderPassInfo) == 664, "WMTRenderPassInfo ABI");
++_Static_assert(sizeof(struct pm_frame_stats_sample_v1) == 48, "pm_frame_stats_sample_v1 ABI");
++
++typedef struct pm_telemetry_api_v1 {
++  uint32_t abi_version;
++  uint32_t struct_size;
++  void (*set_process_name)(const char *name);
++  const char *(*get_process_name)(void);
++  int (*frame_stats_present)(const struct pm_frame_stats_sample_v1 *sample, uint64_t busy_ns);
++  void (*frame_stats_flush)(void);
++  bool (*record_is_enabled)(void);
++  void (*record_library_source)(void *mtl_library, const void *source, size_t length);
++  void (*record_library_data)(void *mtl_library, void *dispatch_data);
++  void (*record_function)(void *mtl_function, void *mtl_library, const char *name);
++  void (*record_pipeline)(
++      uint32_t kind, const void *info, uint32_t info_size, const struct wmt_record_function_ref *functions,
++      uint32_t num_functions
++  );
++  void (*record_render_pass)(const struct wmt_record_pass_info *pass);
++} pm_telemetry_api_v1;
++
++typedef const pm_telemetry_api_v1 *(*PFN_protonmac_telemetry_get_api_v1)(void);
++
++static pthread_once_t g_pm_telemetry_once = PTHREAD_ONCE_INIT;
++static const pm_telemetry_api_v1 *g_pm_telemetry_api = NULL;
++static char g_pm_fallback_process_name[160];
++
++static void
++pm_telemetry_load_once(void) {
++  const char *env = getenv("PROTONMAC_TELEMETRY_DYLIB");
++  char path[1024];
++  if (env && env[0]) {
++    if (strlen(env) >= sizeof(path))
++      return;
++    strcpy(path, env);
++  } else {
++    Dl_info info;
++    if (!dladdr((const void *)&pm_telemetry_load_once, &info) || !info.dli_fname)
++      return;
++    const char *slash = strrchr(info.dli_fname, '/');
++    size_t dir_len = slash ? (size_t)(slash - info.dli_fname) : 0;
++    if (!dir_len || dir_len + sizeof("/libprotonmac_telemetry.dylib") >= sizeof(path))
++      return;
++    memcpy(path, info.dli_fname, dir_len);
++    strcpy(path + dir_len, "/libprotonmac_telemetry.dylib");
++  }
++  void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++  if (!lib)
++    return;
++  PFN_protonmac_telemetry_get_api_v1 get_api =
++      (PFN_protonmac_telemetry_get_api_v1)dlsym(lib, "protonmac_telemetry_get_api_v1");
++  if (!get_api)
++    return;
++  const pm_telemetry_api_v1 *api = get_api();
++  if (!api || api->abi_version != PM_TELEMETRY_ABI_VERSION || api->struct_size < sizeof(pm_telemetry_api_v1))
++    return;
++  g_pm_telemetry_api = api;
++}
++
++static inline const pm_telemetry_api_v1 *
++pm_telemetry_api(void) {
++  pthread_once(&g_pm_telemetry_once, pm_telemetry_load_once);
++  return g_pm_telemetry_api;
++}
++
++static inline bool
++wmt_record_is_enabled(void) {
++  const pm_telemetry_api_v1 *api = pm_telemetry_api();
++  return api && api->record_is_enabled ? api->record_is_enabled() : false;
++}
++
++static inline void
++wmt_record_set_process_name(const char *name) {
++  if (name && name[0]) {
++    size_t n = 0;
++    while (name[n] && n + 1 < sizeof(g_pm_fallback_process_name)) {
++      unsigned char c = (unsigned char)name[n];
++      g_pm_fallback_process_name[n] = (c >= 0x20 && c < 0x7f && c != '/' && c != '\\') ? (char)c : '_';
++      n++;
++    }
++    g_pm_fallback_process_name[n] = 0;
++  }
++  const pm_telemetry_api_v1 *api = pm_telemetry_api();
++  if (api && api->set_process_name)
++    api->set_process_name(name);
++}
++
++static inline const char *
++wmt_record_process_name(void) {
++  const pm_telemetry_api_v1 *api = pm_telemetry_api();
++  if (api && api->get_process_name) {
++    const char *p = api->get_process_name();
++    if (p && p[0])
++      return p;
++  }
++  return g_pm_fallback_process_name;
++}
++
++static inline void
++wmt_record_library_source(id<MTLLibrary> library, const void *source, size_t length) {
++  const pm_telemetry_api_v1 *api = pm_telemetry_api();
++  if (api && api->record_library_source)
++    api->record_library_source((void *)library, source, length);
++}
++
++static inline void
++wmt_record_library_data(id<MTLLibrary> library, dispatch_data_t data) {
++  const pm_telemetry_api_v1 *api = pm_telemetry_api();
++  if (api && api->record_library_data)
++    api->record_library_data((void *)library, (void *)data);
++}
++
++static inline void
++wmt_record_function(id<MTLFunction> function, id<MTLLibrary> library, const char *name) {
++  const pm_telemetry_api_v1 *api = pm_telemetry_api();
++  if (api && api->record_function)
++    api->record_function((void *)function, (void *)library, name);
++}
++
++static inline void
++wmt_record_pipeline(
++    uint32_t kind, const void *info, uint32_t info_size, const struct wmt_record_function_ref *functions,
++    uint32_t num_functions
++) {
++  const pm_telemetry_api_v1 *api = pm_telemetry_api();
++  if (api && api->record_pipeline)
++    api->record_pipeline(kind, info, info_size, functions, num_functions);
++}
++
++static inline void
++wmt_record_render_pass(const struct wmt_record_pass_info *pass) {
++  const pm_telemetry_api_v1 *api = pm_telemetry_api();
++  if (api && api->record_render_pass)
++    api->record_render_pass(pass);
++}
++
++#endif
+diff --git a/src/winemetal/unix/pipeline_record_format.h b/src/winemetal/unix/pipeline_record_format.h
+new file mode 100644
+index 0000000..598a96d
+--- /dev/null
++++ b/src/winemetal/unix/pipeline_record_format.h
+@@ -0,0 +1,54 @@
++/*
++ * ProtonMac pipeline records: the on-disk format shared by the recorder (optional libprotonmac_telemetry.dylib) and a
++ * replaying helper. Plain C, no Metal types.
++ *
++ * Record (little endian, no alignment):
++ *   char magic[4] "DXPR"; u32 version; u32 total_size; u32 kind; u32 info_size; u32 num_functions;
++ *   u8 info[info_size]
++ *   num_functions x { u32 info_offset; u8 library_kind; u8 name_length; u8 pad[2]; u8 library_sha256[32];
++ *                     char name[name_length] }
++ */
++#pragma once
++#include <stdint.h>
++
++#define WMT_PIPELINE_RECORD_VERSION 1
++
++enum wmt_record_kind {
++  WMT_RECORD_RENDER = 1,  /* info = struct WMTRenderPipelineInfo, function handles and binary archives zero */
++  WMT_RECORD_MESH = 2,    /* info = struct WMTMeshRenderPipelineInfo, likewise */
++  WMT_RECORD_COMPUTE = 3, /* info = struct WMTComputePipelineInfo, likewise */
++  WMT_RECORD_TILE = 4,    /* info = struct WMTTileRenderPipelineInfo, likewise */
++  WMT_RECORD_PASS = 5,    /* info = struct wmt_record_pass_info: a render pass configuration (no functions) */
++};
++/* or-ed into the kind: Metal refused this pipeline in the game (a replay expects the same) */
++#define WMT_RECORD_REFUSED 0x100u
++
++enum wmt_record_library_kind {
++  WMT_RECORD_LIB_CONVERTER_MSL = 1, /* MSL from the DXIL converter: lives in the converter cache (*.dxmsl) */
++  WMT_RECORD_LIB_MSL = 2,           /* other MSL source: stored as pipelines/blobs/<sha256>.metal */
++  WMT_RECORD_LIB_METALLIB = 3,      /* metallib: stored as pipelines/blobs/<sha256>.metallib */
++};
++
++/*
++ * The GPU driver compiles small programs per render pass configuration (clear / load / store of the attachments)
++ * into the same cache as pipeline functions, the first time such a pass runs. Target size does not matter.
++ */
++struct wmt_record_pass_attachment {
++  uint32_t pixel_format; /* MTLPixelFormat of the attached texture; 0 = no attachment */
++  uint8_t load_action;
++  uint8_t store_action;
++  uint8_t sample_count;
++  uint8_t texture_type; /* MTLTextureType */
++  uint8_t has_resolve;
++  uint8_t reserved[3];
++};
++
++struct wmt_record_pass_info {
++  struct wmt_record_pass_attachment colors[8];
++  struct wmt_record_pass_attachment depth;
++  struct wmt_record_pass_attachment stencil;
++  uint8_t default_raster_sample_count;
++  uint8_t layered; /* renderTargetArrayLength != 0 */
++  uint8_t tiled;   /* explicit tile size */
++  uint8_t reserved;
++};
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 6b6b406..81cd8e9 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -23,6 +23,7 @@
+ #include "../winemetal_thunks.h"
+ #include "../airconv_thunks.h"
+ #include "protonmac_framegen_abi.h"
++#include "pipeline_record.h"
+ 
+ typedef int NTSTATUS;
+ #define STATUS_SUCCESS 0
+@@ -469,6 +470,7 @@ _MTLDevice_newLibrary(void *obj) {
+   id<MTLDevice> device = (id<MTLDevice>)params->device;
+   NSError *err = NULL;
+   params->ret_library = (obj_handle_t)[device newLibraryWithData:(dispatch_data_t)params->data error:&err];
++  wmt_record_library_data((id<MTLLibrary>)params->ret_library, (dispatch_data_t)params->data);
+   params->ret_error = (obj_handle_t)err;
+   return STATUS_SUCCESS;
+ }
+@@ -479,6 +481,7 @@ _MTLLibrary_newFunction(void *obj) {
+   id<MTLLibrary> library = (id<MTLLibrary>)params->handle;
+   NSString *name = [[NSString alloc] initWithCString:(char *)params->arg encoding:NSUTF8StringEncoding];
+   params->ret = (obj_handle_t)[library newFunctionWithName:name];
++  wmt_record_function((id<MTLFunction>)params->ret, library, (const char *)params->arg);
+   [name release];
+   return STATUS_SUCCESS;
+ }
+@@ -519,6 +522,16 @@ _MTLDevice_newComputePipelineState(void *obj) {
+   params->ret_pso =
+       (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
+   params->ret_error = (obj_handle_t)err;
++  { /* ProtonMac pipeline record: refused pipelines too, their functions were compiled all the same */
++    struct WMTComputePipelineInfo rec;
++    struct wmt_record_function_ref fn = {offsetof(struct WMTComputePipelineInfo, compute_function),
++                                         info->compute_function};
++    memset(&rec, 0, sizeof(rec));
++    rec.support_indirect_command_buffers = info->support_indirect_command_buffers;
++    rec.tgsize_is_multiple_of_sgwidth = info->tgsize_is_multiple_of_sgwidth;
++    rec.immutable_buffers = info->immutable_buffers;
++    wmt_record_pipeline(WMT_RECORD_COMPUTE | (params->ret_pso ? 0 : WMT_RECORD_REFUSED), &rec, sizeof(rec), &fn, 1);
++  }
+   if (!err && info->binary_archive_for_serialization) {
+     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
+                                                                                                       error:&err];
+@@ -542,6 +555,21 @@ _MTLCommandBuffer_computeCommandEncoder(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++static void
++wmt_record_pass_attachment(
++    struct wmt_record_pass_attachment *out, id<MTLTexture> texture, unsigned load_action, unsigned store_action,
++    bool has_resolve
++) {
++  if (!texture)
++    return;
++  out->pixel_format = (uint32_t)texture.pixelFormat;
++  out->load_action = (uint8_t)load_action;
++  out->store_action = (uint8_t)store_action;
++  out->sample_count = (uint8_t)texture.sampleCount;
++  out->texture_type = (uint8_t)texture.textureType;
++  out->has_resolve = has_resolve;
++}
++
+ static NTSTATUS
+ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
+   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
+@@ -597,6 +625,27 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
+ 
+   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor];
+ 
++  { /* ProtonMac pipeline records: the render pass configuration (the driver compiles per-pass programs) */
++    struct wmt_record_pass_info pass;
++    memset(&pass, 0, sizeof(pass));
++    for (unsigned i = 0; i < 8; i++)
++      wmt_record_pass_attachment(
++          &pass.colors[i], (id<MTLTexture>)info->colors[i].texture, info->colors[i].load_action,
++          info->colors[i].store_action, info->colors[i].resolve_texture != 0
++      );
++    wmt_record_pass_attachment(
++        &pass.depth, (id<MTLTexture>)info->depth.texture, info->depth.load_action, info->depth.store_action, false
++    );
++    wmt_record_pass_attachment(
++        &pass.stencil, (id<MTLTexture>)info->stencil.texture, info->stencil.load_action, info->stencil.store_action,
++        false
++    );
++    pass.default_raster_sample_count = info->default_raster_sample_count;
++    pass.layered = info->render_target_array_length != 0;
++    pass.tiled = info->tile_height && info->tile_width;
++    wmt_record_render_pass(&pass);
++  }
++
+   [descriptor release];
+   return STATUS_SUCCESS;
+ }
+@@ -647,6 +696,22 @@ MTLMeshRenderPipelineDescriptor ()
+ 
+ #endif
+ 
++/* ProtonMac pipeline records: copy the blend state without the caller's padding bytes */
++static void
++wmt_record_copy_colors(struct WMTColorAttachmentBlendInfo *dst, const struct WMTColorAttachmentBlendInfo *src) {
++  for (unsigned i = 0; i < 8; i++) {
++    dst[i].pixel_format = src[i].pixel_format;
++    dst[i].rgb_blend_operation = src[i].rgb_blend_operation;
++    dst[i].alpha_blend_operation = src[i].alpha_blend_operation;
++    dst[i].src_rgb_blend_factor = src[i].src_rgb_blend_factor;
++    dst[i].dst_rgb_blend_factor = src[i].dst_rgb_blend_factor;
++    dst[i].src_alpha_blend_factor = src[i].src_alpha_blend_factor;
++    dst[i].dst_alpha_blend_factor = src[i].dst_alpha_blend_factor;
++    dst[i].write_mask = src[i].write_mask;
++    dst[i].blending_enabled = src[i].blending_enabled;
++  }
++}
++
+ static NTSTATUS
+ _MTLDevice_newRenderPipelineState(void *obj) {
+   struct unixcall_mtldevice_newrenderpso *params = obj;
+@@ -704,6 +769,31 @@ _MTLDevice_newRenderPipelineState(void *obj) {
+                                                                                            reflection:nil
+                                                                                                 error:&err];
+   params->ret_error = (obj_handle_t)err;
++  { /* ProtonMac pipeline record: refused pipelines too, their functions were compiled all the same */
++    struct WMTRenderPipelineInfo rec;
++    struct wmt_record_function_ref fns[2] = {
++        {offsetof(struct WMTRenderPipelineInfo, vertex_function), info->vertex_function},
++        {offsetof(struct WMTRenderPipelineInfo, fragment_function), info->fragment_function},
++    };
++    memset(&rec, 0, sizeof(rec));
++    wmt_record_copy_colors(rec.colors, info->colors);
++    rec.alpha_to_coverage_enabled = info->alpha_to_coverage_enabled;
++    rec.logic_operation_enabled = info->logic_operation_enabled;
++    rec.logic_operation = info->logic_operation;
++    rec.rasterization_enabled = info->rasterization_enabled;
++    rec.raster_sample_count = info->raster_sample_count;
++    rec.depth_pixel_format = info->depth_pixel_format;
++    rec.stencil_pixel_format = info->stencil_pixel_format;
++    rec.immutable_vertex_buffers = info->immutable_vertex_buffers;
++    rec.immutable_fragment_buffers = info->immutable_fragment_buffers;
++    rec.input_primitive_topology = info->input_primitive_topology;
++    rec.tessellation_partition_mode = info->tessellation_partition_mode;
++    rec.max_tessellation_factor = info->max_tessellation_factor;
++    rec.tessellation_output_winding_order = info->tessellation_output_winding_order;
++    rec.tessellation_factor_step = info->tessellation_factor_step;
++    rec.support_indirect_command_buffers = info->support_indirect_command_buffers;
++    wmt_record_pipeline(WMT_RECORD_RENDER | (params->ret_pso ? 0 : WMT_RECORD_REFUSED), &rec, sizeof(rec), fns, 2);
++  }
+   if (!err && info->binary_archive_for_serialization) {
+     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
+                                                                                                      error:&err];
+@@ -775,6 +865,31 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+                                                                                                reflection:nil
+                                                                                                     error:&err];
+   params->ret_error = (obj_handle_t)err;
++  { /* ProtonMac pipeline record: refused pipelines too, their functions were compiled all the same */
++    struct WMTMeshRenderPipelineInfo rec;
++    struct wmt_record_function_ref fns[3] = {
++        {offsetof(struct WMTMeshRenderPipelineInfo, object_function), info->object_function},
++        {offsetof(struct WMTMeshRenderPipelineInfo, mesh_function), info->mesh_function},
++        {offsetof(struct WMTMeshRenderPipelineInfo, fragment_function), info->fragment_function},
++    };
++    memset(&rec, 0, sizeof(rec));
++    wmt_record_copy_colors(rec.colors, info->colors);
++    rec.alpha_to_coverage_enabled = info->alpha_to_coverage_enabled;
++    rec.logic_operation_enabled = info->logic_operation_enabled;
++    rec.logic_operation = info->logic_operation;
++    rec.rasterization_enabled = info->rasterization_enabled;
++    rec.raster_sample_count = info->raster_sample_count;
++    rec.depth_pixel_format = info->depth_pixel_format;
++    rec.stencil_pixel_format = info->stencil_pixel_format;
++    rec.immutable_object_buffers = info->immutable_object_buffers;
++    rec.immutable_mesh_buffers = info->immutable_mesh_buffers;
++    rec.immutable_fragment_buffers = info->immutable_fragment_buffers;
++    rec.payload_memory_length = info->payload_memory_length;
++    rec.mesh_tgsize_is_multiple_of_sgwidth = info->mesh_tgsize_is_multiple_of_sgwidth;
++    rec.object_tgsize_is_multiple_of_sgwidth = info->object_tgsize_is_multiple_of_sgwidth;
++    rec.support_indirect_command_buffers = info->support_indirect_command_buffers;
++    wmt_record_pipeline(WMT_RECORD_MESH | (params->ret_pso ? 0 : WMT_RECORD_REFUSED), &rec, sizeof(rec), fns, 3);
++  }
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+   if (@available(macOS 15, *)) {
+     if (!err && info->binary_archive_for_serialization) {
+@@ -3357,6 +3472,18 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
+                                                                                                reflection:nil
+                                                                                                     error:&err];
+   params->ret_error = (obj_handle_t)err;
++  { /* ProtonMac pipeline record: refused pipelines too, their functions were compiled all the same */
++    struct WMTTileRenderPipelineInfo rec;
++    struct wmt_record_function_ref fn = {offsetof(struct WMTTileRenderPipelineInfo, tile_function),
++                                         info->tile_function};
++    memset(&rec, 0, sizeof(rec));
++    for (unsigned i = 0; i < 8; i++)
++      rec.color_formats[i] = info->color_formats[i];
++    rec.immutable_tile_buffers = info->immutable_tile_buffers;
++    rec.raster_sample_count = info->raster_sample_count;
++    rec.tgsize_matches_tile_size = info->tgsize_matches_tile_size;
++    wmt_record_pipeline(WMT_RECORD_TILE | (params->ret_pso ? 0 : WMT_RECORD_REFUSED), &rec, sizeof(rec), &fn, 1);
++  }
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+   if (@available(macOS 15, *)) {
+     if (!err && info->binary_archive_for_serialization) {
+@@ -3579,6 +3706,7 @@ _MTLDevice_newLibraryWithSource(void *obj) {
+       options.languageVersion = MTLLanguageVersion3_1;
+   }
+   params->ret_library = (obj_handle_t)[device newLibraryWithSource:source options:options error:&err];
++  wmt_record_library_source((id<MTLLibrary>)params->ret_library, params->source.ptr, params->length);
+   [options release];
+   params->ret_error = (obj_handle_t)err;
+   [source release];
+@@ -3804,6 +3932,10 @@ dxil_load(void) {
+     snprintf(dxil_load_error, sizeof(dxil_load_error), "dlopen %s: %s", path, dlerror());
+     return;
+   }
++  /* ProtonMac: a converter that keeps per-executable shader lists wants the executable's name (optional symbol) */
++  PFN_dxil2msl_set_process_name set_name = (PFN_dxil2msl_set_process_name)dlsym(lib, "dxil2msl_set_process_name");
++  if (set_name && wmt_record_process_name()[0])
++    set_name(wmt_record_process_name());
+   dxil_compile_fn = (PFN_dxil2msl_compile)dlsym(lib, "dxil2msl_compile");
+   dxil_free_fn = (PFN_dxil2msl_free)dlsym(lib, "dxil2msl_free");
+   if (!dxil_compile_fn || !dxil_free_fn) {
+@@ -3863,6 +3995,15 @@ NTSTATUS _CacheWriter_alloc_init(void *obj);
+ NTSTATUS _CacheWriter_set(void *obj);
+ NTSTATUS _WMTSetMetalShaderCachePath(void *obj);
+ 
++/* ProtonMac: winemetal.dll names the Windows executable once, at load (shader lists and pipeline records) */
++static NTSTATUS
++_WMTSetProcessName(void *obj) {
++  struct unixcall_setprocessname *params = obj;
++  params->name[sizeof(params->name) - 1] = 0;
++  wmt_record_set_process_name(params->name);
++  return STATUS_SUCCESS;
++}
++
+ const void *__wine_unix_call_funcs[] = {
+     &_NSObject_retain,
+     &_NSObject_release,
+@@ -4025,6 +4166,7 @@ const void *__wine_unix_call_funcs[] = {
+     &_WMTFrameGen_control,
+     &_WMTFrameGen_present,
+     &_WMTFrameGen_noop,
++    &_WMTSetProcessName,
+ };
+ 
+ #ifndef DXMT_NATIVE
+@@ -4190,6 +4332,7 @@ const void *__wine_unix_call_wow64_funcs[] = {
+     &_WMTFrameGen_control,
+     &_WMTFrameGen_present,
+     &_WMTFrameGen_noop,
++    &_WMTSetProcessName,
+ };
+ #endif
+ 
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 2614874..6217e47 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2335,6 +2335,10 @@ WINEMETAL_API void MTLTexture_getBytes(
+  */
+ struct DXIL2MSL_ARGS;
+ struct DXIL2MSL_RESULT;
++/* ProtonMac: called once by winemetal.dll at load with the executable's file name;
++ * the unix side forwards it to optional DXIL converter and telemetry hooks. */
++WINEMETAL_API void WMTSetProcessName(const char *name);
++
+ WINEMETAL_API int DXILCompile(const struct DXIL2MSL_ARGS *args, struct DXIL2MSL_RESULT *result);
+ WINEMETAL_API void DXILFree(struct DXIL2MSL_RESULT *result);
+ 
+diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
+index 7a90d1b..7462846 100644
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1554,6 +1554,14 @@ WMTFrameGen_present(
+     *out_result = params.result;
+ }
+ 
++WINEMETAL_API void
++WMTSetProcessName(const char *name) {
++  struct unixcall_setprocessname params;
++  strncpy(params.name, name, sizeof(params.name) - 1);
++  params.name[sizeof(params.name) - 1] = 0;
++  UNIX_CALL(161, &params);
++}
++
+ WINEMETAL_API int
+ DXILCompile(const struct DXIL2MSL_ARGS *args, struct DXIL2MSL_RESULT *result) {
+   struct unixcall_dxil_compile params;
+diff --git a/src/winemetal/winemetal_thunks.h b/src/winemetal/winemetal_thunks.h
+index 90d9c6d..d18db0d 100644
+--- a/src/winemetal/winemetal_thunks.h
++++ b/src/winemetal/winemetal_thunks.h
+@@ -344,6 +344,10 @@ struct unixcall_setmetalcachepath {
+   uint64_t ret_success;
+ };
+ 
++struct unixcall_setprocessname {
++  char name[160];
++};
++
+ struct unixcall_bootstrap {
+   char name[128];
+   uint32_t mach_port;

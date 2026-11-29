@@ -1,0 +1,180 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] loader: reserve the main image range before ntdll.so loads in the Native4K layout
+
+  Fallout 4 (377160) on core0262 (Mac mini, macOS 27.2): Fallout4Launcher.exe
+  (x64, ImageBase 0x140000000, relocations stripped), which passed on the
+  previous runtime, exited with "wine: failed to create main module ...,
+  status c0000018" right after virtual_init.  Across the device's compat
+  logs mgsvtpp.exe (0x140000000, 160 MiB) and retroarch.exe failed the same
+  way, and Age of Empires II DE (relocatable, 0x140000000) ran at its base in
+  one run and at 0x100120000 in two others on one runtime.
+
+  Under Native4K the loader has a 64 KiB __PAGEZERO, so WINE_RESERVE lies
+  at 0x1c000-0x79f1c000 (Wine 0634) and nothing reserves the x64
+  fixed-image window that it spans in the 16 KiB layout (Wine 0222).  The
+  host maps into that window before the exe is mapped.  Measured on the 16
+  KiB layout before 0222, libmalloc's first regions were in it in 6 of 16
+  processes, and a vmmap of a Native4K process put malloc at 4.1-5 GiB,
+  just below it.  The exe is mapped in init_startup_info(), before ntdll,
+  wow64 and FEX are loaded, so neither FEX's arena nor a Wine view is the
+  occupant; a Wine view would also have printed "fixed area already
+  viewed".  map_fixed_area() gets EEXIST from the host mapping,
+  map_image_view() places the image at the first free address above 4 GiB,
+  wineserver answers STATUS_IMAGE_NOT_AT_BASE, which is a success code, and
+  perform_relocations() in build_main_module() returns
+  STATUS_CONFLICTING_ADDRESSES because the image has no relocations.
+
+  exec_wineloader() already passes every child its exe's range as
+  WINEPRELOADRESERVE.  The preloaders reserve that range before anything
+  else is mapped, but the arm64 loader ignored it, and virtual_init() only
+  kept Wine's own reserved-area allocations out of it.  In a 4 KiB
+  Native4K process, reserve the free parts of that range in main(), before
+  ntdll.so and the IOKit, CoreFoundation and CoreServices frameworks it
+  links are loaded.  Publish them through wine_main_preload_info, so
+  map_fixed_area() maps the exe into them and virtual_init() still excludes
+  them.  A process started without the variable (the first one of a
+  session) reserves 0x140000000-0x16be00000 instead.  That range ends at
+  XNU's unslid main-thread stack band.  The process exports the range as
+  WINEPRELOADRESERVE for virtual_init().
+
+  A part of the range that the host already holds is left alone and named
+  on stderr with its VM tag, and the image fails there as before.  The 16
+  KiB loader is unchanged because getpagesize() is 16384 there.  The
+  Mach-O layout is unchanged too: WINE_RESERVE stays at 0x1c000, and
+  __DATA and __LINKEDIT keep their size.
+---
+--- a/loader/main.c
++++ b/loader/main.c
+@@ -37,6 +37,10 @@
+ #ifdef __APPLE__
+ # include <mach-o/dyld.h>
+ #endif
++#if defined(__APPLE__) && defined(__aarch64__)
++# include <mach/mach.h>
++# include <mach/mach_vm.h>
++#endif
+ 
+ #include "main.h"
+ #include "wine/protonmac_capability_loader.h"
+@@ -110,6 +114,111 @@
+ {
+     mmap( __wine_reserve, sizeof(__wine_reserve), PROT_NONE,
+           MAP_FIXED | MAP_NORESERVE | MAP_PRIVATE | MAP_ANON, -1, 0 );
++}
++
++/* ProtonMac (Wine 0643): reserve the main image range in the Native4K layout.
++ *
++ * Under Native4K this loader has a 64 KiB __PAGEZERO, so WINE_RESERVE lies at
++ * 0x1c000-0x79f1c000 (the WoW64 range; Wine 0634) and nothing covers the x64
++ * fixed-image window at 0x140000000 that it covers in the 16 KiB layout.  Host
++ * mappings (libmalloc regions, which start at a random address and grow
++ * upward, dyld images, anonymous mmaps) can take part of it before ntdll maps
++ * the main executable.  map_image_view() then places the exe elsewhere:
++ * Age of Empires II DE ran at 0x100120000, and an exe without relocations
++ * (Fallout4Launcher.exe, mgsvtpp.exe) fails in build_main_module() with
++ * STATUS_CONFLICTING_ADDRESSES.
++ *
++ * exec_wineloader() passes every child its exe's [ImageBase, ImageBase +
++ * SizeOfImage) as WINEPRELOADRESERVE, which the preloaders reserve before
++ * anything else is mapped.  Do the same here, before ntdll.so and the
++ * frameworks it links are loaded, and publish the reservation as preload
++ * areas: ntdll maps the image into them through map_fixed_area()'s reserved
++ * area path, and virtual_init() keeps its own allocations out of the range.
++ * A process started without the variable (the first one of a session)
++ * reserves the default x64 window up to XNU's unslid main-thread stack band
++ * instead, and exports it as WINEPRELOADRESERVE for virtual_init().
++ *
++ * Only free space is reserved.  A host region already inside the range is
++ * left alone and named on stderr, and the image fails there as before.  The
++ * 16 KiB layout is unchanged: its WINE_RESERVE already spans the window
++ * (Wine 0222), and only a 4 KiB Native4K process takes this path. */
++#define PROTONMAC_NATIVE4K_IMAGE_WINDOW_START 0x140000000ull
++#define PROTONMAC_NATIVE4K_IMAGE_WINDOW_END   0x16be00000ull  /* USRSTACK64 - MAXSSIZ, unslid */
++#define PROTONMAC_NATIVE4K_IMAGE_AREAS        8
++
++static struct wine_preload_info native4k_preload_info[PROTONMAC_NATIVE4K_IMAGE_AREAS + 2];
++
++static void reserve_native4k_main_image(void)
++{
++    const char *range = getenv( "WINEPRELOADRESERVE" );
++    mach_vm_address_t floor = (mach_vm_address_t)(__wine_reserve + sizeof(__wine_reserve));
++    mach_vm_address_t start = PROTONMAC_NATIVE4K_IMAGE_WINDOW_START;
++    mach_vm_address_t end = PROTONMAC_NATIVE4K_IMAGE_WINDOW_END;
++    mach_vm_address_t addr;
++    unsigned int count = 1;
++    char value[48];
++
++    if (!getenv( PROTONMAC_NATIVE_LAYOUT_FLAG ) || getpagesize() != 4096) return;
++    if (range)
++    {
++        unsigned long long res_start, res_end;
++
++        /* 0-0 for a builtin exe; PE32 and other low images lie in WINE_RESERVE */
++        if (sscanf( range, "%llx-%llx", &res_start, &res_end ) != 2 || res_start >= res_end ||
++            res_end > 0x7fffffff0000ull)
++            return;
++        start = res_start & ~0xfffull;
++        end = (res_end + 0xfff) & ~0xfffull;
++        if (start < floor) start = floor;
++        if (start >= end) return;
++    }
++
++    native4k_preload_info[0] = preload_info[0];
++    for (addr = start; addr < end && count <= PROTONMAC_NATIVE4K_IMAGE_AREAS;)
++    {
++        mach_vm_address_t region = addr, hole = addr;
++        mach_vm_size_t region_size = 0;
++        natural_t depth = 0;
++        vm_region_submap_info_data_64_t info;
++        mach_msg_type_number_t info_count = VM_REGION_SUBMAP_INFO_COUNT_64;
++
++        if (mach_vm_region_recurse( mach_task_self(), &region, &region_size, &depth,
++                                    (vm_region_recurse_info_t)&info, &info_count ))
++        {
++            region = end;
++            region_size = 0;
++        }
++        if (region > end) region = end;
++        if (hole < region)
++        {
++            mach_vm_address_t alloc = hole;
++
++            /* No retry: a mapping mach_vm_region() cannot see ends the scan. */
++            if (mach_vm_map( mach_task_self(), &alloc, region - hole, 0, VM_FLAGS_FIXED,
++                             MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_NONE, VM_PROT_ALL,
++                             VM_INHERIT_COPY ))
++            {
++                fprintf( stderr, "wine: Native4K image range %llx-%llx: %llx-%llx not reservable\n",
++                         start, end, hole, region );
++                break;
++            }
++            native4k_preload_info[count].addr = (void *)hole;
++            native4k_preload_info[count].size = region - hole;
++            count++;
++        }
++        if (region >= end) break;
++        fprintf( stderr, "wine: Native4K image range %llx-%llx: host region %llx-%llx tag %u prot %x\n",
++                 start, end, region, region + region_size, info.user_tag, info.protection );
++        addr = region + region_size;
++    }
++
++    if (count == 1) return;
++    wine_main_preload_info = native4k_preload_info;
++    if (!range)
++    {
++        snprintf( value, sizeof(value), "%llx-%llx", start, end );
++        setenv( "WINEPRELOADRESERVE", value, 1 );
++    }
+ }
+ 
+ #else
+@@ -259,6 +368,9 @@
+ #endif
+ 
+     init_reserved_areas();
++#if defined(__APPLE__) && defined(__aarch64__)
++    reserve_native4k_main_image();
++#endif
+ 
+     self = get_self_exe();
+     handle = try_capability_dlopen( self, &is_capability );

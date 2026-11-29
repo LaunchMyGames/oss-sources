@@ -1,0 +1,95 @@
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -63,6 +63,8 @@
+ static void     (WINAPI *pNotifyMemoryFree)(void*,SIZE_T,ULONG,BOOL,NTSTATUS);
+ static void     (WINAPI *pNotifyMemoryProtect)(void*,SIZE_T,ULONG,BOOL,NTSTATUS);
+ static void     (WINAPI *pNotifyUnmapViewOfSection)(void*,BOOL,NTSTATUS);
++static NTSTATUS (WINAPI *pProtonMacBeginRemoteThreadTerminationV1)(HANDLE,HANDLE*);
++static NTSTATUS (WINAPI *pProtonMacCompleteRemoteThreadTerminationV1)(HANDLE,NTSTATUS);
+ static NTSTATUS (WINAPI *pProtonMacConfigureShadowAddressProviderV1)(const void*);
+ static NTSTATUS (WINAPI *pProcessInit)(void);
+ static void     (WINAPI *pProcessTerm)(HANDLE,BOOL,NTSTATUS);
+@@ -273,6 +275,8 @@
+     GET_PTR( NotifyMemoryFree );
+     GET_PTR( NotifyMemoryProtect );
+     GET_PTR( NotifyUnmapViewOfSection );
++    GET_PTR( ProtonMacBeginRemoteThreadTerminationV1 );
++    GET_PTR( ProtonMacCompleteRemoteThreadTerminationV1 );
+     GET_PTR( ProtonMacConfigureShadowAddressProviderV1 );
+     GET_PTR( ProcessInit );
+     GET_PTR( ProcessTerm );
+@@ -283,9 +287,13 @@
+ #undef GET_PTR
+ 
+     if (!metadata || !pBTCpu64IsProcessorFeaturePresent || !pProcessInit ||
++        !pProtonMacBeginRemoteThreadTerminationV1 ||
++        !pProtonMacCompleteRemoteThreadTerminationV1 ||
+         !pThreadInit || !pThreadTerm ||
+         !RtlIsEcCode( (ULONG_PTR)pBTCpu64IsProcessorFeaturePresent ) ||
+         !RtlIsEcCode( (ULONG_PTR)pProcessInit ) ||
++        !RtlIsEcCode( (ULONG_PTR)pProtonMacBeginRemoteThreadTerminationV1 ) ||
++        !RtlIsEcCode( (ULONG_PTR)pProtonMacCompleteRemoteThreadTerminationV1 ) ||
+         !RtlIsEcCode( (ULONG_PTR)pThreadInit ) ||
+         !RtlIsEcCode( (ULONG_PTR)pThreadTerm ))
+         return STATUS_INVALID_IMAGE_FORMAT;
+@@ -1147,17 +1155,53 @@
+ 
+     if (!RtlIsCurrentThread( handle ))
+     {
+-        /* Wine's callback is one-phase: destroying remote FEX state before
+-           the native termination syscall would corrupt a still-live target
+-           if that syscall failed. Preserve native errors for invalid,
+-           wrong-type, and underprivileged handles, but reject a valid remote
+-           thread without mutating either side. */
++        HANDLE stable_handle = NULL;
++        NTSTATUS complete_status;
++
++        /* Preserve native errors for invalid, wrong-type, and underprivileged
++           handles before starting a target-owning transaction. */
+         if (NtQueryObject( handle, ObjectBasicInformation, &basic, sizeof(basic), &used ) ||
+             !(basic.GrantedAccess & THREAD_TERMINATE) ||
+             NtQueryObject( handle, ObjectTypeInformation, type, sizeof(type_buffer.buffer), &used ) ||
+             !RtlEqualUnicodeString( &type->TypeName, &thread_type, FALSE ))
+             return syscall_NtTerminateThread( handle, exit_code );
+-        return STATUS_NOT_SUPPORTED;
++
++        if (!pProtonMacBeginRemoteThreadTerminationV1 ||
++            !pProtonMacCompleteRemoteThreadTerminationV1 ||
++            !enter_syscall_callback())
++            return STATUS_INVALID_DEVICE_STATE;
++
++        status = pProtonMacBeginRemoteThreadTerminationV1( handle, &stable_handle );
++        if (status == STATUS_NOT_FOUND)
++        {
++            leave_syscall_callback();
++            return syscall_NtTerminateThread( handle, exit_code );
++        }
++        if (status)
++        {
++            leave_syscall_callback();
++            return status;
++        }
++        if (!stable_handle || stable_handle == GetCurrentThread())
++        {
++            /* A successful Begin owns a duplicated handle and a suspended
++               target.  Losing that proof is process-fatal, not recoverable
++               pass-through. */
++            syscall_NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_DEVICE_STATE );
++            leave_syscall_callback();
++            return STATUS_INVALID_DEVICE_STATE;
++        }
++
++        status = syscall_NtTerminateThread( stable_handle, exit_code );
++        complete_status = pProtonMacCompleteRemoteThreadTerminationV1(
++            stable_handle, status );
++        leave_syscall_callback();
++        if (complete_status)
++        {
++            syscall_NtTerminateProcess( GetCurrentProcess(), STATUS_INVALID_DEVICE_STATE );
++            return STATUS_INVALID_DEVICE_STATE;
++        }
++        return status;
+     }
+ 
+     /* A real handle that aliases the current thread may lack terminate

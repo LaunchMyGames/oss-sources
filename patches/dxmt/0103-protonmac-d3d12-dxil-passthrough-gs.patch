@@ -1,0 +1,187 @@
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -254,7 +254,8 @@
+       bool *pCsNoBufUav = nullptr,
+       bool *pPsNoUav = nullptr,
+       bool *pVsNoTableCbv = nullptr,
+-      bool *pVsNoRootCbv = nullptr
++      bool *pVsNoRootCbv = nullptr,
++      D3D12_SHADER_BYTECODE GsBytecode = {}
+   );
+ };
+ 
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -262,6 +262,69 @@
+   return Parser.FindNextMatchingBlob(microsoft::DXBC_DXIL) != DXBC_BLOB_NOT_FOUND;
+ }
+ 
++static bool
++PatchDXILVertexMslPassthroughField(
++    std::string &msl, int src_loc, int src_comp, const char *field_name, const char *mtl_attr
++) {
++  if (src_loc == -1 || src_loc == -2)
++    return true;
++  auto sdef = msl.find("struct main0_out\n{\n");
++  if (sdef == std::string::npos)
++    return false;
++  auto send = msl.find("};", sdef);
++  if (send == std::string::npos)
++    return false;
++
++  std::string rhs;
++  if (src_loc == -3) {
++    rhs = std::to_string(static_cast<uint32_t>(src_comp)) + "u";
++  } else {
++    const std::string tag = "[[user(locn" + std::to_string(src_loc) + ")]]";
++    auto attr = msl.find(tag, sdef);
++    if (attr == std::string::npos || attr > send)
++      return false;
++    auto line_start = msl.rfind('\n', attr);
++    if (line_start == std::string::npos || line_start < sdef)
++      return false;
++    std::string decl = msl.substr(line_start + 1, attr - (line_start + 1));
++    while (!decl.empty() && (decl.front() == ' ' || decl.front() == '\t'))
++      decl.erase(0, 1);
++    while (!decl.empty() && (decl.back() == ' ' || decl.back() == '\t'))
++      decl.pop_back();
++    auto sp = decl.rfind(' ');
++    if (sp == std::string::npos)
++      return false;
++    std::string type = decl.substr(0, sp);
++    std::string name = decl.substr(sp + 1);
++    while (!type.empty() && (type.back() == ' ' || type.back() == '\t'))
++      type.pop_back();
++    static const char swz[4] = {'x', 'y', 'z', 'w'};
++    const bool is_vec = !type.empty() && (type.back() == '2' || type.back() == '3' || type.back() == '4');
++    std::string expr = "out." + name;
++    if (is_vec) {
++      expr.push_back('.');
++      expr.push_back(swz[src_comp & 3]);
++    }
++    if (type.rfind("uint", 0) == 0)
++      rhs = expr;
++    else
++      rhs = "uint(" + expr + ")";
++  }
++
++  const std::string member = std::string("    uint ") + field_name + " " + mtl_attr + ";\n";
++  msl.insert(send, member);
++  const std::string assign = std::string("    out.") + field_name + " = " + rhs + ";\n";
++  const std::string ret_pat = "    return out;\n";
++  size_t pos = send + member.size();
++  bool patched_ret = false;
++  while ((pos = msl.find(ret_pat, pos)) != std::string::npos) {
++    msl.insert(pos, assign);
++    pos += assign.size() + ret_pat.size();
++    patched_ret = true;
++  }
++  return patched_ret;
++}
++
+ HRESULT
+ MTLD3D12PipelineState::CompileDXIL(
+     WMT::Device Device, D3D12_SHADER_BYTECODE Bytecode, ID3D12RootSignature *pRootSignature,
+@@ -273,7 +336,8 @@
+     bool *pVsNoVb, bool *pVsNoCbv, bool *pVsNoUav,
+     bool *pCsNoTexUav, bool *pCsNoBufUav,
+     bool *pPsNoUav,
+-    bool *pVsNoTableCbv, bool *pVsNoRootCbv
++    bool *pVsNoTableCbv, bool *pVsNoRootCbv,
++    D3D12_SHADER_BYTECODE GsBytecode
+ ) {
+   DXIL2MSL_ARGS args{};
+   args.dxbc = Bytecode.pShaderBytecode;
+@@ -356,11 +420,58 @@
+       *pVsNoTableCbv = hdr.find("\n// dxmt:vs-no-table-cbv\n") != std::string_view::npos;
+     if (pVsNoRootCbv)
+       *pVsNoRootCbv = hdr.find("\n// dxmt:vs-no-root-cbv\n") != std::string_view::npos;
++  }
++
++  std::string patched_vs_msl;
++  if (GsBytecode.pShaderBytecode) {
++    if (result->output_kind != DXIL2MSL_OUTPUT_MSL_SOURCE || !result->msl) {
++      ERR("CreatePipelineState: DXIL passthrough GS requires MSL vertex source");
++      DXILFree(result.get());
++      return E_NOTIMPL;
++    }
++    DXIL2MSL_ARGS gs_args{};
++    gs_args.dxbc = GsBytecode.pShaderBytecode;
++    gs_args.dxbc_size = GsBytecode.BytecodeLength;
++    gs_args.root_signature = args.root_signature;
++    gs_args.root_signature_size = args.root_signature_size;
++    gs_args.prev_linkage = result->linkage;
++    gs_args.num_prev_linkage = result->num_linkage;
++    auto gs_result = std::make_unique<DXIL2MSL_RESULT>();
++    int gs_status = DXILCompile(&gs_args, gs_result.get());
++    if (gs_status || !gs_result->msl) {
++      ERR("CreatePipelineState: GS not supported with DXIL shaders (", gs_result->error, ")");
++      DXILFree(gs_result.get());
++      DXILFree(result.get());
++      return E_NOTIMPL;
++    }
++    int rt_loc = -1, rt_comp = 0, vp_loc = -1, vp_comp = 0;
++    if (sscanf(gs_result->msl, "// dxmt:gs-passthrough rt_loc=%d rt_comp=%d vp_loc=%d vp_comp=%d",
++               &rt_loc, &rt_comp, &vp_loc, &vp_comp) != 4) {
++      ERR("CreatePipelineState: unexpected DXIL GS passthrough descriptor");
++      DXILFree(gs_result.get());
++      DXILFree(result.get());
++      return E_NOTIMPL;
++    }
++    patched_vs_msl.assign(result->msl, result->msl_size);
++    if (!PatchDXILVertexMslPassthroughField(patched_vs_msl, rt_loc, rt_comp, "dxmt_gs_rt_index",
++                                            "[[render_target_array_index]]") ||
++        !PatchDXILVertexMslPassthroughField(patched_vs_msl, vp_loc, vp_comp, "dxmt_gs_vp_index",
++                                            "[[viewport_array_index]]")) {
++      ERR("CreatePipelineState: failed to fold DXIL passthrough GS outputs into vertex shader");
++      DXILFree(gs_result.get());
++      DXILFree(result.get());
++      return E_FAIL;
++    }
++    result->num_linkage = gs_result->num_linkage;
++    memcpy(result->linkage, gs_result->linkage, sizeof(result->linkage));
++    DXILFree(gs_result.get());
+   }
+ 
+   WMT::Reference<WMT::Error> err;
+   WMT::Reference<WMT::Library> library;
+-  if (result->output_kind == DXIL2MSL_OUTPUT_METALLIB)
++  if (!patched_vs_msl.empty())
++    library = Device.newLibraryWithSource(std::string_view(patched_vs_msl), err);
++  else if (result->output_kind == DXIL2MSL_OUTPUT_METALLIB)
+     library = Device.newLibrary(result->msl, result->msl_size, err);
+   else
+     library = Device.newLibraryWithSource(std::string_view(result->msl, result->msl_size), err);
+@@ -1265,7 +1376,8 @@
+ 
+     auto vs_meta = std::make_unique<DXIL2MSL_RESULT>();
+     DXIL2MSL_VARYINGS linked_varyings{};
+-    const bool linked_vs_ps = pDesc->PS.pShaderBytecode && pDesc->PS.BytecodeLength;
++    const bool has_gs = pDesc->GS.pShaderBytecode && pDesc->GS.BytecodeLength;
++    const bool linked_vs_ps = !has_gs && pDesc->PS.pShaderBytecode && pDesc->PS.BytecodeLength;
+     bool vs_no_tex = false;
+     bool vs_no_buf = false;
+     bool vs_no_vb = false;
+@@ -1277,7 +1389,8 @@
+                                 DXILBindings[0], elements.data(), elements.size(), false, 0,
+                                 nullptr, linked_vs_ps ? &linked_varyings : nullptr,
+                                 &vs_no_tex, &vs_no_buf, &vs_no_vb, &vs_no_cbv, &vs_no_uav,
+-                                nullptr, nullptr, nullptr, &vs_no_table_cbv, &vs_no_root_cbv)))
++                                nullptr, nullptr, nullptr, &vs_no_table_cbv, &vs_no_root_cbv,
++                                has_gs ? pDesc->GS : D3D12_SHADER_BYTECODE{})))
+       return hr;
+ 
+     WMTRenderPipelineInfo info;
+@@ -1899,7 +2012,9 @@
+     uint32_t gs_passthrough_encoded = ~0u;
+     if (pDesc->GS.pShaderBytecode) {
+       if (IsDXILBytecode(pDesc->VS) || IsDXILBytecode(pDesc->GS)) {
+-        ERR("CreatePipelineState: GS not supported with DXIL shaders");
++        if (IsDXILBytecode(pDesc->VS) && IsDXILBytecode(pDesc->GS))
++          return InitializeDXIL(pDesc);
++        ERR("CreatePipelineState: mixed DXBC/DXIL GS not supported");
+         return E_NOTIMPL;
+       }
+       SM50Shader probe_gs;

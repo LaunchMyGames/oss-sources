@@ -1,0 +1,51 @@
+diff --git a/dlls/wow64win/user.c b/dlls/wow64win/user.c
+--- a/dlls/wow64win/user.c
++++ b/dlls/wow64win/user.c
+@@ -3984,6 +3984,37 @@
+ 
+     switch (msg)
+     {
++    case WM_SETTEXT:
++        {
++            const WCHAR *text;
++            if (!copy_defproc_string( guest, ansi, &text )) goto invalid;
++            return NtUserMessageCall( hwnd, msg, wparam, (LPARAM)text, NULL, NtUserDefWindowProc, ansi );
++        }
++
++    case WM_GETTEXT:
++        {
++            ULONG unit = ansi ? 1 : sizeof(WCHAR), bytes, written;
++            void *text;
++
++            if (!wparam || !guest)
++                return NtUserMessageCall( hwnd, msg, wparam, guest, NULL, NtUserDefWindowProc, ansi );
++            if (wparam > UINT32_MAX / unit) goto invalid;
++            bytes = wparam * unit;
++            if (!check_defproc_output( guest, bytes, &written )) goto invalid;
++            if (!(text = Wow64AllocateTemp( bytes )))
++            {
++                set_last_error32( ERROR_NOT_ENOUGH_MEMORY );
++                return 0;
++            }
++            memset( text, 0, bytes );
++            ret = NtUserMessageCall( hwnd, msg, wparam, (LPARAM)text, NULL, NtUserDefWindowProc, ansi );
++            if (ret < 0 || (ULONG_PTR)ret >= wparam) goto invalid;
++            written = (ret + 1) * unit;
++            if (!check_defproc_output( guest, written, text ) ||
++                !copy_defproc_output( guest, written, text )) goto invalid;
++            return ret;
++        }
++
+     case WM_CREATE:
+     case WM_NCCREATE:
+         if (!guest) return NtUserMessageCall( hwnd, msg, wparam, 0, NULL, NtUserDefWindowProc, ansi );
+@@ -4059,7 +4090,8 @@
+ 
+     if (type == NtUserDefWindowProc &&
+         (msg == WM_CREATE || msg == WM_NCCREATE || msg == WM_NCCALCSIZE ||
+-         msg == WM_WINDOWPOSCHANGING || msg == WM_WINDOWPOSCHANGED))
++         msg == WM_WINDOWPOSCHANGING || msg == WM_WINDOWPOSCHANGED ||
++         msg == WM_SETTEXT || msg == WM_GETTEXT))
+         return defproc_message_32to64( hwnd, msg, wparam, lparam, ansi );
+ 
+     switch (msg)

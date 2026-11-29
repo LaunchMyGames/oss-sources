@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] d3d12: match narrow float shader outputs to individual color attachments
+
+Metal checks the component count even when an attachment has no writes.
+Keep integer outputs at their declared width and preserve per-target blend and write state.
+
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -567,6 +567,37 @@
+              (color.Mask == 3 || color.Mask == 7))
+     options |= WMTDXILPipelinePadRGBAOutput0;
+   return options;
++}
++
++static uint32_t
++PixelAttachmentWidthOptions(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, bool dual_source) {
++  // The legacy one-target option remains exactly as selected above.
++  if (dual_source || desc->NumRenderTargets < 2 || desc->BlendState.AlphaToCoverageEnable ||
++      !desc->PS.pShaderBytecode || !desc->PS.BytecodeLength)
++    return 0;
++  microsoft::CSignatureParser signature;
++  if (FAILED(microsoft::DXBCGetOutputSignature(desc->PS.pShaderBytecode, &signature)))
++    return 0;
++  const microsoft::D3D11_SIGNATURE_PARAMETER *outputs;
++  const UINT count = signature.GetParameters(&outputs);
++  uint32_t mask = 0;
++  for (UINT i = 0; i < count; ++i) {
++    const auto &color = outputs[i];
++    const UINT location = color.Register;
++    if (!color.SemanticName || strcasecmp(color.SemanticName, "SV_Target") || color.SemanticIndex != location ||
++        location >= desc->NumRenderTargets || location >= 8 ||
++        static_cast<unsigned>(color.ComponentType) != D3D_REGISTER_COMPONENT_FLOAT32 ||
++        (color.Mask != 3 && color.Mask != 7))
++      continue;
++    const auto &target = desc->BlendState.RenderTarget[desc->BlendState.IndependentBlendEnable ? location : 0];
++    // Metal validates the output type even when the attachment's write mask is zero.
++    const bool uses_blending = target.BlendEnable && target.RenderTargetWriteMask != 0;
++    if (!uses_blending && !target.LogicOpEnable &&
++        (desc->RTVFormats[location] == DXGI_FORMAT_R8G8B8A8_UNORM ||
++         desc->RTVFormats[location] == DXGI_FORMAT_R16G16B16A16_FLOAT))
++      mask |= 1u << location;
++  }
++  return mask << 8;
+ }
+ 
+ /* Logs how many GS and tessellation pipelines were created (at 1, 2, 4, 8, ...), for game triage. */
+@@ -893,7 +924,8 @@
+       bool disable_depth_output =
+           info.depth_pixel_format == WMTPixelFormatInvalid && PixelShaderWritesDepth(pDesc->PS);
+       if (FAILED(hr = CompileDXIL(metal, pDesc->PS, pDesc->pRootSignature, vs_meta->linkage, vs_meta->num_linkage,
+-                                  nullptr, ps_func, DXILBindings[1], nullptr, 0, disable_depth_output, PixelOutputOptions(pDesc, dual_source_blending))))
++                                  nullptr, ps_func, DXILBindings[1], nullptr, 0, disable_depth_output,
++                                  PixelOutputOptions(pDesc, dual_source_blending) | PixelAttachmentWidthOptions(pDesc, dual_source_blending))))
+         return hr;
+     }
+ 
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2363,6 +2363,8 @@
+   WMTDXILPipelineDualSourceBlending = 1u,
+   WMTDXILPipelinePadRGBAOutput0 = 2u,
+   WMTDXILPipelineFixedSingleSampleFragCoord = 8u,
++  /* Bits 8..15 select declared float2/3 MRT locations needing RGBA padding. */
++  WMTDXILPipelinePadRGBAOutputMask = 0xffu << 8,
+ };
+ WINEMETAL_API int DXILCompileWithOptions(const struct DXIL2MSL_ARGS *args, uint32_t pipeline_options,
+                                          struct DXIL2MSL_RESULT *result);
+diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1576,8 +1576,12 @@
+ DXILCompileWithOptions(const struct DXIL2MSL_ARGS *args, uint32_t options, struct DXIL2MSL_RESULT *result) {
+   if (!options)
+     return DXILCompile(args, result);
+-  const uint32_t output_mask = WMTDXILPipelineDualSourceBlending | WMTDXILPipelinePadRGBAOutput0;
+-  if ((options & ~(output_mask | WMTDXILPipelineFixedSingleSampleFragCoord)) || (options & output_mask) == output_mask)
++  const uint32_t padding_options = WMTDXILPipelinePadRGBAOutput0 | WMTDXILPipelinePadRGBAOutputMask;
++  const uint32_t known = WMTDXILPipelineDualSourceBlending | padding_options |
++                         WMTDXILPipelineFixedSingleSampleFragCoord;
++  if ((options & ~known) ||
++      ((options & WMTDXILPipelineDualSourceBlending) && (options & padding_options)) ||
++      ((options & WMTDXILPipelinePadRGBAOutput0) && (options & WMTDXILPipelinePadRGBAOutputMask)))
+     return -1;
+   struct unixcall_dxil_compile probe = {NULL, NULL, WMT_DXIL_OPTIONS_REQUEST};
+   if (UNIX_CALL(146, &probe) || probe.ret != WMT_DXIL_OPTIONS_SUPPORTED)

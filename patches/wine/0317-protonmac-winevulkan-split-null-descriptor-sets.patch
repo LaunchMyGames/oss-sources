@@ -1,0 +1,546 @@
+From: ProtonMac <protonmac@local>
+Subject: [PATCH] winevulkan: Split vkCmdBindDescriptorSets around VK_NULL_HANDLE entries for MoltenVK
+
+MoltenVK 1.4.2's bindDescriptorSets() dereferences pDescriptorSets[i]
+without checking for VK_NULL_HANDLE, crashing with SIGSEGV (+0x3c) when
+Source 2 (CS2) or Vulkan 1.4 / maintenance6 callers pass VK_NULL_HANDLE
+for unused descriptor set slots.
+
+Track per-VkDescriptorSetLayout dynamic descriptor counts and per-
+VkPipelineLayout set dynamic counts so wine_vkCmdBindDescriptorSets /
+2 / 2KHR fast-path directly when all handles are non-NULL, and otherwise
+split into maximal contiguous non-NULL runs with exact pDynamicOffsets
+slices (VK_NULL_HANDLE consumes zero dynamic offsets per Vulkan spec).
+---
+diff --git a/dlls/winevulkan/vulkan.c b/dlls/winevulkan/vulkan.c
+index 81803d1af..a1b589fae 100644
+--- a/dlls/winevulkan/vulkan.c
++++ b/dlls/winevulkan/vulkan.c
+@@ -22,6 +22,7 @@
+ #endif
+ 
+ #include "config.h"
++#include <pthread.h>
+ #include <time.h>
+ 
+ #include "vulkan_private.h"
+@@ -886,6 +887,372 @@ VkResult wine_vkWaitForPresent2KHR(VkDevice client_device, VkSwapchainKHR client
+     }
+ }
+ 
++/* ProtonMac: MoltenVK 1.4.2's bindDescriptorSets() dereferences descSets[i]
++ * without checking for VK_NULL_HANDLE (SIGSEGV at offset +0x3c on NULL).
++ * Source 2 (CS2) and Vulkan 1.4 / maintenance6 callers legitimately pass
++ * VK_NULL_HANDLE entries inside pDescriptorSets[].  Track per-layout dynamic
++ * descriptor counts so we can split calls containing VK_NULL_HANDLE into
++ * maximal contiguous non-NULL runs with exact pDynamicOffsets slices. */
++struct pm_dsl_entry
++{
++    VkDescriptorSetLayout layout;
++    uint32_t dyn_count;
++};
++
++struct pm_pl_entry
++{
++    VkPipelineLayout layout;
++    uint32_t set_count;
++    uint32_t *set_dyn_counts;
++};
++
++static pthread_mutex_t pm_layout_mutex = PTHREAD_MUTEX_INITIALIZER;
++static struct pm_dsl_entry *pm_dsl_entries;
++static size_t pm_dsl_count, pm_dsl_cap;
++static struct pm_pl_entry *pm_pl_entries;
++static size_t pm_pl_count, pm_pl_cap;
++
++static uint32_t pm_lookup_dsl_dyn_locked(VkDescriptorSetLayout layout)
++{
++    size_t i;
++    if (!layout) return 0;
++    for (i = 0; i < pm_dsl_count; i++)
++        if (pm_dsl_entries[i].layout == layout)
++            return pm_dsl_entries[i].dyn_count;
++    return 0;
++}
++
++static void pm_register_dsl(VkDescriptorSetLayout layout, const VkDescriptorSetLayoutCreateInfo *info)
++{
++    uint32_t dyn_count = 0, i;
++    if (!layout || !info) return;
++    for (i = 0; i < info->bindingCount; i++)
++    {
++        VkDescriptorType t = info->pBindings[i].descriptorType;
++        if (t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
++            t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
++            dyn_count += info->pBindings[i].descriptorCount;
++    }
++    pthread_mutex_lock(&pm_layout_mutex);
++    for (i = 0; i < pm_dsl_count; i++)
++    {
++        if (pm_dsl_entries[i].layout == layout)
++        {
++            pm_dsl_entries[i].dyn_count = dyn_count;
++            pthread_mutex_unlock(&pm_layout_mutex);
++            return;
++        }
++    }
++    if (pm_dsl_count == pm_dsl_cap)
++    {
++        size_t new_cap = pm_dsl_cap ? pm_dsl_cap * 2 : 256;
++        struct pm_dsl_entry *n = realloc(pm_dsl_entries, new_cap * sizeof(*n));
++        if (!n) { pthread_mutex_unlock(&pm_layout_mutex); return; }
++        pm_dsl_entries = n;
++        pm_dsl_cap = new_cap;
++    }
++    pm_dsl_entries[pm_dsl_count].layout = layout;
++    pm_dsl_entries[pm_dsl_count].dyn_count = dyn_count;
++    pm_dsl_count++;
++    pthread_mutex_unlock(&pm_layout_mutex);
++}
++
++static void pm_unregister_dsl(VkDescriptorSetLayout layout)
++{
++    size_t i;
++    if (!layout) return;
++    pthread_mutex_lock(&pm_layout_mutex);
++    for (i = 0; i < pm_dsl_count; i++)
++    {
++        if (pm_dsl_entries[i].layout == layout)
++        {
++            pm_dsl_entries[i] = pm_dsl_entries[--pm_dsl_count];
++            break;
++        }
++    }
++    pthread_mutex_unlock(&pm_layout_mutex);
++}
++
++static void pm_register_pl(VkPipelineLayout layout, const VkPipelineLayoutCreateInfo *info)
++{
++    uint32_t *counts = NULL, i;
++    if (!layout || !info) return;
++    if (info->setLayoutCount)
++    {
++        counts = calloc(info->setLayoutCount, sizeof(*counts));
++        if (!counts) return;
++    }
++    pthread_mutex_lock(&pm_layout_mutex);
++    for (i = 0; i < info->setLayoutCount; i++)
++        counts[i] = pm_lookup_dsl_dyn_locked(info->pSetLayouts[i]);
++    for (i = 0; i < pm_pl_count; i++)
++    {
++        if (pm_pl_entries[i].layout == layout)
++        {
++            free(pm_pl_entries[i].set_dyn_counts);
++            pm_pl_entries[i].set_count = info->setLayoutCount;
++            pm_pl_entries[i].set_dyn_counts = counts;
++            pthread_mutex_unlock(&pm_layout_mutex);
++            return;
++        }
++    }
++    if (pm_pl_count == pm_pl_cap)
++    {
++        size_t new_cap = pm_pl_cap ? pm_pl_cap * 2 : 128;
++        struct pm_pl_entry *n = realloc(pm_pl_entries, new_cap * sizeof(*n));
++        if (!n) { free(counts); pthread_mutex_unlock(&pm_layout_mutex); return; }
++        pm_pl_entries = n;
++        pm_pl_cap = new_cap;
++    }
++    pm_pl_entries[pm_pl_count].layout = layout;
++    pm_pl_entries[pm_pl_count].set_count = info->setLayoutCount;
++    pm_pl_entries[pm_pl_count].set_dyn_counts = counts;
++    pm_pl_count++;
++    pthread_mutex_unlock(&pm_layout_mutex);
++}
++
++static void pm_unregister_pl(VkPipelineLayout layout)
++{
++    size_t i;
++    if (!layout) return;
++    pthread_mutex_lock(&pm_layout_mutex);
++    for (i = 0; i < pm_pl_count; i++)
++    {
++        if (pm_pl_entries[i].layout == layout)
++        {
++            free(pm_pl_entries[i].set_dyn_counts);
++            pm_pl_entries[i] = pm_pl_entries[--pm_pl_count];
++            break;
++        }
++    }
++    pthread_mutex_unlock(&pm_layout_mutex);
++}
++
++static uint32_t pm_copy_pl_dyn_counts(VkPipelineLayout layout, uint32_t first_set,
++                                      uint32_t set_count, uint32_t *out, uint32_t max_out)
++{
++    size_t i;
++    uint32_t k, copied = 0;
++    pthread_mutex_lock(&pm_layout_mutex);
++    for (i = 0; i < pm_pl_count; i++)
++    {
++        if (pm_pl_entries[i].layout == layout)
++        {
++            for (k = 0; k < set_count && k < max_out; k++)
++            {
++                uint32_t idx = first_set + k;
++                out[k] = idx < pm_pl_entries[i].set_count ? pm_pl_entries[i].set_dyn_counts[idx] : 0;
++            }
++            copied = set_count < max_out ? set_count : max_out;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&pm_layout_mutex);
++    return copied;
++}
++
++VkResult wine_vkCreateDescriptorSetLayout(VkDevice client_device,
++                                          const VkDescriptorSetLayoutCreateInfo *info,
++                                          const VkAllocationCallbacks *allocator,
++                                          VkDescriptorSetLayout *set_layout)
++{
++    struct vulkan_device *device = vulkan_device_from_handle(client_device);
++    VkResult res = device->p_vkCreateDescriptorSetLayout(device->host.device, info, NULL, set_layout);
++    if (res == VK_SUCCESS && set_layout)
++        pm_register_dsl(*set_layout, info);
++    return res;
++}
++
++void wine_vkDestroyDescriptorSetLayout(VkDevice client_device,
++                                       VkDescriptorSetLayout set_layout,
++                                       const VkAllocationCallbacks *allocator)
++{
++    struct vulkan_device *device = vulkan_device_from_handle(client_device);
++    pm_unregister_dsl(set_layout);
++    device->p_vkDestroyDescriptorSetLayout(device->host.device, set_layout, NULL);
++}
++
++VkResult wine_vkCreatePipelineLayout(VkDevice client_device,
++                                     const VkPipelineLayoutCreateInfo *info,
++                                     const VkAllocationCallbacks *allocator,
++                                     VkPipelineLayout *pipeline_layout)
++{
++    struct vulkan_device *device = vulkan_device_from_handle(client_device);
++    VkResult res = device->p_vkCreatePipelineLayout(device->host.device, info, NULL, pipeline_layout);
++    if (res == VK_SUCCESS && pipeline_layout)
++        pm_register_pl(*pipeline_layout, info);
++    return res;
++}
++
++void wine_vkDestroyPipelineLayout(VkDevice client_device,
++                                  VkPipelineLayout pipeline_layout,
++                                  const VkAllocationCallbacks *allocator)
++{
++    struct vulkan_device *device = vulkan_device_from_handle(client_device);
++    pm_unregister_pl(pipeline_layout);
++    device->p_vkDestroyPipelineLayout(device->host.device, pipeline_layout, NULL);
++}
++
++void wine_vkCmdBindDescriptorSets(VkCommandBuffer client_cmd,
++                                  VkPipelineBindPoint bind_point,
++                                  VkPipelineLayout layout,
++                                  uint32_t first_set,
++                                  uint32_t set_count,
++                                  const VkDescriptorSet *sets,
++                                  uint32_t dyn_count,
++                                  const uint32_t *dyn_offsets)
++{
++    struct vulkan_command_buffer *cmd = vulkan_command_buffer_from_handle(client_cmd);
++    struct vulkan_device *device = cmd->device;
++    uint32_t i, dyn_counts_buf[64], dyn_pos = 0;
++    BOOL has_null = FALSE, have_counts = FALSE;
++    static int logged = 0;
++
++    if (sets)
++    {
++        for (i = 0; i < set_count; i++)
++        {
++            if (sets[i] == VK_NULL_HANDLE)
++            {
++                has_null = TRUE;
++                break;
++            }
++        }
++    }
++
++    if (!has_null)
++    {
++        device->p_vkCmdBindDescriptorSets(cmd->host.command_buffer, bind_point, layout,
++                                          first_set, set_count, sets, dyn_count, dyn_offsets);
++        return;
++    }
++
++    if (dyn_count && set_count <= ARRAY_SIZE(dyn_counts_buf))
++        have_counts = (pm_copy_pl_dyn_counts(layout, first_set, set_count, dyn_counts_buf, ARRAY_SIZE(dyn_counts_buf)) == set_count);
++
++    if (logged < 5)
++    {
++        logged++;
++        WARN("ProtonMac: splitting vkCmdBindDescriptorSets with VK_NULL_HANDLE (firstSet=%u count=%u dynCount=%u haveCounts=%d)\n",
++             first_set, set_count, dyn_count, have_counts);
++    }
++
++    i = 0;
++    while (i < set_count)
++    {
++        uint32_t run_start, run_len, run_dyn = 0, k;
++        if (sets[i] == VK_NULL_HANDLE)
++        {
++            i++;
++            continue;
++        }
++        run_start = i;
++        while (i < set_count && sets[i] != VK_NULL_HANDLE)
++            i++;
++        run_len = i - run_start;
++        if (dyn_count)
++        {
++            if (have_counts)
++            {
++                for (k = run_start; k < run_start + run_len; k++)
++                    run_dyn += dyn_counts_buf[k];
++                if (dyn_pos + run_dyn > dyn_count)
++                    run_dyn = dyn_pos < dyn_count ? dyn_count - dyn_pos : 0;
++            }
++            else if (dyn_pos == 0)
++            {
++                run_dyn = dyn_count;
++            }
++        }
++        device->p_vkCmdBindDescriptorSets(cmd->host.command_buffer, bind_point, layout,
++                                          first_set + run_start, run_len, sets + run_start,
++                                          run_dyn, run_dyn ? dyn_offsets + dyn_pos : NULL);
++        dyn_pos += run_dyn;
++    }
++}
++
++static void pm_cmd_bind_descriptor_sets2_common(VkCommandBuffer client_cmd,
++                                                const VkBindDescriptorSetsInfo *info,
++                                                void (*host_fn)(VkCommandBuffer, const VkBindDescriptorSetsInfo *))
++{
++    struct vulkan_command_buffer *cmd = vulkan_command_buffer_from_handle(client_cmd);
++    uint32_t i, dyn_counts_buf[64], dyn_pos = 0;
++    BOOL has_null = FALSE, have_counts = FALSE;
++
++    if (info && info->pDescriptorSets)
++    {
++        for (i = 0; i < info->descriptorSetCount; i++)
++        {
++            if (info->pDescriptorSets[i] == VK_NULL_HANDLE)
++            {
++                has_null = TRUE;
++                break;
++            }
++        }
++    }
++
++    if (!has_null)
++    {
++        host_fn(cmd->host.command_buffer, info);
++        return;
++    }
++
++    if (info->dynamicOffsetCount && info->descriptorSetCount <= ARRAY_SIZE(dyn_counts_buf))
++        have_counts = (pm_copy_pl_dyn_counts(info->layout, info->firstSet, info->descriptorSetCount,
++                                             dyn_counts_buf, ARRAY_SIZE(dyn_counts_buf)) == info->descriptorSetCount);
++
++    i = 0;
++    while (i < info->descriptorSetCount)
++    {
++        VkBindDescriptorSetsInfo sub = *info;
++        uint32_t run_start, run_len, run_dyn = 0, k;
++        if (info->pDescriptorSets[i] == VK_NULL_HANDLE)
++        {
++            i++;
++            continue;
++        }
++        run_start = i;
++        while (i < info->descriptorSetCount && info->pDescriptorSets[i] != VK_NULL_HANDLE)
++            i++;
++        run_len = i - run_start;
++        if (info->dynamicOffsetCount)
++        {
++            if (have_counts)
++            {
++                for (k = run_start; k < run_start + run_len; k++)
++                    run_dyn += dyn_counts_buf[k];
++                if (dyn_pos + run_dyn > info->dynamicOffsetCount)
++                    run_dyn = dyn_pos < info->dynamicOffsetCount ? info->dynamicOffsetCount - dyn_pos : 0;
++            }
++            else if (dyn_pos == 0)
++            {
++                run_dyn = info->dynamicOffsetCount;
++            }
++        }
++        sub.firstSet = info->firstSet + run_start;
++        sub.descriptorSetCount = run_len;
++        sub.pDescriptorSets = info->pDescriptorSets + run_start;
++        sub.dynamicOffsetCount = run_dyn;
++        sub.pDynamicOffsets = run_dyn ? info->pDynamicOffsets + dyn_pos : NULL;
++        host_fn(cmd->host.command_buffer, &sub);
++        dyn_pos += run_dyn;
++    }
++}
++
++void wine_vkCmdBindDescriptorSets2(VkCommandBuffer client_cmd,
++                                   const VkBindDescriptorSetsInfo *info)
++{
++    struct vulkan_command_buffer *cmd = vulkan_command_buffer_from_handle(client_cmd);
++    pm_cmd_bind_descriptor_sets2_common(client_cmd, info, cmd->device->p_vkCmdBindDescriptorSets2);
++}
++
++void wine_vkCmdBindDescriptorSets2KHR(VkCommandBuffer client_cmd,
++                                      const VkBindDescriptorSetsInfo *info)
++{
++    struct vulkan_command_buffer *cmd = vulkan_command_buffer_from_handle(client_cmd);
++    pm_cmd_bind_descriptor_sets2_common(client_cmd, info, cmd->device->p_vkCmdBindDescriptorSets2KHR);
++}
++
+ void wine_vkGetPhysicalDeviceExternalSemaphoreProperties(VkPhysicalDevice client_physical_device,
+                                                          const VkPhysicalDeviceExternalSemaphoreInfo *info,
+                                                          VkExternalSemaphoreProperties *properties)
+diff --git a/dlls/winevulkan/vulkan_thunks.c b/dlls/winevulkan/vulkan_thunks.c
+index 3d70a0074..99ce4fda3 100644
+--- a/dlls/winevulkan/vulkan_thunks.c
++++ b/dlls/winevulkan/vulkan_thunks.c
+@@ -51561,7 +51561,7 @@ static void thunk64_vkCmdBindDescriptorSets(void *args)
+ {
+     struct vkCmdBindDescriptorSets_params *params = args;
+ 
+-    vulkan_command_buffer_from_handle(params->commandBuffer)->device->p_vkCmdBindDescriptorSets(vulkan_command_buffer_from_handle(params->commandBuffer)->host.command_buffer, params->pipelineBindPoint, params->layout, params->firstSet, params->descriptorSetCount, params->pDescriptorSets, params->dynamicOffsetCount, params->pDynamicOffsets);
++    wine_vkCmdBindDescriptorSets(params->commandBuffer, params->pipelineBindPoint, params->layout, params->firstSet, params->descriptorSetCount, params->pDescriptorSets, params->dynamicOffsetCount, params->pDynamicOffsets);
+ }
+ #endif /* _WIN64 */
+ 
+@@ -51579,7 +51579,7 @@ static void thunk32_vkCmdBindDescriptorSets(void *args)
+         PTR32 pDynamicOffsets;
+     } *params = args;
+ 
+-    vulkan_command_buffer_from_handle((VkCommandBuffer)UlongToPtr(params->commandBuffer))->device->p_vkCmdBindDescriptorSets(vulkan_command_buffer_from_handle((VkCommandBuffer)UlongToPtr(params->commandBuffer))->host.command_buffer, params->pipelineBindPoint, params->layout, params->firstSet, params->descriptorSetCount, (const VkDescriptorSet *)UlongToPtr(params->pDescriptorSets), params->dynamicOffsetCount, (const uint32_t *)UlongToPtr(params->pDynamicOffsets));
++    wine_vkCmdBindDescriptorSets((VkCommandBuffer)UlongToPtr(params->commandBuffer), params->pipelineBindPoint, params->layout, params->firstSet, params->descriptorSetCount, (const VkDescriptorSet *)UlongToPtr(params->pDescriptorSets), params->dynamicOffsetCount, (const uint32_t *)UlongToPtr(params->pDynamicOffsets));
+ }
+ 
+ #ifdef _WIN64
+@@ -51587,7 +51587,7 @@ static void thunk64_vkCmdBindDescriptorSets2(void *args)
+ {
+     struct vkCmdBindDescriptorSets2_params *params = args;
+ 
+-    vulkan_command_buffer_from_handle(params->commandBuffer)->device->p_vkCmdBindDescriptorSets2(vulkan_command_buffer_from_handle(params->commandBuffer)->host.command_buffer, params->pBindDescriptorSetsInfo);
++    wine_vkCmdBindDescriptorSets2(params->commandBuffer, params->pBindDescriptorSetsInfo);
+ }
+ #endif /* _WIN64 */
+ 
+@@ -51604,7 +51604,7 @@ static void thunk32_vkCmdBindDescriptorSets2(void *args)
+ 
+     init_conversion_context(ctx);
+     convert_VkBindDescriptorSetsInfo_win32_to_host(ctx, (const VkBindDescriptorSetsInfo32 *)UlongToPtr(params->pBindDescriptorSetsInfo), &pBindDescriptorSetsInfo_host);
+-    vulkan_command_buffer_from_handle((VkCommandBuffer)UlongToPtr(params->commandBuffer))->device->p_vkCmdBindDescriptorSets2(vulkan_command_buffer_from_handle((VkCommandBuffer)UlongToPtr(params->commandBuffer))->host.command_buffer, &pBindDescriptorSetsInfo_host);
++    wine_vkCmdBindDescriptorSets2((VkCommandBuffer)UlongToPtr(params->commandBuffer), &pBindDescriptorSetsInfo_host);
+     free_conversion_context(ctx);
+ }
+ 
+@@ -51613,7 +51613,7 @@ static void thunk64_vkCmdBindDescriptorSets2KHR(void *args)
+ {
+     struct vkCmdBindDescriptorSets2KHR_params *params = args;
+ 
+-    vulkan_command_buffer_from_handle(params->commandBuffer)->device->p_vkCmdBindDescriptorSets2KHR(vulkan_command_buffer_from_handle(params->commandBuffer)->host.command_buffer, params->pBindDescriptorSetsInfo);
++    wine_vkCmdBindDescriptorSets2KHR(params->commandBuffer, params->pBindDescriptorSetsInfo);
+ }
+ #endif /* _WIN64 */
+ 
+@@ -51630,7 +51630,7 @@ static void thunk32_vkCmdBindDescriptorSets2KHR(void *args)
+ 
+     init_conversion_context(ctx);
+     convert_VkBindDescriptorSetsInfo_win32_to_host(ctx, (const VkBindDescriptorSetsInfo32 *)UlongToPtr(params->pBindDescriptorSetsInfo), &pBindDescriptorSetsInfo_host);
+-    vulkan_command_buffer_from_handle((VkCommandBuffer)UlongToPtr(params->commandBuffer))->device->p_vkCmdBindDescriptorSets2KHR(vulkan_command_buffer_from_handle((VkCommandBuffer)UlongToPtr(params->commandBuffer))->host.command_buffer, &pBindDescriptorSetsInfo_host);
++    wine_vkCmdBindDescriptorSets2KHR((VkCommandBuffer)UlongToPtr(params->commandBuffer), &pBindDescriptorSetsInfo_host);
+     free_conversion_context(ctx);
+ }
+ 
+@@ -59331,7 +59331,7 @@ static NTSTATUS thunk64_vkCreateDescriptorSetLayout(void *args)
+ 
+     TRACE("%p, %p, %p, %p\n", params->device, params->pCreateInfo, params->pAllocator, params->pSetLayout);
+ 
+-    params->result = vulkan_device_from_handle(params->device)->p_vkCreateDescriptorSetLayout(vulkan_device_from_handle(params->device)->host.device, params->pCreateInfo, NULL, params->pSetLayout);
++    params->result = wine_vkCreateDescriptorSetLayout(params->device, params->pCreateInfo, NULL, params->pSetLayout);
+     return STATUS_SUCCESS;
+ }
+ #endif /* _WIN64 */
+@@ -59354,7 +59354,7 @@ static NTSTATUS thunk32_vkCreateDescriptorSetLayout(void *args)
+ 
+     init_conversion_context(ctx);
+     convert_VkDescriptorSetLayoutCreateInfo_win32_to_host(ctx, (const VkDescriptorSetLayoutCreateInfo32 *)UlongToPtr(params->pCreateInfo), &pCreateInfo_host);
+-    params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkCreateDescriptorSetLayout(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, &pCreateInfo_host, NULL, (VkDescriptorSetLayout *)UlongToPtr(params->pSetLayout));
++    params->result = wine_vkCreateDescriptorSetLayout((VkDevice)UlongToPtr(params->device), &pCreateInfo_host, NULL, (VkDescriptorSetLayout *)UlongToPtr(params->pSetLayout));
+     free_conversion_context(ctx);
+     return STATUS_SUCCESS;
+ }
+@@ -60015,7 +60015,7 @@ static NTSTATUS thunk64_vkCreatePipelineLayout(void *args)
+ 
+     TRACE("%p, %p, %p, %p\n", params->device, params->pCreateInfo, params->pAllocator, params->pPipelineLayout);
+ 
+-    params->result = vulkan_device_from_handle(params->device)->p_vkCreatePipelineLayout(vulkan_device_from_handle(params->device)->host.device, params->pCreateInfo, NULL, params->pPipelineLayout);
++    params->result = wine_vkCreatePipelineLayout(params->device, params->pCreateInfo, NULL, params->pPipelineLayout);
+     return STATUS_SUCCESS;
+ }
+ #endif /* _WIN64 */
+@@ -60035,7 +60035,7 @@ static NTSTATUS thunk32_vkCreatePipelineLayout(void *args)
+     TRACE("%#x, %#x, %#x, %#x\n", params->device, params->pCreateInfo, params->pAllocator, params->pPipelineLayout);
+ 
+     convert_VkPipelineLayoutCreateInfo_win32_to_host((const VkPipelineLayoutCreateInfo32 *)UlongToPtr(params->pCreateInfo), &pCreateInfo_host);
+-    params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkCreatePipelineLayout(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, &pCreateInfo_host, NULL, (VkPipelineLayout *)UlongToPtr(params->pPipelineLayout));
++    params->result = wine_vkCreatePipelineLayout((VkDevice)UlongToPtr(params->device), &pCreateInfo_host, NULL, (VkPipelineLayout *)UlongToPtr(params->pPipelineLayout));
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -61259,7 +61259,7 @@ static NTSTATUS thunk64_vkDestroyDescriptorSetLayout(void *args)
+ 
+     TRACE("%p, 0x%s, %p\n", params->device, wine_dbgstr_longlong(params->descriptorSetLayout), params->pAllocator);
+ 
+-    vulkan_device_from_handle(params->device)->p_vkDestroyDescriptorSetLayout(vulkan_device_from_handle(params->device)->host.device, params->descriptorSetLayout, NULL);
++    wine_vkDestroyDescriptorSetLayout(params->device, params->descriptorSetLayout, NULL);
+     return STATUS_SUCCESS;
+ }
+ #endif /* _WIN64 */
+@@ -61275,7 +61275,7 @@ static NTSTATUS thunk32_vkDestroyDescriptorSetLayout(void *args)
+ 
+     TRACE("%#x, 0x%s, %#x\n", params->device, wine_dbgstr_longlong(params->descriptorSetLayout), params->pAllocator);
+ 
+-    vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkDestroyDescriptorSetLayout(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, params->descriptorSetLayout, NULL);
++    wine_vkDestroyDescriptorSetLayout((VkDevice)UlongToPtr(params->device), params->descriptorSetLayout, NULL);
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -61782,7 +61782,7 @@ static NTSTATUS thunk64_vkDestroyPipelineLayout(void *args)
+ 
+     TRACE("%p, 0x%s, %p\n", params->device, wine_dbgstr_longlong(params->pipelineLayout), params->pAllocator);
+ 
+-    vulkan_device_from_handle(params->device)->p_vkDestroyPipelineLayout(vulkan_device_from_handle(params->device)->host.device, params->pipelineLayout, NULL);
++    wine_vkDestroyPipelineLayout(params->device, params->pipelineLayout, NULL);
+     return STATUS_SUCCESS;
+ }
+ #endif /* _WIN64 */
+@@ -61798,7 +61798,7 @@ static NTSTATUS thunk32_vkDestroyPipelineLayout(void *args)
+ 
+     TRACE("%#x, 0x%s, %#x\n", params->device, wine_dbgstr_longlong(params->pipelineLayout), params->pAllocator);
+ 
+-    vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkDestroyPipelineLayout(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, params->pipelineLayout, NULL);
++    wine_vkDestroyPipelineLayout((VkDevice)UlongToPtr(params->device), params->pipelineLayout, NULL);
+     return STATUS_SUCCESS;
+ }
+ 
+diff --git a/dlls/winevulkan/vulkan_thunks.h b/dlls/winevulkan/vulkan_thunks.h
+index 8cc59b60e..a014906ab 100644
+--- a/dlls/winevulkan/vulkan_thunks.h
++++ b/dlls/winevulkan/vulkan_thunks.h
+@@ -46,5 +46,12 @@ void wine_vkGetPhysicalDeviceExternalFencePropertiesKHR(VkPhysicalDevice physica
+ VkResult wine_vkGetSwapchainTimeDomainPropertiesEXT(VkDevice device, VkSwapchainKHR swapchain, VkSwapchainTimeDomainPropertiesEXT *pSwapchainTimeDomainProperties, uint64_t *pTimeDomainsCounter);
+ VkResult wine_vkWaitForPresent2KHR(VkDevice device, VkSwapchainKHR swapchain, const VkPresentWait2InfoKHR *pPresentWait2Info);
+ VkResult wine_vkWaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId, uint64_t timeout);
++VkResult wine_vkCreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkDescriptorSetLayout *pSetLayout);
++void wine_vkDestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout descriptorSetLayout, const VkAllocationCallbacks *pAllocator);
++VkResult wine_vkCreatePipelineLayout(VkDevice device, const VkPipelineLayoutCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkPipelineLayout *pPipelineLayout);
++void wine_vkDestroyPipelineLayout(VkDevice device, VkPipelineLayout pipelineLayout, const VkAllocationCallbacks *pAllocator);
++void wine_vkCmdBindDescriptorSets(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount, const VkDescriptorSet *pDescriptorSets, uint32_t dynamicOffsetCount, const uint32_t *pDynamicOffsets);
++void wine_vkCmdBindDescriptorSets2(VkCommandBuffer commandBuffer, const VkBindDescriptorSetsInfo *pBindDescriptorSetsInfo);
++void wine_vkCmdBindDescriptorSets2KHR(VkCommandBuffer commandBuffer, const VkBindDescriptorSetsInfo *pBindDescriptorSetsInfo);
+ 
+ #endif /* __WINE_VULKAN_THUNKS_H */

@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac d3d12 helper <noreply@anthropic.com>
+Date: Tue, 10 Nov 2026 18:40:00 +0000
+Subject: [PATCH] d3d12: compile a DXBC pixel shader without its depth output
+ when the pipeline has no depth attachment
+
+D3D12 accepts a graphics PSO whose pixel shader writes oDepth (SV_Depth,
+SV_DepthGreaterEqual or SV_DepthLessEqual) while DSVFormat is UNKNOWN: there
+is no depth buffer and the value is dropped.  Metal refuses that pipeline
+("depthAttachmentPixelFormat is not valid and shader writes to depth"), so
+CreateGraphicsPipelineState failed with E_FAIL.  Super Lucky's Tale
+(-force-d3d12, Unity, DXBC) hits it on core0283, right after 0042 made its
+tessellation pipelines work, and then crashes (see 0044).
+
+airconv already has the switch (SM50_SHADER_PSO_PIXEL_SHADER_DATA
+.disable_depth_output) and DXMT's D3D11 sets it whenever a pipeline has no
+depth attachment; D3D12 always passed false.  Set it when the pipeline has
+no depth attachment and the PS declares oDepth.  The plain, geometry (0041)
+and tessellation (0042) pipelines all compile their PS through
+CompilePixelShaderSM50, so all three are covered.
+
+- oDepth is found in the PS's output signature (OSGN or OSG1): DXBCParser
+  folds the depth system values into UNDEFINED, so the SV_Depth* semantic
+  is matched.  An unreadable signature counts as writing depth; the flag is
+  a no-op for a shader without oDepth.
+- Only pixel shaders that write depth, in pipelines without a depth
+  attachment, change their compile input, so every other pipeline keeps its
+  AIR cache key.  The flag is already in 0040's argument digest
+  (DigestSM50Arguments): the depth-less variant and the normal one of the
+  same PS never share an entry, so the cache tag stays.
+- DXIL pixel shaders are not changed here.  airconv, winemetal, d3d11.dll
+  and dxgi.dll are unchanged; no AIR cache salt bump.
+
+dxilprobe steps 31-34 (Support/Repro/batch7/dxil, SM 5.0 shaders from the
+runtime's d3dcompiler_47), on a core0283 runtime clone, each checked by
+readback: a plain pipeline whose PS writes the triangle's colour and
+SV_Depth = 0.75 with DSVFormat UNKNOWN (green on blue wanted); the same PS
+with a D32 depth buffer cleared to 0.5 and a LESS test, where depth 0.75
+must be rejected and 0.25 drawn (a dropped depth output would draw both,
+and this runs after the depth-less variant of the same PS was cached); and
+the depth-writing PS behind step 20's geometry pipeline and step 27's
+tessellation pipeline.  With the stock d3d12.dll steps 31, 33 and 34 fail
+with Metal's error (the game's) and 32 passes; with this patch all four
+pass, with a cold and a warm AIR cache, and steps 1-30 still pass.
+vkd3d-shader does not compile SV_DepthLessEqual (E5013), so the
+conservative-depth forms are covered by airconv's shared handler only.
+---
+ src/d3d12/d3d12_pipeline_graphics.cpp | 44 +++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -481,6 +481,26 @@
+     D3D12_SHADER_BYTECODE OtherBytecode, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName
+ ) {
+   return CompileSM50Cached(uint32_t(Kind), Shader, Bytecode, Other, OtherBytecode, pArgs, FunctionName);
++}
++
++/*
++ * Whether a DXBC pixel shader writes oDepth: its output signature (OSGN or OSG1) names SV_Depth,
++ * SV_DepthGreaterEqual or SV_DepthLessEqual. The parser folds those system values into UNDEFINED, so
++ * this matches the semantic. An unreadable signature counts as writing depth: disabling the depth output
++ * of a shader that has none changes nothing but the cache key.
++ */
++static bool
++PixelShaderWritesDepth(D3D12_SHADER_BYTECODE Bytecode) {
++  microsoft::CSignatureParser out;
++  if (FAILED(microsoft::DXBCGetOutputSignature(Bytecode.pShaderBytecode, &out)))
++    return true;
++  const microsoft::D3D11_SIGNATURE_PARAMETER *params;
++  UINT count = out.GetParameters(&params);
++  for (UINT i = 0; i < count; i++) {
++    if (params[i].SemanticName && !strncasecmp(params[i].SemanticName, "SV_Depth", 8))
++      return true;
++  }
++  return false;
+ }
+ 
+ /* Logs how many GS and tessellation pipelines were created (at 1, 2, 4, 8, ...), for game triage. */
+@@ -822,13 +842,14 @@
+ 
+   /*
+    * The pixel shader of a DXBC pipeline. PrevStage is the stage that feeds it (the VS, or the GS of a
+-   * geometry pipeline): its output signature tells airconv which inputs are written.
++   * geometry pipeline): its output signature tells airconv which inputs are written. DepthPixelFormat is
++   * the pipeline's depth attachment (WMTPixelFormatInvalid without one).
+    */
+   HRESULT
+   CompilePixelShaderSM50(
+       const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, const WMTColorAttachmentBlendInfo *colors,
+-      bool dual_source_blending, D3D12_SHADER_BYTECODE PrevStage, bool PrevIsGS, SM50_SHADER_COMMON_DATA &common,
+-      SM50Shader &shader_ps, WMT::Reference<WMT::Function> &ps_func
++      WMTPixelFormat DepthPixelFormat, bool dual_source_blending, D3D12_SHADER_BYTECODE PrevStage, bool PrevIsGS,
++      SM50_SHADER_COMMON_DATA &common, SM50Shader &shader_ps, WMT::Reference<WMT::Function> &ps_func
+   ) {
+     HRESULT hr;
+     auto metal = device_->GetMTLDevice();
+@@ -875,7 +896,15 @@
+ 
+     SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
+     data_ps.dual_source_blending = dual_source_blending;
+-    data_ps.disable_depth_output = false;
++    /*
++     * D3D12 accepts a pipeline whose pixel shader writes oDepth (SV_Depth, SV_DepthGreaterEqual or
++     * SV_DepthLessEqual) while DSVFormat is UNKNOWN: there is no depth buffer and the value is dropped.
++     * Metal refuses it ("depthAttachmentPixelFormat is not valid and shader writes to depth"; Super Lucky's
++     * Tale -force-d3d12). Without a depth attachment, compile the PS without its depth output, as DXMT's
++     * D3D11 does. Only a PS that declares oDepth sets the flag, so every other pipeline keeps its AIR cache
++     * key; the flag is part of the digest (DigestSM50Arguments), so the two variants never share an entry.
++     */
++    data_ps.disable_depth_output = DepthPixelFormat == WMTPixelFormatInvalid && PixelShaderWritesDepth(pDesc->PS);
+     data_ps.unorm_output_reg_mask = 0;
+     data_ps.sample_mask = pDesc->SampleMask;
+     data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
+@@ -997,8 +1026,8 @@
+       common.next = nullptr;
+       if (FAILED(
+               hr = CompilePixelShaderSM50(
+-                  pDesc, mesh_info_.colors, dual_source_blending, PrevStage, PrevIsGS, common, shader_ps,
+-                  mesh_ps_func_
++                  pDesc, mesh_info_.colors, mesh_info_.depth_pixel_format, dual_source_blending, PrevStage, PrevIsGS,
++                  common, shader_ps, mesh_ps_func_
+               )
+           ))
+         return hr;
+@@ -1371,7 +1400,8 @@
+     if (pDesc->PS.pShaderBytecode) {
+       if (FAILED(
+               hr = CompilePixelShaderSM50(
+-                  pDesc, info.colors, dual_source_blending, pDesc->VS, false, common, shader_ps, ps_func
++                  pDesc, info.colors, info.depth_pixel_format, dual_source_blending, pDesc->VS, false, common,
++                  shader_ps, ps_func
+               )
+           ))
+         return hr;
+-- 
+2.50.1 (Apple Git-155)
+

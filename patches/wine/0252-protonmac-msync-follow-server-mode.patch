@@ -1,0 +1,79 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: msync clients follow the wineserver's mode
+
+  CrossOver's msync_init() exit(1)s any client whose WINEMSYNC disagrees
+  with the running wineserver.  ProtonMac's game sessions set WINEMSYNC=1,
+  but its host tools (steam-stop's steam.exe -shutdown, wineboot and reg
+  imports from BottleManager) run with the plain runtime environment, so
+  they would die against a live msync session, or start a non-msync server
+  that the next game cannot join.
+
+  Ask the server instead (get_inproc_alert_fd succeeds only on an msync
+  server) and follow it, with a WARN when the environment disagrees.  The
+  server's own WINEMSYNC still decides the mode for the prefix.  A client
+  that should use msync but cannot reach the server's bootstrap port still
+  exits, as before.
+
+---
+diff --git a/dlls/ntdll/unix/msync.c b/dlls/ntdll/unix/msync.c
+index dee34aa..f81d6d2 100644
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -424,10 +424,12 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, int alert
+     return STATUS_SUCCESS;
+ }
+ 
++static int do_msync_cached = -1;
++
++/* ProtonMac: msync_init() replaces the environment's answer with the
++ * wineserver's mode before any sync object is used. */
+ int do_msync(void)
+ {
+-    static int do_msync_cached = -1;
+-
+     if (do_msync_cached == -1)
+         do_msync_cached = getenv("WINEMSYNC") && atoi(getenv("WINEMSYNC"));
+ 
+@@ -593,23 +595,26 @@ void msync_init(void)
+     void *dlhandle = dlopen( NULL, RTLD_NOW );
+     char message_port_name[28];
+ 
+-    if (!do_msync())
+-    {
+-        /* make sure the server isn't running with WINEMSYNC */
+-        NTSTATUS ret;
+-
+-        SERVER_START_REQ( get_inproc_alert_fd )
+-        {
+-            ret = wine_server_call( req );
+-        }
+-        SERVER_END_REQ;
+-
+-        if (ret != STATUS_INVALID_PARAMETER)
+-        {
+-            ERR("Server is running with WINEMSYNC but this process is not, please enable WINEMSYNC or restart wineserver.\n");
+-            exit(1);
+-        }
++    NTSTATUS ret;
++    int server_msync;
+ 
++    /* ProtonMac: the wineserver's WINEMSYNC (whoever started it) decides the
++     * mode for the whole prefix.  Follow it instead of exiting when this
++     * process's environment disagrees: host tools (steam-stop, wineboot,
++     * reg imports) do not carry the game session's WINEMSYNC. */
++    SERVER_START_REQ( get_inproc_alert_fd )
++    {
++        ret = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    server_msync = ret != STATUS_INVALID_PARAMETER;
++    if (server_msync != do_msync())
++        WARN( "WINEMSYNC=%s but the server runs with msync %s; following the server\n",
++              getenv("WINEMSYNC") ? getenv("WINEMSYNC") : "(unset)", server_msync ? "on" : "off" );
++    do_msync_cached = server_msync;
++
++    if (!server_msync)
++    {
+         dlclose( dlhandle );
+         return;
+     }

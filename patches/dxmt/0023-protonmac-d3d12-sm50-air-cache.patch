@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac d3d12 helper <noreply@anthropic.com>
+Date: Tue, 10 Nov 2026 11:15:00 +0000
+Subject: [PATCH] d3d12: cache the AIR of SM 5.x pipeline stages in DXMT's
+ per-executable shader cache
+
+D3D11 keeps the AIR that airconv produces in an sqlite cache per
+executable (dxmt/<exe>/shaders_<metal>.db, table cache_<salted airconv
+version>).  D3D12 ran SM50Compile for every stage of every PSO on every
+run.  The current D3D12 titles (Shadow and Rise of the Tomb Raider,
+Civilization VI DX12, UE4 SM5 games) ship DXBC, so each run paid the
+conversion again while it created its pipelines.  DXIL already has a
+conversion cache in the converter.
+
+- MTLD3D12PipelineState::CompileSM50 wraps SM50Compile for the DXBC
+  vertex, pixel and compute stages.  The key is sha1(DXBC) plus a digest
+  of the function name and every compilation argument (root signature
+  blob, input layout, pixel-shader PSO data, linkage, common flags) under
+  a D3D12 tag.  A D3D11 variant can never match, and an argument type the
+  digest does not know makes the compile uncacheable.  The table name
+  already follows kDXMTShaderCacheVersion, so an airconv change cannot
+  serve stale AIR.  DXMT_SHADER_CACHE=0 turns it off, as for D3D11.
+
+dxilprobe step 19 (Support/Repro/batch7/dxil) creates one heavy SM 5.0
+compute PSO twice per process, on a core0280 runtime clone, with Metal's
+own cache already warm.  Without the cache, a second process takes
+38.8 ms, then 35.5 ms for the repeat in the same process.  With it, a
+cold first run takes 45.6 ms (convert and store), the repeat 7.0 ms, and a
+second process 9.3 ms and 7.2 ms.  Results are bit-identical between the
+compiled and the cached pipeline.  With the cache warm, all 19 dxilprobe
+steps and the core0226 d3d12probe still pass.
+---
+ src/d3d12/d3d12_device.hpp            | 9 +++++++++
+ src/d3d12/d3d12_pipeline_compute.cpp  | 12 ++----------
+ src/d3d12/d3d12_pipeline_graphics.cpp | 122 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-----------------
+ 3 files changed, 116 insertions(+), 27 deletions(-)
+
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -167,6 +167,15 @@
+   static HRESULT
+   InitializeShader(D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl);
+ 
++  /*
++   * SM50Compile for one stage of a pipeline, through DXMT's per-executable AIR cache (the table D3D11
++   * uses). Returns the AIR container, or a null reference when compilation fails.
++   */
++  static WMT::Reference<WMT::DispatchData> CompileSM50(
++      sm50_shader_t Shader, D3D12_SHADER_BYTECODE Bytecode, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++      const char *FunctionName
++  );
++
+   static bool IsDXILBytecode(D3D12_SHADER_BYTECODE Bytecode);
+ 
+   static HRESULT CompileDXIL(
+diff --git a/src/d3d12/d3d12_pipeline_compute.cpp b/src/d3d12/d3d12_pipeline_compute.cpp
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -62,7 +62,6 @@
+     }
+ 
+     SM50Shader shader_cs;
+-    SM50Error sm50_err;
+ 
+     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
+     rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
+@@ -85,18 +84,11 @@
+ 
+     threadgroup_size = {ref_cs.ThreadgroupSize[0], ref_cs.ThreadgroupSize[1], ref_cs.ThreadgroupSize[2]};
+ 
+-    SM50ShaderBitcode cs_bitcode;
+-
+-    if (SM50Compile(shader_cs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common, "cs_main", &cs_bitcode, &sm50_err)) {
++    auto cs_data = CompileSM50(shader_cs, pDesc->CS, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common, "cs_main");
++    if (!cs_data) {
+       ERR("Failed to compile cs shader");
+       return E_FAIL;
+     }
+-
+-    SM50_COMPILED_BITCODE cs_bitcode_compiled;
+-
+-    SM50GetCompiledBitcode(cs_bitcode, &cs_bitcode_compiled);
+-
+-    auto cs_data = WMT::MakeDispatchData(cs_bitcode_compiled.Data, cs_bitcode_compiled.Size);
+ 
+     auto metal = device_->GetMTLDevice();
+ 
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -26,6 +26,7 @@
+ #include "com/com_object.hpp"
+ #include "com/com_pointer.hpp"
+ #include "sha1/sha1_util.hpp"
++#include "dxmt_shader_cache.hpp"
+ #include "DXBCParser/BlobContainer.h"
+ #include "DXBCParser/DXBCUtils.h"
+ 
+@@ -327,6 +328,105 @@
+   return S_OK;
+ }
+ 
++/*
++ * Digest of every SM50Compile input other than the DXBC itself. An argument type this does not know
++ * makes the compile uncacheable rather than keyed on less than it reads.
++ */
++static bool
++DigestSM50Arguments(Sha1HashState &h, const SM50_SHADER_COMPILATION_ARGUMENT_DATA *arg) {
++  for (; arg; arg = static_cast<const SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(arg->next)) {
++    h.update(uint32_t(arg->type));
++    switch (arg->type) {
++    case SM50_SHADER_COMMON: {
++      auto d = reinterpret_cast<const SM50_SHADER_COMMON_DATA *>(arg);
++      h.update(uint32_t(d->metal_version));
++      h.update(uint32_t(d->flags));
++      break;
++    }
++    case SM50_SHADER_ROOT_SIGNATURE:
++    case SM50_SHADER_ROOT_SIGNATURE2: {
++      auto d = reinterpret_cast<const SM50_SHADER_ROOT_SIGNATURE_DATA *>(arg);
++      h.update(uint64_t(d->bytecode_length));
++      h.update(d->bytecode, d->bytecode_length);
++      break;
++    }
++    case SM50_SHADER_IA_INPUT_LAYOUT: {
++      auto d = reinterpret_cast<const SM50_SHADER_IA_INPUT_LAYOUT_DATA *>(arg);
++      h.update(uint32_t(d->index_buffer_format));
++      h.update(d->slot_mask);
++      h.update(d->num_elements);
++      for (uint32_t i = 0; i < d->num_elements; i++) {
++        auto &e = d->elements[i];
++        uint32_t fields[6] = {e.reg, e.slot, e.aligned_byte_offset, e.format, e.step_function, e.step_rate};
++        h.update(fields);
++      }
++      break;
++    }
++    case SM50_SHADER_PSO_PIXEL_SHADER: {
++      auto d = reinterpret_cast<const SM50_SHADER_PSO_PIXEL_SHADER_DATA *>(arg);
++      uint32_t fields[4] = {d->sample_mask, d->dual_source_blending, d->disable_depth_output, d->unorm_output_reg_mask};
++      h.update(fields);
++      h.update(d->pixel_formats);
++      break;
++    }
++    case SM50_SHADER_PSO_PIXEL_SHADER_LINKAGE: {
++      auto d = reinterpret_cast<const SM50_SHADER_PSO_PIXEL_SHADER_LINKAGE_DATA *>(arg);
++      h.update(d->provided);
++      break;
++    }
++    default:
++      return false;
++    }
++  }
++  return true;
++}
++
++WMT::Reference<WMT::DispatchData>
++MTLD3D12PipelineState::CompileSM50(
++    sm50_shader_t Shader, D3D12_SHADER_BYTECODE Bytecode, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++    const char *FunctionName
++) {
++  /*
++   * Key: sha1 of the DXBC, and a digest of the function name and every compilation argument under a
++   * D3D12 tag, so a D3D11 variant of the same shader never matches. The table is named after the salted
++   * airconv version (kDXMTShaderCacheVersion), so an airconv change cannot serve stale AIR. Bump the tag
++   * when this file changes what it passes to SM50Compile.
++   */
++  static const char kTag[] = "dxmt-d3d12-sm50-air-v1";
++  Sha1HashState h;
++  h.update(kTag, sizeof(kTag));
++  h.update(FunctionName, strlen(FunctionName) + 1);
++  bool cacheable = DigestSM50Arguments(h, pArgs);
++  auto variant = h.final();
++  auto key = std::make_pair(Sha1HashState::compute(Bytecode.pShaderBytecode, Bytecode.BytecodeLength), variant);
++  auto &cache = ShaderCache::getInstance(WMTMetal310);
++
++  if (cacheable) {
++    auto reader = cache.getReader();
++    if (reader) {
++      if (auto data = reader->get(key))
++        return data;
++    }
++  }
++
++  SM50ShaderBitcode bitcode;
++  SM50Error err;
++  if (SM50Compile(Shader, pArgs, FunctionName, &bitcode, &err)) {
++    ERR("Failed to compile ", FunctionName, ": ", SM50GetErrorMessageString(err));
++    return {};
++  }
++  SM50_COMPILED_BITCODE compiled;
++  SM50GetCompiledBitcode(bitcode, &compiled);
++  auto data = WMT::MakeDispatchData(compiled.Data, compiled.Size); /* dispatch_data copies the bitcode */
++
++  if (cacheable) {
++    auto writer = cache.getWriter();
++    if (writer)
++      writer->set(key, data);
++  }
++  return data;
++}
++
+ class MTLD3D12GraphicsPipelineStateImpl : public MTLD3D12Pageable<MTLD3D12GraphicsPipelineState> {
+ protected:
+   MTL_SHADER_REFLECTION ref_vs;
+@@ -652,7 +752,6 @@
+       return InitializeDXIL(pDesc);
+ 
+     SM50Shader shader_vs, shader_ps;
+-    SM50Error sm50_err;
+     auto metal = device_->GetMTLDevice();
+     WMT::Reference<WMT::Error> err;
+     WMT::Reference<WMT::Function> vs_func, ps_func;
+@@ -697,18 +796,11 @@
+       }
+       rootsig.next = &data_ia_layout;
+ 
+-      SM50ShaderBitcode vs_bitcode;
+-
+-      if (SM50Compile(
+-              shader_vs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, "vs_main", &vs_bitcode, &sm50_err
+-          )) {
++      auto vs_data = CompileSM50(shader_vs, pDesc->VS, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, "vs_main");
++      if (!vs_data) {
+         ERR("Failed to compile vs shader");
+         return E_FAIL;
+       }
+-
+-      SM50_COMPILED_BITCODE vs_bitcode_compiled;
+-      SM50GetCompiledBitcode(vs_bitcode, &vs_bitcode_compiled);
+-      auto vs_data = WMT::MakeDispatchData(vs_bitcode_compiled.Data, vs_bitcode_compiled.Size);
+       auto vs_lib = metal.newLibrary(vs_data, err);
+       vs_func = vs_lib.newFunction("vs_main");
+     } else {
+@@ -781,16 +873,12 @@
+       }
+       rootsig.next = &data_ps;
+ 
+-      SM50ShaderBitcode ps_bitcode;
+-      if (SM50Compile(
+-              shader_ps, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, ps_name.c_str(), &ps_bitcode, &sm50_err
+-          )) {
++      auto ps_data =
++          CompileSM50(shader_ps, pDesc->PS, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, ps_name.c_str());
++      if (!ps_data) {
+         ERR("Failed to compile ps shader");
+         return E_FAIL;
+       }
+-      SM50_COMPILED_BITCODE ps_bitcode_compiled;
+-      SM50GetCompiledBitcode(ps_bitcode, &ps_bitcode_compiled);
+-      auto ps_data = WMT::MakeDispatchData(ps_bitcode_compiled.Data, ps_bitcode_compiled.Size);
+       auto ps_lib = metal.newLibrary(ps_data, err);
+       ps_func = ps_lib.newFunction(ps_name.c_str());
+     }
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,185 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] d3dx9: reflect effect-compiler effects that have no technique
+
+  Age of Empires III's effect files are shader libraries: parameters,
+  samplers and functions that the game compiles one at a time with
+  CompileShader, and no technique.  Native's effect compiler accepts them.
+  The compiler's reflection (0659) compiles the effect to fx_2_0, and vkd3d
+  fails every one of the game's effects with "E5029: No techniques found"
+  (core0287, trace+d3dx, 2026-11-11).  GetParameterByName still returns
+  NULL, and the 3D world stays black.
+
+  When the preprocessed source has no technique, the copy compiled for
+  reflection gets "technique __protonmac_reflection_only { }" appended.
+  The source is scanned as vkd3d's lexer reads it: "technique" as a whole
+  token, in any case, outside string literals and comments, so identifiers
+  that contain it (gTechniqueTint) don't count.  After parsing, the
+  placeholder must be the effect's only technique.  It is freed and the
+  technique count set to 0, so GetDesc, GetTechnique*, GetTechniqueDesc,
+  GetPass* and the annotation lookups report the source's techniques:
+  none.  If the parsed effect has any other technique, it is dropped and
+  the methods return the stub results, as for a failed compile.
+
+  CompileEffect stays E_NOTIMPL for such an effect, as for one compiled
+  without its states.  CompileShader still compiles the original source.
+  Effects that have a technique compile as before.  The technique count is
+  the only empty-effect check in vkd3d's fx_2_0 writer.
+
+  Tested with Support/Repro/d3dx9-effect-compiler, which now also compiles
+  a technique-less, AoE III-shaped shader library (core0287 runtime clone,
+  i386 under WoW64 + FEX).  core0287's d3dx9_25 passes 68 checks and fails
+  19, with the game's E5029.  With this patch all 101 pass.  Not yet
+  verified in the game.
+---
+--- a/dlls/d3dx9_36/effect.c
++++ b/dlls/d3dx9_36/effect.c
+@@ -227,7 +227,9 @@
+     /* The effect compiled to fx_2_0 and parsed without a device, built on the
+      * first ID3DXBaseEffect call. It backs those methods. "effect_complete" is
+      * FALSE when states had to be left out for vkd3d (see
+-     * d3dx_effect_strip_states()), and CompileEffect() can't return it then. */
++     * d3dx_effect_strip_states()) or a placeholder technique had to be added
++     * (see effect_source_has_technique()), and CompileEffect() can't return it
++     * then. */
+     struct d3dx_effect *effect;
+     BOOL effect_tried;
+     BOOL effect_complete;
+@@ -4852,11 +4854,78 @@
+     return stripped;
+ }
+ 
++/* Whether the preprocessed source declares a technique. As in vkd3d's lexer,
++ * "technique" is matched case-insensitively as a whole token, outside string
++ * literals and comments. "technique10" and "technique11" are other keywords,
++ * and fx_2_0 has no such techniques. */
++static BOOL effect_source_has_technique(const char *source, SIZE_T size)
++{
++    SIZE_T i = 0, start, next;
++
++    while (i < size)
++    {
++        if (source[i] == '"')
++        {
++            i = skip_effect_source_literal(source, size, i);
++            continue;
++        }
++        if ((next = skip_effect_source_comment(source, size, i)) != i)
++        {
++            i = next;
++            continue;
++        }
++        if (!is_effect_source_identifier_char(source[i]))
++        {
++            ++i;
++            continue;
++        }
++
++        start = i;
++        while (i < size && is_effect_source_identifier_char(source[i]))
++            ++i;
++        if (i - start == 9 && !strnicmp(source + start, "technique", 9))
++            return TRUE;
++    }
++
++    return FALSE;
++}
++
++/* An fx_2_0 compile fails without a technique (vkd3d: E5029 "No techniques
++ * found"), but the effect compiler accepts a shader library that has none, and
++ * Age of Empires III's effects are such libraries. The copy compiled for
++ * reflection gets this technique appended, and
++ * d3dx_effect_remove_reflection_technique() removes it from the parsed effect. */
++#define EFFECT_REFLECTION_TECHNIQUE_NAME "__protonmac_reflection_only"
++static const char effect_reflection_technique[] =
++        "\ntechnique " EFFECT_REFLECTION_TECHNIQUE_NAME " { }\n";
++
++static BOOL d3dx_effect_remove_reflection_technique(struct d3dx_effect *effect)
++{
++    struct d3dx_technique *technique;
++
++    /* It is the only technique: the source has none. */
++    if (effect->technique_count != 1)
++        return FALSE;
++    technique = &effect->techniques[0];
++    if (!technique->name || strcmp(technique->name, EFFECT_REFLECTION_TECHNIQUE_NAME)
++            || technique->pass_count || technique->annotation_count)
++        return FALSE;
++
++    free_technique(technique);
++    free(effect->techniques);
++    effect->techniques = NULL;
++    effect->technique_count = 0;
++    effect->active_technique = NULL;
++    return TRUE;
++}
++
+ /* Builds the compiler's device-less effect on first use. */
+ static struct d3dx_effect *d3dx_effect_compiler_get_effect(struct ID3DXEffectCompilerImpl *compiler)
+ {
+     ID3DBlob *messages = NULL;
+     struct d3dx_effect *effect;
++    BOOL add_technique;
++    SIZE_T size;
+     char *source;
+     HRESULT hr;
+ 
+@@ -4869,19 +4938,31 @@
+         WARN("No preprocessed effect source.\n");
+         return NULL;
+     }
+-    if (!(source = malloc(compiler->source_size)))
++    if (!(source = malloc(compiler->source_size + sizeof(effect_reflection_technique))))
+         return NULL;
+     memcpy(source, compiler->source, compiler->source_size);
+-    compiler->effect_complete = !d3dx_effect_strip_states(source, compiler->source_size);
++    size = compiler->source_size;
++    compiler->effect_complete = !d3dx_effect_strip_states(source, size);
+     if (!compiler->effect_complete)
+         TRACE("Compiling the effect without its pass and sampler states.\n");
+ 
++    if ((add_technique = !effect_source_has_technique(source, size)))
++    {
++        TRACE("The effect has no technique, compiling it with a placeholder technique.\n");
++        /* Before the terminating null. */
++        while (size && !source[size - 1])
++            --size;
++        memcpy(source + size, effect_reflection_technique, sizeof(effect_reflection_technique));
++        size += sizeof(effect_reflection_technique);
++        compiler->effect_complete = FALSE;
++    }
++
+     if (!(effect = calloc(1, sizeof(*effect))))
+     {
+         free(source);
+         return NULL;
+     }
+-    hr = d3dx9_effect_init(effect, NULL, source, compiler->source_size, NULL, NULL,
++    hr = d3dx9_effect_init(effect, NULL, source, size, NULL, NULL,
+             compiler->flags & ~(D3DXFX_NOT_CLONEABLE | D3DXFX_LARGEADDRESSAWARE), &messages, NULL, NULL);
+     free(source);
+     if (messages)
+@@ -4901,6 +4982,13 @@
+         free(effect);
+         return NULL;
+     }
++    /* Reflection reports the techniques of the source: none. */
++    if (add_technique && !d3dx_effect_remove_reflection_technique(effect))
++    {
++        ERR("Unexpected techniques in the compiled effect, count %u.\n", effect->technique_count);
++        d3dx_effect_cleanup(effect);
++        return NULL;
++    }
+ 
+     TRACE("Compiled effect %p: %u parameters, %u techniques.\n", effect,
+             effect->params.count, effect->technique_count);
+@@ -5470,7 +5558,9 @@
+ 
+     TRACE("iface %p, flags %#lx, effect %p, error_msgs %p.\n", iface, flags, effect, error_msgs);
+ 
+-    /* An effect compiled without its states would draw nothing. */
++    /* An effect compiled without its states would draw nothing, and one
++     * compiled with the placeholder technique has a technique the source
++     * doesn't. */
+     if (!object || !compiler->effect_complete || !object->source)
+     {
+         FIXME("No complete fx_2_0 effect, returning E_NOTIMPL.\n");

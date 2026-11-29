@@ -1,0 +1,101 @@
+diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
+index 41fa26f..28feea0 100644
+--- a/dlls/wow64/process.c
++++ b/dlls/wow64/process.c
+@@ -317,7 +317,33 @@ static PS_ATTRIBUTE_LIST *ps_attributes_32to64( PS_ATTRIBUTE_LIST **attr, const
+ }
+ 
+ 
+-static void put_ps_attributes( PS_ATTRIBUTE_LIST32 *attr32, const PS_ATTRIBUTE_LIST *attr )
++/*
++ * The thread object/query can succeed before the server publishes its native
++ * TEB.  Keep this retry bounded and yield between observations so the FEX
++ * completion check receives the same authoritative TEB when it becomes
++ * available.  A failure remains fail-closed at the caller.
++ */
++static TEB *get_ready_thread_teb( HANDLE handle )
++{
++    THREAD_BASIC_INFORMATION info;
++    LARGE_INTEGER delay;
++    ULONG attempt;
++
++    delay.QuadPart = -10000;  /* relative 1 ms */
++    for (attempt = 0; attempt < 64; attempt++)
++    {
++        if (NtQueryInformationThread( handle, ThreadBasicInformation,
++                                      &info, sizeof(info), NULL ))
++            return NULL;
++        if (info.TebBaseAddress) return info.TebBaseAddress;
++        if (attempt == 63 || NtDelayExecution( FALSE, &delay )) return NULL;
++    }
++    return NULL;
++}
++
++
++static void put_ps_attributes( PS_ATTRIBUTE_LIST32 *attr32, const PS_ATTRIBUTE_LIST *attr,
++                                const ULONG *teb32_override )
+ {
+     PS_ATTRIBUTE_LIST32 *logical_attr32 = attr32;
+     ULONG total_length;
+@@ -368,7 +394,7 @@ static void put_ps_attributes( PS_ATTRIBUTE_LIST32 *attr32, const PS_ATTRIBUTE_L
+         case PS_ATTRIBUTE_TEB_ADDRESS:
+         {
+             TEB **teb = attr->Attributes[i].ValuePtr;
+-            ULONG teb32 = PtrToUlong( *teb ) + 0x2000;
++            ULONG teb32 = teb32_override ? *teb32_override : PtrToUlong( *teb ) + 0x2000;
+             ULONG size = min( attr->Attributes[i].Size, sizeof(teb32) );
+             void *value = protonmac_wow64_guest_ptr(
+                 ULongToPtr( attr32->Attributes[i].Value ), size,
+@@ -534,12 +560,15 @@ NTSTATUS WINAPI wow64_NtCreateThreadEx( UINT *args )
+         status = NtCreateThreadEx( &handle, access, attr64, process,
+                                    start, param, flags, get_zero_bits( zero_bits ),
+                                    stack_commit, stack_reserve, attr_list );
+-        put_ps_attributes( attr_list32, attr_list );
++        if (!protonmac_current_shadow || !NT_SUCCESS( status ) || !handle)
++            put_ps_attributes( attr_list32, attr_list, NULL );
+         if (protonmac_current_shadow)
+         {
+-            THREAD_BASIC_INFORMATION info;
+             PMWOW64ThreadMemoryDescriptorV2 descriptor;
+             NTSTATUS complete_status;
++            TEB *teb;
++            ULONG guest_teb32;
++            BOOL descriptor_ready = FALSE;
+ 
+             /* A native create that did not produce a thread has not allocated
+              * any dynamic shadow backing.  Close the provider transaction by
+@@ -563,14 +592,20 @@ NTSTATUS WINAPI wow64_NtCreateThreadEx( UINT *args )
+                     return STATUS_INVALID_DEVICE_STATE;
+                 }
+             }
+-            else if (!NtQueryInformationThread( handle, ThreadBasicInformation,
+-                                                &info, sizeof(info), NULL ) &&
+-                     !p__wine_protonmac_get_wow64_thread_staging_v2( info.TebBaseAddress,
+-                                                                     &descriptor ))
++            else if ((teb = get_ready_thread_teb( handle )) &&
++                     !p__wine_protonmac_get_wow64_thread_staging_v2( teb,
++                                                                     &descriptor ) &&
++                     descriptor.GuestTeb32 && descriptor.GuestTeb32 <= ~(ULONG)0)
++            {
++                descriptor_ready = TRUE;
++                guest_teb32 = descriptor.GuestTeb32;
++                put_ps_attributes( attr_list32, attr_list, &guest_teb32 );
+                 complete_status = pBTCpuProtonMacCompleteWOW64ThreadCreateV2( handle, &descriptor );
++            }
+             else
+                 complete_status = pBTCpuProtonMacCompleteWOW64ThreadCreateV2( handle, NULL );
+-            if (NT_SUCCESS( status ) && handle && !NT_SUCCESS( complete_status ))
++            if (NT_SUCCESS( status ) && handle &&
++                (!NT_SUCCESS( complete_status ) || !descriptor_ready))
+             {
+                 /* No guest may observe a new thread while its mappings and
+                  * FEX binding disagree.  Do not query this handle after the
+@@ -659,7 +694,7 @@ NTSTATUS WINAPI wow64_NtCreateUserProcess( UINT *args )
+     put_handle( process_handle_ptr, process_handle );
+     put_handle( thread_handle_ptr, thread_handle );
+     put_ps_create_info( info32, &info );
+-    put_ps_attributes( attr32, attr );
++    put_ps_attributes( attr32, attr, NULL );
+     RtlDestroyProcessParameters( params );
+     return status;
+ }

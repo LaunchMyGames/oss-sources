@@ -1,0 +1,110 @@
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -20,6 +20,7 @@
+ 
+ #include <assert.h>
+ #include <fcntl.h>
++#include <string.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -235,5 +236,8 @@ static struct addr_range ranges32;
+ static struct addr_range ranges32;
+ static struct addr_range ranges64;
++#if defined(__APPLE__) && defined(__aarch64__)
++static int protonmac_shadow_address_enabled;
++#endif
+ 
+ struct session_block
+ {
+@@ -274,8 +278,19 @@ static inline mem_size_t round_size( mem_size_t size, mem_size_t mask )
+ 
+ void init_memory(void)
+ {
++#if defined(__APPLE__) && defined(__aarch64__)
++    const char *shadow_address = getenv( "PROTONMAC_SHADOW_ADDRESS_V1" );
++
++    protonmac_shadow_address_enabled = shadow_address && !strcmp( shadow_address, "1" );
++#endif
++
+     host_page_mask = sysconf( _SC_PAGESIZE ) - 1;
+     free_map_addr( 0x60000000, 0x1c000000 );
++#if defined(__APPLE__) && defined(__aarch64__)
++    if (protonmac_shadow_address_enabled)
++        free_map_addr( 0x000000a000000000, 0x0000005000000000 );
++    else
++#endif
+     free_map_addr( 0x600000000000, 0x100000000000 );
+ }
+
+@@ -1360,5 +1375,11 @@ static struct addr_range *range = (mapping->image.base >> 32) ? &ranges64 : &ranges32;
+     struct addr_range *range = (mapping->image.base >> 32) ? &ranges64 : &ranges32;
+     mem_size_t size = round_size( mapping->size, granularity_mask );
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++    if (protonmac_shadow_address_enabled)
++        /* A 64-bit DLL can have a sub-4GiB preferred base (steam_api64.dll). */
++        range = is_machine_64bit( mapping->image.machine ) ? &ranges64 : &ranges32;
++#endif
++
+     if (!(mapping->image.image_charact & IMAGE_FILE_DLL)) return 0;
+ 
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3591,10 +3591,9 @@ static NTSTATUS protonmac_get_relocation_view( void *module, SIZE_T size,
+ }
+ 
+ 
+-/* Arm the capability only at the successful image-map boundary and only when
+-   the mapped host address differs from the intermediate PE ImageBase.  That
+-   is the exact unpublished image state in which the PE loader will perform
+-   Wine's second relocation pass. */
++/* Arm the capability only at the successful image-map boundary.  A relocated
++   image needs it for Wine's second relocation pass; an exact canonical map
++   still needs the same RW+NX scope for load-config and import fixups. */
+ static void protonmac_arm_relocation_pending( struct file_view *view, IMAGE_NT_HEADERS *nt )
+ {
+     const IMAGE_DATA_DIRECTORY *relocs;
+@@ -3606,10 +3605,9 @@ static void protonmac_arm_relocation_pending( struct file_view *view, IMAGE_NT
+         (view->protect & (VPROT_SYSTEM | VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER |
+                           VPROT_JIT | VPROT_GUEST_EXEC_DATA)) ||
+         view->size != image_size || !protonmac_relocation_envelope_isolated( view ) ||
+-        view->base == (void *)nt->OptionalHeader.ImageBase ||
+         nt->OptionalHeader.SectionAlignment < page_size ||
+         (!(nt->FileHeader.Characteristics & IMAGE_FILE_DLL) &&
+          view->base != peb->ImageBaseAddress) ||
+         (nt->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED) ||
+         nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_BASERELOC)
+         return;
+@@ -7264,6 +7264,31 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_i
+     limit_low = max( limit_low, (ULONG_PTR)address_space_start );  /* make sure the DOS area remains free */
+     if (!limit_high) limit_high = (ULONG_PTR)user_space_limit;
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++    /* The server-selected relocation address is the physical image address.
++       In shadow mode it must not fall through to a different mapping.
++
++       PE32 is the exception and must keep the ordinary path below.  The
++       server allocates i386 map addresses from its 32-bit pool (syswow64
++       ntdll lands at 0x7bd90000), which is far below
++       PROTONMAC_HOST_ALLOCATION_FLOOR, so mapping there is rejected by the
++       high-host-layout guard in map_view and this early return turns that
++       into a fatal STATUS_CONFLICTING_ADDRESSES with no second attempt --
++       observed as "failed to load syswow64\\ntdll.dll error c0000018", which
++       blocks every 32-bit process.  A PE32 image keeps its 32-bit address as
++       the *guest* base (recorded by the shadow catalog) while its bytes are
++       staged high, exactly like the main PE32 exe, so it must use the
++       ordinary allocation path. */
++    if (protonmac_shadow_enabled && image_info->map_addr &&
++        image_info->machine != IMAGE_FILE_MACHINE_I386)
++    {
++        base = wine_server_get_ptr( image_info->map_addr );
++        if ((ULONG_PTR)base != image_info->map_addr) return STATUS_CONFLICTING_ADDRESSES;
++        return map_view( view_ret, base, size, alloc_type, vprot,
++                         limit_low, limit_high, 0, FALSE );
++    }
++#endif
++
+     /* first try the specified base */
+ 
+     if (image_info->map_addr)

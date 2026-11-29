@@ -1,0 +1,117 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] win32u: keep a remote frame published before a window is shown
+
+  Steam's menus open black and only "come into focus" later (reported by Joe,
+  2026-10-31; reproduced on the Mac mini, core0251).  Chromium pre-creates its
+  popup windows hidden in the browser process, and its GPU process draws them
+  through the cross-process window surface (Wine 0033) before showing them.
+  A +win trace of opening Steam's Friends menu: while hidden the window owns
+  the 1x1 dummy surface; on SWP_SHOWWINDOW apply_window_pos() installs a new,
+  empty 256x256 surface.
+
+  update_remote_window_surface() on the owner side drained into whatever
+  surface the window had.  For the dummy surface it looked up a 1x1 mailbox,
+  freed the real cached mapping as "geometry changed", found no 1x1 section
+  and returned with the publisher's "posted" flag still set.  The frame drawn
+  before showing was therefore never copied, and the coalesced wake-up stayed
+  "pending", so later frames did not post either: the popup stayed black until
+  some other path repainted it (with Steam's Low Performance Mode, which has
+  no fade-in animation, it stayed black for good; with animations it flashed
+  black for ~0.13 s).
+
+  Skip the drain while the window owns only the dummy surface, keeping the
+  mailbox, its dirty rect and the pending wake-up.  When apply_window_pos()
+  gives the window a real surface again, copy the publisher's whole last frame,
+  not just the dirty rect: Windows keeps a hidden window's pixels, so Chromium
+  does not redraw a menu it shows again.  A first build drained only the dirty
+  rect; on core0252 first opens then painted in 0.27-0.44 s but every second
+  open of the same menu stayed black.
+---
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+index f8d3b91..a76c0fc 100644
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -587,7 +587,7 @@ static struct remote_mailbox *find_remote_mailbox( HWND hwnd, const RECT *rect )
+  * Owner side: copy whatever a remote process published into our real window
+  * surface.  Runs on the owning thread from handle_internal_message().
+  */
+-void update_remote_window_surface( HWND hwnd )
++static void drain_remote_window_surface( HWND hwnd, BOOL whole )
+ {
+     struct window_surface *surface;
+     struct remote_mailbox *mailbox;
+@@ -599,6 +599,16 @@ void update_remote_window_surface( HWND hwnd )
+     if ((surface = win->surface)) window_surface_add_ref( surface );
+     release_win_ptr( win );
+     if (!surface) return;
++    /* ProtonMac (Wine 0636): a hidden top-level window owns only the 1x1
++     * dummy surface.  Draining into it looked up a 1x1 mailbox, dropped the
++     * real cached mapping as "geometry changed" and returned with the
++     * publisher's "posted" flag still set, so a frame published before the
++     * window was shown (Chromium draws popups, Steam's menus, before
++     * showing them) was never copied and later frames never woke us: the
++     * menu stayed black.  Leave the mailbox, its dirty rect and the pending
++     * wake-up alone; apply_window_pos() drains once the window has a real
++     * surface. */
++    if (surface == &dummy_surface) goto done;
+     /* layered surfaces carry per-pixel alpha the mailbox does not model */
+     if (surface->alpha_mask) goto done;
+ 
+@@ -622,6 +632,11 @@ void update_remote_window_surface( HWND hwnd )
+     dirty.bottom = InterlockedExchange( &mailbox->shared->dirty_bottom, 0 );
+     MemoryBarrier();
+ 
++    /* ProtonMac (Wine 0636): a window that was just (re)shown has a fresh,
++     * empty surface while the mailbox still holds the publisher's last frame.
++     * Windows keeps a hidden window's pixels, so Chromium does not redraw a
++     * popup it shows again; copy all of it. */
++    if (whole) dirty = rect;
+     /* never trust the shared rect: clamp it to our own surface extents */
+     if (!intersect_rect( &dirty, &dirty, &rect ))
+     {
+@@ -652,6 +667,17 @@ done:
+     window_surface_release( surface );
+ }
+ 
++void update_remote_window_surface( HWND hwnd )
++{
++    drain_remote_window_surface( hwnd, FALSE );
++}
++
++/* the window got a new real surface: copy the publisher's whole last frame */
++void refresh_remote_window_surface( HWND hwnd )
++{
++    drain_remote_window_surface( hwnd, TRUE );
++}
++
+ 
+ static RECT get_surface_rect( RECT rect )
+ {
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index 9eb4650..5ba2311 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -61,6 +61,7 @@ extern void window_surface_unlock( struct window_surface *surface );
+ extern void window_surface_flush( struct window_surface *surface );
+ extern void window_surface_set_clip( struct window_surface *surface, HRGN clip_region );
+ extern void update_remote_window_surface( HWND hwnd );
++extern void refresh_remote_window_surface( HWND hwnd );
+ extern void window_surface_set_layered( struct window_surface *surface, COLORREF color_key, UINT alpha_bits, UINT alpha_mask );
+ 
+ /* defwnd.c */
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 0b38fbc..e6d6629 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2286,6 +2286,11 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+     {
+         TRACE( "win %p surface %p -> %p\n", hwnd, old_surface, new_surface );
+         register_window_surface( old_surface, new_surface );
++        /* ProtonMac (Wine 0636): a remote process (Chromium's GPU process)
++         * may have drawn this window while it was hidden, and does not redraw
++         * one that is shown again: copy its last frame into the new surface. */
++        if (old_surface == &dummy_surface && new_surface && new_surface != &dummy_surface)
++            refresh_remote_window_surface( hwnd );
+         if (old_surface)
+         {
+             if (valid_rects)

@@ -1,0 +1,76 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: Native4K ARM64EC image pages without EC code take write as host-NX
+
+  The Steam overlay is unavailable in every x64 game on core0268.
+  Fallout Shelter's store says "please enable the Steam Overlay", and
+  MGSV's Konami terms open in the Mac browser, so their Accept button
+  never enables.  gameoverlay_renderer.txt for Fallout Shelter (M1 mini,
+  macOS 27.2, 2026-11-05) logs "Warning: VirtualProtect call failed during
+  hook attempt" 76 times and installs no hook.  The targets span
+  kernelbase/kernel32 LoadLibrary*, LdrLoadDll, CreateProcess* and
+  ResumeThread, user32 cursor/raw-input/message, CoCreateInstance, and the
+  dxgi and opengl32 entry points.  IsOverlayEnabled only becomes true
+  inside a hooked Present, so the overlay never comes up.
+
+  Every one of those targets is an x64 fast-forward thunk (.hexpthk: lld
+  emits one per ARM64EC export, and DXMT 20af9fc adds them to the DXGI
+  vtables) inside an ARM64EC/ARM64X image.  The hook engine asks for
+  PAGE_EXECUTE_READWRITE.  For an image that is VPROT_EXEC|VPROT_READ|
+  VPROT_WRITECOPY, and get_view_unix_prot()'s non-shadow branch returns it
+  unchanged as PROT_READ|PROT_WRITE|PROT_EXEC.  mprotect_range_transaction()
+  then asks Darwin for W+X outside MAP_JIT and gets EACCES.  The 0646
+  anonymous fallback does not apply: on M1 the file map's maximum
+  protection allows execute, and anonymous memory cannot be W+X either.
+  So set_vprot() fails, NtProtectVirtualMemory returns STATUS_ACCESS_DENIED,
+  and VirtualProtect fails with ERROR_ACCESS_DENIED.
+
+  0632 and 0635 already serve x64 private memory and x64 images as host-NX
+  guest exec data for exactly this Darwin rule.  Both left hybrid images
+  (VPROT_ARM64EC) unchanged.  The shadow layout handles them per host page:
+  a page with no bit in the EC code bitmap holds only x64 bytes, which FEX
+  translates and the host never executes, so it drops host execute.  Do the
+  same in the Native4K branch, but only when write is requested.  Pages
+  that hold EC code keep host execute, and a writable request on one is
+  passed through unchanged, so Darwin still refuses it and the caller keeps
+  the old protection, exactly as before.  (A first draft refused such pages
+  in the preflight with *invalid; restore_mprotect_range() then returned
+  before restoring anything and a page was left inaccessible, which killed
+  the probe at startup.)
+
+  SMC: the ARM64EC NtProtectVirtualMemory wrapper reports the RWX change
+  to FEX (NotifyMemoryProtect), which invalidates the range and tracks it
+  as an RWX interval.  The hook engine calls FlushInstructionCache after
+  patching.  Wine 0422 already routes native callers through a patched
+  thunk.  Shadow-layout runtimes ran these pages host-NX before Native4K
+  (ffshook, Overwatch_loader, batch8).
+
+  Verified on the M1 mini (core0268 clone, fresh prefix, standalone
+  ntdll.so from the materialized core0268 tree, 2026-11-05):
+  overlay_hook_probe.exe --protect-only gives 10/10 required hook targets
+  protect=fail(err=5) on the shipped and a stock-built ntdll.so, and 10/10
+  protect=ok with WriteProcessMemory ok with this patch.  The x64 own-image
+  and private-allocation controls pass on all three.  The EC body behind a
+  thunk stays refused.
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -6094,6 +6094,18 @@
+             if (vprot & VPROT_PROTONMAC_SMC_TRAP) prot &= ~PROT_WRITE;
+             return prot;
+         }
++        /* Darwin refuses PROT_WRITE|PROT_EXEC outside MAP_JIT.  A host page of
++           an ARM64EC/ARM64X image that holds no EC code holds only x64 bytes
++           (the export fast-forward thunks in .hexpthk), which FEX translates
++           and the host never executes, so a writable request leaves it
++           host-NX, as the shadow layout does.  A writable page that does hold
++           EC code is passed through unchanged, so Darwin keeps refusing it and
++           the caller keeps the old protection, as before.  Without a published
++           EC bitmap nothing changes either. */
++        if (view && is_arm64ec() && (view->protect & VPROT_ARM64EC) && peb && peb->EcCodeBitMap &&
++            (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) &&
++            !host_page_contains_arm64ec_code( addr ))
++            return prot & ~PROT_EXEC;
+         return prot;
+     }
+     if (!view)

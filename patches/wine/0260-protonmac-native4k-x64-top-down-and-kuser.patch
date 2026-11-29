@@ -1,0 +1,99 @@
+From: ProtonMac <agent@blockbuilders.co>
+Subject: [ProtonMac PATCH] ntdll: Native4K x64 private top-down band; KUSER_SHARED_DATA stays read-only
+
+  The core0245 graphics gate's Native4K x64 CPU probe failed two checks that
+  its i686 counterpart passes (all-checks diagnostic run on the Mac mini,
+  macOS 27.2):
+
+  - kuser protection-change-succeeded: in the native 4 KiB layout
+    KUSER_SHARED_DATA is an ordinary view, so VirtualProtect(PAGE_READWRITE)
+    on 0x7ffe0000 succeeded.  Windows refuses it, and the shadow layout refuses
+    it through its KUSER-only provider.  Refuse it with
+    STATUS_INVALID_PAGE_PROTECTION whenever the shadow layout is off.
+
+  - shadow-policy native4k-low-allocation: FEX's per-thread 512 MiB lookup
+    caches landed in the low 4 GiB (1.3 GiB used before any guest allocation,
+    1.9 GiB after three threads) because Wine's reserved low area served
+    unbounded MEM_TOP_DOWN requests.  FEX asks for top-down placement to keep
+    that range free for programs such as LuaJIT.
+
+  Moving those requests to the top of the user range fixed the probe but then
+  crashed Steam's webhelper renderer (EXCEPTION_BREAKPOINT after "Could not
+  find page for trampoline in +/- 2GB range of function to hook"): Wine maps PE
+  images top-down from just below 112 TiB, and FEX's caches filled every 2 GiB
+  window around them.  So, for unbounded non-image MEM_TOP_DOWN views in a
+  64-bit Native4K process, search [4 GiB, 111 TiB): above the low range and
+  1 TiB clear of the image area, as the shadow layout keeps ordinary
+  reservations below its image-map pool.  Image views, WoW64 processes,
+  explicit ceilings (ZeroBits, HighestEndingAddress) and the shadow layout are
+  unchanged.
+
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 04f2f32..0647bfa 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -307,6 +307,9 @@ struct _KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
+ #define PROTONMAC_FIXED_IDENTITY_IMAGE_ENV "PROTONMAC_FIXED_IDENTITY_IMAGE_V1"
+ #define PROTONMAC_PE_SHARED_SUBPAGE_PRIVATE_ENV "PROTONMAC_PE_SHARED_SUBPAGE_PRIVATE_V1"
+ #define PROTONMAC_KUSER_SHARED_DATA UINT64_C(0x000000007ffe0000)
++/* Top of unbounded 64-bit Native4K private top-down views: 111 TiB, 1 TiB below
++   the PE image area that Wine fills downward from 112 TiB (Wine 0631). */
++#define PROTONMAC_NATIVE4K_X64_PRIVATE_TOP_V1 UINT64_C(0x00006f0000000000)
+ #define PROTONMAC_SHADOW_GENERATION UINT64_C(2)
+ #define PROTONMAC_HOST_ALLOCATION_FLOOR UINT64_C(0x0000000400000000)
+ #define PROTONMAC_SHADOW_APERTURE_HINT UINT64_C(0x0000010000000000)
+@@ -10762,6 +10765,34 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+          * fixed-base path above. */
+         if (protonmac_shadow_enabled && (void *)PROTONMAC_IMAGE_MAP_POOL_BASE_V1 < end)
+             end = (void *)PROTONMAC_IMAGE_MAP_POOL_BASE_V1;
++#if defined(__APPLE__) && defined(__aarch64__)
++        /* ProtonMac (Wine 0631): only the native 4 KiB layout lets a 64-bit
++         * process map its low 4 GiB, and Wine's reserved low area then served
++         * unbounded MEM_TOP_DOWN requests from just below 2 GiB downward.  FEX
++         * asks for top-down placement precisely to keep the low range free
++         * (its 512 MiB per-thread lookup caches; programs such as LuaJIT need
++         * memory below 4 GiB).  Measured on core0245: 1.3 GiB of the low 4 GiB
++         * was used before any guest allocation and 1.9 GiB after three threads.
++         *
++         * Search above 4 GiB, but keep these private views below
++         * PROTONMAC_NATIVE4K_X64_PRIVATE_TOP_V1.  PE images are mapped
++         * top-down from just below 112 TiB, and hook libraries (Steam's
++         * webhelper renderer: "Could not find page for trampoline in +/- 2GB
++         * range of function to hook") need free memory within 2 GiB of the
++         * functions they patch.  Placing FEX's per-thread caches top-down from
++         * the top of the user range filled every such window and the renderer
++         * crashed (EXCEPTION_BREAKPOINT).  This mirrors the shadow layout,
++         * which keeps ordinary reservations below its image-map pool.  Image
++         * views and explicit ceilings are unchanged. */
++        if (!(vprot & SEC_IMAGE) && top_down && !limit_high && !is_wow64() && !protonmac_shadow_enabled &&
++            host_page_size == 4096 && start < (void *)limit_4g && end > (void *)limit_4g)
++        {
++            start = (void *)limit_4g;
++            if (end > (void *)PROTONMAC_NATIVE4K_X64_PRIVATE_TOP_V1 &&
++                (void *)PROTONMAC_NATIVE4K_X64_PRIVATE_TOP_V1 > start)
++                end = (void *)PROTONMAC_NATIVE4K_X64_PRIVATE_TOP_V1;
++        }
++#endif
+         if (start >= end)
+         {
+             protonmac_namer_mark( "search band empty: start %p end %p host_size %p "
+@@ -15759,9 +15790,17 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T
+ 
+     if ((view = find_view( base, size )))
+     {
++        /* ProtonMac (Wine 0631): Windows never lets a process change the
++           protection of KUSER_SHARED_DATA.  The shadow layout refuses it
++           through its KUSER-only provider; the native 4 KiB layout maps an
++           ordinary view there, which upstream Wine would let a guest make
++           writable. */
++        if (!protonmac_shadow_enabled && (char *)base < (char *)user_shared_data + page_size &&
++            (char *)base + size > (char *)user_shared_data)
++            status = STATUS_INVALID_PAGE_PROTECTION;
+         /* Only the private loader scope may mutate this unpublished image.
+            Ordinary NtProtect calls cannot observe or extend the RW+NX window. */
+-        if (protonmac_is_shadow_view( view ) && !protonmac_x64_low_window() &&
++        else if (protonmac_is_shadow_view( view ) && !protonmac_x64_low_window() &&
+             !protonmac_wow64_mutable_update_owned_locked())
+             status = STATUS_INVALID_DEVICE_STATE;
+         else if (view->relocation_scope)

@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac compatibility audit <noreply@protonmac.invalid>
+Date: Mon, 23 Nov 2026 00:00:00 +0000
+Subject: [PATCH] dxgi: report the native Apple GPU-family device ID
+
+On Apple Silicon, Wine's macdrv uses the highest Metal Apple GPU family as
+the adapter PCI device ID.  DXMT instead reports zero.  Some consumers use
+the DXGI pair to identify the display adapter, so query the Metal device that
+already backs this adapter and expose that same family identifier for the
+native Apple vendor only.
+
+The explicit dxgi.customDeviceId override remains authoritative.  A spoofed
+Nvidia vendor (or any other non-Apple vendor) retains the historic zero
+fallback rather than receiving an Apple family identifier.
+---
+ src/dxgi/dxgi_adapter.cpp | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/src/dxgi/dxgi_adapter.cpp b/src/dxgi/dxgi_adapter.cpp
+--- a/src/dxgi/dxgi_adapter.cpp
++++ b/src/dxgi/dxgi_adapter.cpp
+@@ -23,10 +23,22 @@
+   return std::bit_cast<LUID>(__builtin_bswap64(device.registryID()));
+ }
+ 
++// macdrv uses the highest supported Apple GPU family for the PCI device ID on
++// Apple Silicon. Query the same Metal device that backs this DXGI adapter.
++static UINT GetAppleFamilyDeviceId(WMT::Device device) {
++  UINT id = 0;
++  for (UINT family = WMTGPUFamilyApple1; family < WMTGPUFamilyMac1; ++family) {
++    if (!device.supportsFamily(static_cast<WMTGPUFamily>(family)))
++      break;
++    id = family;
++  }
++  return id;
++}
++
+ class MTLDXGIAdapter : public MTLDXGIObject<IMTLDXGIAdapter> {
+ public:
+   MTLDXGIAdapter(WMT::Device device, IDXGIFactory *factory, Config &config)
+-      : device_(device), factory_(factory), options_(config) {
++      : device_(device), apple_device_id_(GetAppleFamilyDeviceId(device)), factory_(factory), options_(config) {
+     D3DKMT_OPENADAPTERFROMLUID open = {};
+     open.AdapterLuid = GetAdapterLuid(device_);
+     if (D3DKMTOpenAdapterFromLuid(&open))
+@@ -168,7 +180,7 @@
+     if (options_.customDeviceId >= 0) {
+       pDesc->DeviceId = options_.customDeviceId;
+     } else {
+-      pDesc->DeviceId = 0;
++      pDesc->DeviceId = pDesc->VendorId == 0x106B ? apple_device_id_ : 0;
+     }
+ 
+     pDesc->SubSysId = 0;
+@@ -292,6 +304,7 @@
+ 
+ private:
+   WMT::Reference<WMT::Device> device_;
++  const UINT apple_device_id_;
+   D3DKMT_HANDLE local_kmt_ = 0;
+   Com<IDXGIFactory> factory_;
+   DxgiOptions options_;

@@ -1,0 +1,184 @@
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -59,6 +59,7 @@
+ #include "wine/debug.h"
+ #include "wine/protonmac_shadow_address_v1.h"
+ #include "wine/protonmac_wow64_native_codepage_v1.h"
++#include "wine/protonmac_wow64_native_locale_v1.h"
+ #include "unix_private.h"
+ #include "locale_private.h"
+ #include "error.h"
+@@ -2328,25 +2329,78 @@ NTSTATUS virtual_protonmac_get_wow64_native_codepage_v1( WORD codepage, void **p
+ }
+ 
+ 
+-/**************************************************************************
+- *      NtInitializeNlsFiles  (NTDLL.@)
+- */
+-NTSTATUS WINAPI NtInitializeNlsFiles( void **ptr, LCID *lcid, LARGE_INTEGER *size )
++static NTSTATUS open_locale_section( HANDLE *handle )
+ {
+     const char *dir = build_dir ? build_dir : data_dir;
+     char *path;
+-    HANDLE handle, file;
+-    SIZE_T mapsize;
++    HANDLE file;
+     NTSTATUS status;
+ 
+     if (asprintf( &path, "%s/nls/locale.nls", dir ) == -1) return STATUS_NO_MEMORY;
+     status = open_nls_data_file( path, system_dir, &file );
+     free( path );
+-    if (!status)
++    if (status) return status;
++    status = NtCreateSection( handle, SECTION_MAP_READ, NULL, NULL, PAGE_READONLY, SEC_COMMIT, file );
++    NtClose( file );
++    return status;
++}
++
++
++/* Same admission as the codepage mapper above: the locale table is only
++ * readable by native consumers, so it must not be requested through the
++ * logical guest range that map_section() asks for. */
++NTSTATUS virtual_protonmac_get_wow64_native_locale_v1( void **ptr, SIZE_T *size, LCID *lcid )
++{
++#if defined(__APPLE__) && defined(__aarch64__)
++    HANDLE handle;
++    void *base = NULL;
++    SIZE_T mapped_size = 0;
++    NTSTATUS status;
++
++    if (!ptr || !size || !lcid) return STATUS_INVALID_PARAMETER;
++    *ptr = NULL;
++    *size = 0;
++    *lcid = 0;
++
++    if (!is_wow64() || !protonmac_get_wow64_shadow_address_provider_v1())
++        return STATUS_NOT_SUPPORTED;
++
++    if ((status = open_locale_section( &handle ))) return status;
++    status = NtMapViewOfSectionEx( handle, NtCurrentProcess(), &base, NULL, &mapped_size,
++                                   0, PAGE_READONLY, NULL, 0 );
++    NtClose( handle );
++    if (status) return status;
++
++    if (!base || (ULONG_PTR)base < PM_SHADOW_IDENTITY_FLOOR_V1 || !mapped_size ||
++        mapped_size > ~(ULONG_PTR)0 - (ULONG_PTR)base)
+     {
+-        status = NtCreateSection( &handle, SECTION_MAP_READ, NULL, NULL, PAGE_READONLY, SEC_COMMIT, file );
+-        NtClose( file );
++        if (base) NtUnmapViewOfSection( NtCurrentProcess(), base );
++        return STATUS_INVALID_DEVICE_STATE;
+     }
++
++    *ptr = base;
++    *size = mapped_size;
++    *lcid = system_lcid;
++    return STATUS_SUCCESS;
++#else
++    (void)ptr;
++    (void)size;
++    (void)lcid;
++    return STATUS_NOT_SUPPORTED;
++#endif
++}
++
++
++/**************************************************************************
++ *      NtInitializeNlsFiles  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtInitializeNlsFiles( void **ptr, LCID *lcid, LARGE_INTEGER *size )
++{
++    HANDLE handle;
++    SIZE_T mapsize;
++    NTSTATUS status;
++
++    status = open_locale_section( &handle );
+     if (!status)
+     {
+         status = map_section( handle, ptr, &mapsize, PAGE_READONLY );
+diff --git a/dlls/win32u/font.c b/dlls/win32u/font.c
+--- a/dlls/win32u/font.c
++++ b/dlls/win32u/font.c
+@@ -44,6 +44,7 @@
+ #include "wine/rbtree.h"
+ #include "wine/debug.h"
+ #include "wine/protonmac_wow64_native_codepage_v1.h"
++#include "wine/protonmac_wow64_native_locale_v1.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(font);
+ 
+@@ -3557,6 +3558,7 @@ const NLS_LOCALE_DATA *get_locale_data( LCID lcid )
+     if (!locale_table)
+     {
+         LARGE_INTEGER size;
++        SIZE_T native_size;
+         void *addr;
+         LCID lcid;
+         NTSTATUS status;
+@@ -3572,7 +3574,8 @@ const NLS_LOCALE_DATA *get_locale_data( LCID lcid )
+             UINT scripts;
+         } *header;
+ 
+-        status = NtInitializeNlsFiles( &addr, &lcid, &size );
++        status = virtual_protonmac_get_wow64_native_locale_v1( &addr, &native_size, &lcid );
++        if (status == STATUS_NOT_SUPPORTED) status = NtInitializeNlsFiles( &addr, &lcid, &size );
+         if (status)
+         {
+             ERR( "Failed to load nls file\n" );
+diff --git a/dlls/winemac.drv/keyboard.c b/dlls/winemac.drv/keyboard.c
+--- a/dlls/winemac.drv/keyboard.c
++++ b/dlls/winemac.drv/keyboard.c
+@@ -33,6 +33,7 @@
+ #include "macdrv.h"
+ #include "winuser.h"
+ #include "wine/server.h"
++#include "wine/protonmac_wow64_native_locale_v1.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(keyboard);
+ WINE_DECLARE_DEBUG_CHANNEL(key);
+@@ -414,8 +415,12 @@ static DWORD get_lcid(CFStringRef lang)
+         } *header;
+         LCID system_lcid;
+         LARGE_INTEGER size;
++        SIZE_T native_size;
++        NTSTATUS status;
+ 
+-        if (NtInitializeNlsFiles((void **)&header, &system_lcid, &size))
++        status = virtual_protonmac_get_wow64_native_locale_v1((void **)&header, &native_size, &system_lcid);
++        if (status == STATUS_NOT_SUPPORTED) status = NtInitializeNlsFiles((void **)&header, &system_lcid, &size);
++        if (status)
+         {
+             ERR("NtInitializeNlsFiles failed\n");
+             return 0;
+diff --git a/include/Makefile.in b/include/Makefile.in
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1143,6 +1143,7 @@ SOURCES = \
+ 	wine/protonmac_wow64_gdi_shared_v1.h \
+ 	wine/protonmac_wow64_dc_attr_v1.h \
+ 	wine/protonmac_wow64_native_codepage_v1.h \
++	wine/protonmac_wow64_native_locale_v1.h \
+ 	wine/protonmac_wow64_internal_mutation_v1.h \
+ 	wine/protonmac_wow64_user_callback_v1.h \
+ 	wine/protonmac_wow64_apc_v1.h \
+diff --git a/include/wine/protonmac_wow64_native_locale_v1.h b/include/wine/protonmac_wow64_native_locale_v1.h
+new file mode 100644
+--- /dev/null
++++ b/include/wine/protonmac_wow64_native_locale_v1.h
+@@ -0,0 +1,15 @@
++/* ProtonMac native WoW64 locale mapping, version 1.
++ * This is an ntdll.so-to-native-module private interface, not a PE export. */
++#ifndef __WINE_PROTONMAC_WOW64_NATIVE_LOCALE_V1_H
++#define __WINE_PROTONMAC_WOW64_NATIVE_LOCALE_V1_H
++
++#include "winnt.h"
++
++/* Maps the locale NLS table for native consumers only.  On success the
++ * returned range is native-high and read-only; guest NLS mappings continue
++ * to use NtInitializeNlsFiles().  STATUS_NOT_SUPPORTED means this is not a
++ * shadow-addressed WoW64 process and the caller must use the public path. */
++__attribute__((visibility("default")))
++NTSTATUS virtual_protonmac_get_wow64_native_locale_v1( void **ptr, SIZE_T *size, LCID *lcid );
++
++#endif

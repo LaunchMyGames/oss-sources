@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac d3d12 helper <noreply@anthropic.com>
+Date: Wed, 11 Nov 2026 09:20:00 +0000
+Subject: [PATCH] d3d12: report SM 6.6 and 64-bit atomics per Apple GPU family
+
+UE5 decides whether Nanite runs from the shader model and the D3D12 64-bit
+atomic caps.  Report them where Metal runs the atomics UE5 uses:
+
+- Apple9 and later: SM 6.6, OPTIONS9.AtomicInt64OnTypedResourceSupported
+  and OPTIONS11.AtomicInt64OnDescriptorHeapResourceSupported.
+- Apple8 (M2): the same only when opted in per game (UE5 recipes), with
+  "d3d12.atomic64MinMaxOnly = True" in the game's dxmt.conf (its working
+  directory; a recipe Component can stage it) or the environment variable
+  DXMT_D3D12_ATOMIC64_MINMAX_ONLY=1; otherwise SM 6.5 and nothing reported,
+  and UE5 renders its fallback meshes.
+- Apple7 (M1): SM 6.5, nothing reported.
+- AtomicInt64OnGroupSharedSupported is never reported: Metal has no
+  threadgroup 64-bit atomics on any family.
+
+Deviation, deliberately: SM 6.6 requires the whole set of 64-bit atomics on
+raw and structured buffers, and Metal (MSL up to 4.0, on Apple9 as on
+Apple8) offers only unsigned min/max that return nothing.  Where SM 6.6 is
+reported, a shader using any other 64-bit atomic (add, exchange,
+compare-exchange, and/or/xor, signed min/max, or reading the original value)
+has its pipeline refused at creation with the converter's reason in the log.
+OPTIONS9 and OPTIONS11 used to fail with E_NOTIMPL; they now succeed with
+the answers above (mesh-shader and wave-MMA fields FALSE / not supported).
+One log line per process records the decision.
+
+dxilprobe step 47 on a core0284 clone with 0046/0047 (Apple M3 Max) reports
+SM 0x66 and both atomic caps (FAIL before: SM 0x65, OPTIONS9/11 E_NOTIMPL).
+With DXMT_D3D12_ATOMIC64_FAMILY=8 nothing is reported and the atomics still
+run; adding DXMT_D3D12_ATOMIC64_MINMAX_ONLY=1, a dxmt.conf in the working
+directory or DXMT_CONFIG reports them; with =7 nothing is reported (opt-in
+or not) and the atomic pipelines are refused.  The full dxilprobe (53 steps)
+gives 52 pass + 1 skip in each mode (step 37: FL 12_0 not reported yet),
+Apple7 51 + 2 skip.
+---
+ src/d3d12/d3d12_device.cpp | 61 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 59 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -26,6 +26,7 @@
+ #include "dxgi_interfaces.h"
+ #include "dxmt_format.hpp"
+ #include "log/log.hpp"
++#include "config/config.hpp"
+ #include <map>
+ #include <atomic>
+ #include <mutex>
+@@ -72,6 +73,40 @@
+     cached = family;
+   }
+   return family;
++}
++
++/*
++ * Whether the device reports SM 6.6 with 64-bit atomics (OPTIONS9.AtomicInt64OnTypedResourceSupported,
++ * OPTIONS11.AtomicInt64OnDescriptorHeapResourceSupported): Apple9 and later; Apple8 only when opted in, per
++ * game (for UE5's Nanite), with DXMT_D3D12_ATOMIC64_MINMAX_ONLY=1 or "d3d12.atomic64MinMaxOnly = True" in the
++ * game's dxmt.conf; never Apple7. Metal's only 64-bit atomics are unsigned min/max, on every family that has
++ * them, so a shader using another 64-bit atomic is refused at pipeline creation (logged) even where SM 6.6 is
++ * reported, and groupshared 64-bit atomics are never reported (Metal has no threadgroup 64-bit atomics).
++ */
++static bool
++D3D12Atomic64Reported(WMT::Device Device) {
++  static int reported = -1;
++  if (reported < 0) {
++    uint32_t family = D3D12Atomic64Family(Device);
++    char value[8] = "";
++    bool opt_in = (GetEnvironmentVariableA("DXMT_D3D12_ATOMIC64_MINMAX_ONLY", value, sizeof(value)) && value[0] == '1') ||
++                  Config::getInstance().getOption<bool>("d3d12.atomic64MinMaxOnly", false);
++    if (!DXILAvailable()) {
++      reported = 0;
++    } else if (family >= 9) {
++      reported = 1;
++      WARN("D3D12: SM 6.6 reported, 64-bit atomics: unsigned min/max only (Apple", family, ")");
++    } else if (family == 8 && opt_in) {
++      reported = 1;
++      WARN("D3D12: SM 6.6 reported on Apple8 (opted in), 64-bit atomics: unsigned min/max only");
++    } else {
++      reported = 0;
++      WARN("D3D12: SM 6.5: 64-bit atomics not reported on Apple", family,
++           family == 8 ? " (DXMT_D3D12_ATOMIC64_MINMAX_ONLY=1 or d3d12.atomic64MinMaxOnly reports them)"
++                       : " (none on this GPU)");
++    }
++  }
++  return reported;
+ }
+ 
+ 
+@@ -361,8 +396,10 @@
+       if (DataSize != sizeof(D3D12_FEATURE_DATA_SHADER_MODEL))
+         return E_INVALIDARG;
+       auto *sm = reinterpret_cast<D3D12_FEATURE_DATA_SHADER_MODEL *>(pFeatureData);
+-      /* SM 6.5: DXIL through the converter (dxil2msl.h). Not 6.6: that needs 64-bit atomics. */
+-      D3D_SHADER_MODEL supported = DXILAvailable() ? (D3D_SHADER_MODEL)0x65 : D3D_SHADER_MODEL_5_1;
++      /* SM 6.5: DXIL through the converter (dxil2msl.h). 6.6 needs 64-bit atomics: D3D12Atomic64Reported. */
++      D3D_SHADER_MODEL supported = !DXILAvailable()               ? D3D_SHADER_MODEL_5_1
++                                   : D3D12Atomic64Reported(metal) ? (D3D_SHADER_MODEL)0x66
++                                                                  : (D3D_SHADER_MODEL)0x65;
+       if (sm->HighestShaderModel > supported || sm->HighestShaderModel < D3D_SHADER_MODEL_5_1)
+         sm->HighestShaderModel = supported;
+       return S_OK;
+@@ -483,6 +520,26 @@
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS7 *>(pFeatureData);
+       out->MeshShaderTier = D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+       out->SamplerFeedbackTier = D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS9: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS9))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS9 *>(pFeatureData);
++      out->MeshShaderPipelineStatsSupported = FALSE;
++      out->MeshShaderSupportsFullRangeRenderTargetArrayIndex = FALSE;
++      out->AtomicInt64OnTypedResourceSupported = D3D12Atomic64Reported(metal);
++      out->AtomicInt64OnGroupSharedSupported = FALSE; /* Metal has no threadgroup 64-bit atomics */
++      out->DerivativesInMeshAndAmplificationShadersSupported = FALSE;
++      out->WaveMMATier = D3D12_WAVE_MMA_TIER_NOT_SUPPORTED;
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS11: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS11))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS11 *>(pFeatureData);
++      /* converted DXIL reads every descriptor from the heap: heap resources are no different */
++      out->AtomicInt64OnDescriptorHeapResourceSupported = D3D12Atomic64Reported(metal);
+       return S_OK;
+     }
+     case D3D12_FEATURE_SHADER_CACHE: {
+-- 
+2.50.1 (Apple Git-155)
+

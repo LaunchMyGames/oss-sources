@@ -1,0 +1,405 @@
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 90d5384..d0ccef0 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -79,6 +79,8 @@ SYSTEM_DLL_INIT_BLOCK LdrSystemDllInitBlock = { 0xf0 };
+ void *__wine_syscall_dispatcher = NULL;
+ unixlib_handle_t __wine_unixlib_handle = 0;
+ void *__wine_protonmac_shadow_address_provider_v1 = NULL;
++void *__wine_protonmac_wow64_shadow_address_provider_v1 = NULL;
++BOOL __wine_protonmac_shadow_required_v1 = FALSE;
+ 
+ /* windows directory */
+ const WCHAR windows_dir[] = L"C:\\windows";
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index cf08ead..486771f 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1770,6 +1770,8 @@
+ @ extern -private __wine_unixlib_handle
+ @ extern __wine_protonmac_kuser_shared_data_v1 user_shared_data
+ @ extern -private -arch=arm64ec __wine_protonmac_shadow_address_provider_v1
++@ extern -private __wine_protonmac_wow64_shadow_address_provider_v1
++@ extern -private __wine_protonmac_shadow_required_v1
+ 
+ # Debugging
+ @ stdcall -norelay __wine_dbg_write(ptr long)
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+index 59ef05c..430f406 100644
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -1672,13 +1672,15 @@ static inline DWORD append_string( void **ptr, const RTL_USER_PROCESS_PARAMETERS
+ }
+ 
+ #ifdef _WIN64
+-static inline void dup_unicode_string( const UNICODE_STRING *src, WCHAR **dst, UNICODE_STRING32 *str )
++static inline void dup_unicode_string( const UNICODE_STRING *src, WCHAR **dst, const void *native_base,
++                                       ULONG_PTR target_base, UNICODE_STRING32 *str )
+ #else
+-static inline void dup_unicode_string( const UNICODE_STRING *src, WCHAR **dst, UNICODE_STRING64 *str )
++static inline void dup_unicode_string( const UNICODE_STRING *src, WCHAR **dst, const void *native_base,
++                                       ULONG_PTR target_base, UNICODE_STRING64 *str )
+ #endif
+ {
+     if (!src->Buffer) return;
+-    str->Buffer = PtrToUlong( *dst );
++    str->Buffer = target_base + ((const char *)*dst - (const char *)native_base);
+     str->Length = src->Length;
+     str->MaximumLength = src->MaximumLength;
+     memcpy( *dst, src->Buffer, src->MaximumLength );
+@@ -1770,6 +1772,8 @@ static void *build_wow64_parameters( const RTL_USER_PROCESS_PARAMETERS *params )
+ #endif
+     NTSTATUS status;
+     WCHAR *dst;
++    ULONG_PTR target_base;
++    BOOL shadow_staging = FALSE;
+     SIZE_T size = (sizeof(*wow64_params)
+                    + params->CurrentDirectory.DosPath.MaximumLength
+                    + params->DllPath.MaximumLength
+@@ -1781,9 +1785,27 @@ static void *build_wow64_parameters( const RTL_USER_PROCESS_PARAMETERS *params )
+                    + ((params->RuntimeInfo.MaximumLength + 1) & ~1)
+                    + params->EnvironmentSize);
+ 
+-    status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&wow64_params, limit_2g - 1, &size,
+-                                      MEM_COMMIT, PAGE_READWRITE );
+-    assert( !status );
++#ifdef _WIN64
++    status = virtual_protonmac_alloc_low_shadow( &size, PAGE_READWRITE, limit_2g - 1,
++                                                 &target_base );
++    if (!status)
++    {
++        if (!(wow64_params = calloc( 1, size ))) status = STATUS_NO_MEMORY;
++        else shadow_staging = TRUE;
++    }
++    else if (status == STATUS_NOT_SUPPORTED)
++#endif
++    {
++        status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&wow64_params,
++                                          limit_2g - 1, &size, MEM_COMMIT, PAGE_READWRITE );
++        target_base = (ULONG_PTR)wow64_params;
++    }
++    if (status)
++    {
++        ERR( "failed to allocate WoW64 process parameters, status %08x\n", status );
++        NtTerminateProcess( NtCurrentProcess(), status );
++        return NULL;
++    }
+ 
+     wow64_params->AllocationSize  = size;
+     wow64_params->Size            = size;
+@@ -1806,18 +1828,36 @@ static void *build_wow64_parameters( const RTL_USER_PROCESS_PARAMETERS *params )
+     wow64_params->ProcessGroupId  = params->ProcessGroupId;
+ 
+     dst = (WCHAR *)(wow64_params + 1);
+-    dup_unicode_string( &params->CurrentDirectory.DosPath, &dst, &wow64_params->CurrentDirectory.DosPath );
+-    dup_unicode_string( &params->DllPath, &dst, &wow64_params->DllPath );
+-    dup_unicode_string( &params->ImagePathName, &dst, &wow64_params->ImagePathName );
+-    dup_unicode_string( &params->CommandLine, &dst, &wow64_params->CommandLine );
+-    dup_unicode_string( &params->WindowTitle, &dst, &wow64_params->WindowTitle );
+-    dup_unicode_string( &params->Desktop, &dst, &wow64_params->Desktop );
+-    dup_unicode_string( &params->ShellInfo, &dst, &wow64_params->ShellInfo );
+-    dup_unicode_string( &params->RuntimeInfo, &dst, &wow64_params->RuntimeInfo );
+-
+-    wow64_params->Environment = PtrToUlong( dst );
++    dup_unicode_string( &params->CurrentDirectory.DosPath, &dst, wow64_params, target_base,
++                        &wow64_params->CurrentDirectory.DosPath );
++    dup_unicode_string( &params->DllPath, &dst, wow64_params, target_base, &wow64_params->DllPath );
++    dup_unicode_string( &params->ImagePathName, &dst, wow64_params, target_base,
++                        &wow64_params->ImagePathName );
++    dup_unicode_string( &params->CommandLine, &dst, wow64_params, target_base,
++                        &wow64_params->CommandLine );
++    dup_unicode_string( &params->WindowTitle, &dst, wow64_params, target_base,
++                        &wow64_params->WindowTitle );
++    dup_unicode_string( &params->Desktop, &dst, wow64_params, target_base, &wow64_params->Desktop );
++    dup_unicode_string( &params->ShellInfo, &dst, wow64_params, target_base, &wow64_params->ShellInfo );
++    dup_unicode_string( &params->RuntimeInfo, &dst, wow64_params, target_base,
++                        &wow64_params->RuntimeInfo );
++
++    wow64_params->Environment = target_base + ((const char *)dst - (const char *)wow64_params);
+     wow64_params->EnvironmentSize = params->EnvironmentSize;
+     memcpy( dst, params->Environment, params->EnvironmentSize );
++
++    if (shadow_staging)
++    {
++        status = virtual_protonmac_copy_to_low_shadow( target_base, wow64_params, size );
++        free( wow64_params );
++        if (status)
++        {
++            ERR( "failed to publish WoW64 process parameters, status %08x\n", status );
++            NtTerminateProcess( NtCurrentProcess(), status );
++            return NULL;
++        }
++        return (void *)target_base;
++    }
+     return wow64_params;
+ }
+ 
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 95fe0d2..b71fae4 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1601,12 +1601,18 @@ static void load_ntdll_functions( HMODULE module )
+     else *p__wine_unix_call_dispatcher = __wine_unix_call_dispatcher;
+     if (shadow_provider)
+     {
++        BOOL *shadow_required = (void *)find_named_export(
++            module, exports, "__wine_protonmac_shadow_required_v1" );
++        void **wow64_provider = (void *)find_named_export(
++            module, exports, "__wine_protonmac_wow64_shadow_address_provider_v1" );
+         void **kuser = (void *)find_named_export( module, exports,
+                                                   "__wine_protonmac_kuser_shared_data_v1" );
+ 
+-        if (!kuser)
+-            fatal_error( "ntdll is missing the ProtonMac KUSER alias export\n" );
++        if (!kuser || !shadow_required || !wow64_provider)
++            fatal_error( "ntdll is missing a ProtonMac shadow bootstrap export\n" );
+         *kuser = user_shared_data;
++        *shadow_required = TRUE;
++        *wow64_provider = (void *)protonmac_get_wow64_shadow_address_provider_v1();
+         if (is_arm64ec())
+         {
+             void **provider = (void *)find_named_export(
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 571aa19..c9f0d6b 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -224,6 +224,10 @@ extern struct _KUSER_SHARED_DATA *user_shared_data;
+ extern ULONG process_cookie;
+ 
+ extern const void *protonmac_get_shadow_address_provider_v1(void);
++extern const void *protonmac_get_wow64_shadow_address_provider_v1(void);
++extern NTSTATUS virtual_protonmac_alloc_low_shadow( SIZE_T *size, ULONG protect,
++                                                    ULONG_PTR limit_high, ULONG_PTR *guest_base );
++extern NTSTATUS virtual_protonmac_copy_to_low_shadow( ULONG_PTR guest_base, const void *src, SIZE_T size );
+ 
+ extern void init_environment(void);
+ extern void init_startup_info(void);
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index d964ee0..6ea1682 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -247,6 +247,9 @@ static BOOL protonmac_shadow_published;
+ static uintptr_t protonmac_shadow_aperture_base;
+ static uintptr_t protonmac_shadow_kuser_host;
+ static PMShadowProviderV1 protonmac_shadow_provider;
++static ULONG_PTR protonmac_wow64_params_guest;
++static SIZE_T protonmac_wow64_params_size;
++static UINT64 protonmac_wow64_bootstrap_generation;
+ 
+ /* TEB allocation blocks */
+ static void *teb_block;
+@@ -969,6 +972,112 @@ const void *protonmac_get_shadow_address_provider_v1(void)
+     return &protonmac_shadow_provider;
+ }
+ 
++/* The mutable WoW64 provider must not be published until FEX can quiesce every
++ * translated access across map/protect/unmap epochs.  V1 has no read-lease
++ * callback, so the first safe Wine slice only prepares bootstrap pages before
++ * the CPU backend starts and deliberately fails the later provider handoff. */
++const void *protonmac_get_wow64_shadow_address_provider_v1(void)
++{
++    return NULL;
++}
++
++NTSTATUS virtual_protonmac_alloc_low_shadow( SIZE_T *size_ptr, ULONG protect,
++                                             ULONG_PTR limit_high, ULONG_PTR *guest_base )
++{
++    SIZE_T size, host_size, page_count;
++    ULONG_PTR limit_end, top, base;
++    uintptr_t host;
++    sigset_t sigset;
++    size_t i;
++
++    if (!protonmac_shadow_enabled) return STATUS_NOT_SUPPORTED;
++    if (!size_ptr || !guest_base || !*size_ptr || protect != PAGE_READWRITE)
++        return STATUS_INVALID_PARAMETER;
++    if (*size_ptr > ~(SIZE_T)0 - page_mask) return STATUS_INVALID_PARAMETER;
++    size = ROUND_SIZE( 0, *size_ptr, page_mask );
++    if (!size || size > PROTONMAC_KUSER_SHARED_DATA - 0x10000)
++        return STATUS_NO_MEMORY;
++    if (limit_high == ~(ULONG_PTR)0) limit_end = limit_high;
++    else limit_end = limit_high + 1;
++    top = min( limit_end, (ULONG_PTR)PROTONMAC_KUSER_SHARED_DATA );
++    if (top <= size + 0x10000) return STATUS_NO_MEMORY;
++    base = (top - size) & ~granularity_mask;
++    if (base < 0x10000 || base > top || size > top - base)
++        return STATUS_NO_MEMORY;
++
++    page_count = size / PM_SHADOW_GUEST_PAGE_SIZE_V1;
++    if (page_count > ~(SIZE_T)0 / PM_SHADOW_HOST_SLOT_SIZE_V1)
++        return STATUS_NO_MEMORY;
++    host_size = page_count * PM_SHADOW_HOST_SLOT_SIZE_V1;
++    host = protonmac_shadow_aperture_base +
++           ((base >> 12) << 14);
++    if (host < protonmac_shadow_aperture_base ||
++        host_size > protonmac_shadow_aperture_base + PM_SHADOW_APERTURE_SIZE_V1 - host)
++        return STATUS_NO_MEMORY;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (protonmac_wow64_params_size)
++    {
++        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++        return STATUS_CONFLICTING_ADDRESSES;
++    }
++    if (mprotect( (void *)host, host_size, PROT_READ | PROT_WRITE ))
++    {
++        NTSTATUS status = errno == ENOMEM ? STATUS_NO_MEMORY : STATUS_ACCESS_DENIED;
++        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++        return status;
++    }
++
++    /* Only the first 4 KiB of each 16 KiB slot is logically addressable. */
++    for (i = 0; i < page_count; ++i)
++        memset( (void *)(host + i * PM_SHADOW_HOST_SLOT_SIZE_V1), 0,
++                PM_SHADOW_GUEST_PAGE_SIZE_V1 );
++    protonmac_wow64_params_guest = base;
++    protonmac_wow64_params_size = size;
++    protonmac_wow64_bootstrap_generation += 2;
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++
++    *size_ptr = size;
++    *guest_base = base;
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS virtual_protonmac_copy_to_low_shadow( ULONG_PTR guest_base, const void *src, SIZE_T size )
++{
++    const BYTE *source = src;
++    ULONG_PTR current, end;
++    sigset_t sigset;
++
++    if (!protonmac_shadow_enabled) return STATUS_NOT_SUPPORTED;
++    if (!src || !size || guest_base > ~(ULONG_PTR)0 - size)
++        return STATUS_INVALID_PARAMETER;
++    end = guest_base + size;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (!protonmac_wow64_params_size || guest_base < protonmac_wow64_params_guest ||
++        end > protonmac_wow64_params_guest + protonmac_wow64_params_size)
++    {
++        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++        return STATUS_NOT_MAPPED_VIEW;
++    }
++
++    current = guest_base;
++    while (current < end)
++    {
++        const SIZE_T page_offset = current & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1);
++        const SIZE_T chunk = min( end - current,
++                                  PM_SHADOW_GUEST_PAGE_SIZE_V1 - page_offset );
++        const uintptr_t host = protonmac_shadow_aperture_base +
++                               ((current >> 12) << 14) + page_offset;
++
++        memcpy( (void *)host, source, chunk );
++        current += chunk;
++        source += chunk;
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return STATUS_SUCCESS;
++}
++
+ __attribute__((visibility("default")))
+ const struct _KUSER_SHARED_DATA *protonmac_get_kuser_shared_data_v1(void)
+ {
+@@ -7158,7 +7267,18 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
+     if (protonmac_shadow_enabled && base < (char *)PM_SHADOW_IDENTITY_FLOOR_V1)
+     {
+         info->BaseAddress = base;
+-        if (base == (void *)PROTONMAC_KUSER_SHARED_DATA)
++        if (protonmac_wow64_params_size &&
++            base >= (char *)protonmac_wow64_params_guest &&
++            base < (char *)protonmac_wow64_params_guest + protonmac_wow64_params_size)
++        {
++            info->AllocationBase = (void *)protonmac_wow64_params_guest;
++            info->AllocationProtect = PAGE_READWRITE;
++            info->RegionSize = (char *)protonmac_wow64_params_guest +
++                               protonmac_wow64_params_size - base;
++            info->State = MEM_COMMIT;
++            info->Protect = PAGE_READWRITE;
++        }
++        else if (base == (void *)PROTONMAC_KUSER_SHARED_DATA)
+         {
+             info->AllocationBase = base;
+             info->AllocationProtect = PAGE_READONLY;
+@@ -7168,10 +7288,16 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
+         }
+         else
+         {
+-            const uintptr_t low_region = base < (char *)PROTONMAC_KUSER_SHARED_DATA ? 0 :
++            const uintptr_t params_start = protonmac_wow64_params_size ?
++                protonmac_wow64_params_guest : PROTONMAC_KUSER_SHARED_DATA;
++            const uintptr_t params_end = protonmac_wow64_params_guest +
++                protonmac_wow64_params_size;
++            const uintptr_t low_region = base < (char *)params_start ? 0 :
++                base < (char *)PROTONMAC_KUSER_SHARED_DATA ? params_end :
+                 PROTONMAC_KUSER_SHARED_DATA + PM_SHADOW_GUEST_PAGE_SIZE_V1;
+-            const uintptr_t low_end = base < (char *)PROTONMAC_KUSER_SHARED_DATA ?
+-                PROTONMAC_KUSER_SHARED_DATA : PM_SHADOW_IDENTITY_FLOOR_V1;
++            const uintptr_t low_end = base < (char *)params_start ? params_start :
++                base < (char *)PROTONMAC_KUSER_SHARED_DATA ? PROTONMAC_KUSER_SHARED_DATA :
++                PM_SHADOW_IDENTITY_FLOOR_V1;
+ 
+             info->AllocationBase = (void *)low_region;
+             info->AllocationProtect = PAGE_NOACCESS;
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+index d52c52f..d5ffc11 100644
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -98,6 +98,7 @@ static WORD ss32_sel;
+ static void *   (WINAPI *pBTCpuGetBopCode)(void);
+ static NTSTATUS (WINAPI *pBTCpuGetContext)(HANDLE,HANDLE,void *,void *);
+ static BOOLEAN  (WINAPI *pBTCpuIsProcessorFeaturePresent)(UINT);
++static NTSTATUS (WINAPI *pBTCpuProtonMacConfigureShadowAddressProviderV1)(const void *);
+ static void     (WINAPI *pBTCpuProcessInit)(void);
+ static NTSTATUS (WINAPI *pBTCpuSetContext)(HANDLE,HANDLE,void *,void *);
+ static void     (WINAPI *pBTCpuThreadInit)(void);
+@@ -986,8 +987,11 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     HMODULE module;
+     UNICODE_STRING str = RTL_CONSTANT_STRING( L"ntdll.dll" );
+     SYSTEM_BASIC_INFORMATION info;
++    BOOL *p__wine_protonmac_shadow_required_v1;
++    void **p__wine_protonmac_wow64_shadow_address_provider_v1;
+     ULONG *p__wine_syscall_dispatcher, *p__wine_unix_call_dispatcher;
+     const SYSTEM_SERVICE_TABLE *psdwhwin32;
++    NTSTATUS status;
+ 
+     RtlWow64GetProcessMachines( GetCurrentProcess(), &current_machine, &native_machine );
+     if (!current_machine) current_machine = native_machine;
+@@ -1006,11 +1010,14 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+ 
+     LdrGetDllHandle( NULL, 0, &str, &module );
+     GET_PTR( LdrSystemDllInitBlock );
++    GET_PTR( __wine_protonmac_shadow_required_v1 );
++    GET_PTR( __wine_protonmac_wow64_shadow_address_provider_v1 );
+ 
+     module = load_64bit_module( get_cpu_dll_name() );
+     GET_PTR( BTCpuGetBopCode );
+     GET_PTR( BTCpuGetContext );
+     GET_PTR( BTCpuIsProcessorFeaturePresent );
++    GET_PTR( BTCpuProtonMacConfigureShadowAddressProviderV1 );
+     GET_PTR( BTCpuProcessInit );
+     GET_PTR( BTCpuThreadInit );
+     GET_PTR( BTCpuResetToConsistentState );
+@@ -1034,6 +1041,22 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
+     GET_PTR( sdwhwin32 );
+     syscall_tables[1] = *psdwhwin32;
+ 
++    if (p__wine_protonmac_shadow_required_v1 && *p__wine_protonmac_shadow_required_v1)
++    {
++        if (!p__wine_protonmac_wow64_shadow_address_provider_v1 ||
++            !*p__wine_protonmac_wow64_shadow_address_provider_v1 ||
++            !pBTCpuProtonMacConfigureShadowAddressProviderV1)
++            status = STATUS_NOT_SUPPORTED;
++        else
++            status = pBTCpuProtonMacConfigureShadowAddressProviderV1(
++                *p__wine_protonmac_wow64_shadow_address_provider_v1 );
++        if (status)
++        {
++            ERR( "ProtonMac WoW64 shadow provider handoff failed, status %08lx\n", status );
++            NtTerminateProcess( GetCurrentProcess(), status );
++            return FALSE;
++        }
++    }
+     pBTCpuProcessInit();
+ 
+     module = (HMODULE)(ULONG_PTR)pLdrSystemDllInitBlock->ntdll_handle;

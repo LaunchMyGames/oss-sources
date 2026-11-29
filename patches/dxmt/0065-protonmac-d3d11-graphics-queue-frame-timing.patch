@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProtonMac contributors <noreply@users.noreply.github.com>
+Date: Mon, 24 Nov 2026 12:00:00 +0000
+Subject: [PATCH] d3d11: record completed graphics queue time for frame statistics
+
+Use the D3D11 command queue's existing finish thread to collect completed
+Metal command-buffer timestamps after the frame-statistics ABI advertises GPU
+time. A queue claims exactly one presenting swap chain; a second swap chain
+poisons measurement rather than sharing or stealing completed work. Missing,
+invalid, or not-yet-completed timestamps remain unknown.
+
+No submission, wait, or lock is added. The legacy statistics ABI continues
+unchanged when the optional export is unavailable.
+---
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index c83a88a..52dba48 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -915,8 +915,9 @@ public:
+ 
+     cmd_queue.PresentBoundary();
+ 
+-    /* ProtonMac: one frame for the per-executable frame statistics file */
+-    frame_file_.end(backbuffer_desc_.Width, backbuffer_desc_.Height, layer_width_, layer_height_, upscale, false);
++    /* ProtonMac: one frame for the per-executable frame statistics file (with completed D3D11 GPU time) */
++    uint64_t busy = frame_file_.canMeasureQueue() ? cmd_queue.TakeFrameStatsBusy(reinterpret_cast<uintptr_t>(this)) : UINT64_MAX;
++    frame_file_.end(backbuffer_desc_.Width, backbuffer_desc_.Height, layer_width_, layer_height_, upscale, false, busy);
+ 
+     return hr;
+   };
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 89ffc37..a80253b 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -199,6 +199,19 @@ CommandQueue::WaitForFinishThread() {
+     }
+     if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
+       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
++    } else {
++      const auto owner = timing_owner_.load(std::memory_order_relaxed);
++      if (owner != 0 && owner != UINTPTR_MAX) {
++        const uint64_t start = MTLCommandBuffer_property(chunk.attached_cmdbuf.handle, WMTCommandBufferPropertyGPUStartTime);
++        const uint64_t end = chunk.attached_cmdbuf.gpuEndTime();
++        if (start && end > start && end - start <= 2000000000ull) {
++          const uint64_t first = std::max(start, last_gpu_end_ns_);
++          if (end > first) {
++            last_gpu_end_ns_ = end;
++            completed_gpu_ns_.fetch_add(end - first, std::memory_order_relaxed);
++          }
++        }
++      }
+     }
+     if (auto logs = chunk.attached_cmdbuf.logs()) {
+       for (auto &log : logs.elements()) {
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index e109af7..5d1b87e 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -167,6 +167,12 @@ private:
+   CpuFence frame_latency_fence_;
+   std::atomic_bool stopped;
+ 
++  // ProtonMac: completed graphics work for per-executable frame statistics (mirrors D3D12 0085).
++  // Only WaitForFinishThread updates last_gpu_end_ns_. Present consumes completed_gpu_ns_.
++  std::atomic<uintptr_t> timing_owner_{0};
++  std::atomic<uint64_t> completed_gpu_ns_{0};
++  uint64_t last_gpu_end_ns_ = 0;
++
+   std::array<CommandChunk, kCommandChunkCount> chunks;
+   uint64_t encoder_seq = 1;
+   uint64_t frame_count = 0;
+@@ -276,6 +282,21 @@ public:
+ 
+   void SetMaxLatency(uint32_t value) { max_latency_ = value; };
+ 
++  // Multiple swap chains sharing this queue cannot attribute completed work to an individual window.
++  uint64_t
++  TakeFrameStatsBusy(uintptr_t owner) {
++    uintptr_t current = timing_owner_.load(std::memory_order_relaxed);
++    if (!current && timing_owner_.compare_exchange_strong(current, owner, std::memory_order_relaxed))
++      current = owner;
++    if (current != owner) {
++      if (current != UINTPTR_MAX)
++        timing_owner_.store(UINTPTR_MAX, std::memory_order_relaxed);
++      return UINT64_MAX;
++    }
++    const uint64_t busy = completed_gpu_ns_.exchange(0, std::memory_order_acq_rel);
++    return busy ? busy : UINT64_MAX;
++  }
++
+   void
+   WaitCPUFence(uint64_t seq) {
+     cpu_coherent.wait(seq);
+diff --git a/src/dxmt/dxmt_protonmac_frame_file.hpp b/src/dxmt/dxmt_protonmac_frame_file.hpp
+index c5752cd..8b96758 100644
+--- a/src/dxmt/dxmt_protonmac_frame_file.hpp
++++ b/src/dxmt/dxmt_protonmac_frame_file.hpp
+@@ -74,7 +74,7 @@ public:
+         : WMTFrameStatsPresent(&sample_);
+     enabled_ = caps != 0;
+ #ifdef _WIN32
+-    if (!checked_gpu_export_ && sample_.api == 12 && (caps & WMT_FRAME_STATS_CAP_GPU_TIME)) {
++    if (!checked_gpu_export_ && (sample_.api == 11 || sample_.api == 12) && (caps & WMT_FRAME_STATS_CAP_GPU_TIME)) {
+       checked_gpu_export_ = true;
+       const auto module = GetModuleHandleA("winemetal.dll");
+       if (module)
