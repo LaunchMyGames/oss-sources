@@ -1,0 +1,15 @@
+{
+  "baseCommit": "50102f994b406f58f56d5d09f2ad20f9b90390a2",
+  "component": "dxmt",
+  "license": "LGPL-2.1-or-later",
+  "patchCount": 1,
+  "patches": [
+    {
+      "file": "0001-launchmygames-dxmt.patch",
+      "id": "launchmygames-dxmt-v1",
+      "order": 1,
+      "sha256": "b08c056a4c7bc7bb15118b09df6c0608d5661d4aa834d887a5c319fecacc06e6"
+    }
+  ],
+  "schemaVersion": 1
+}

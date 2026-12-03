@@ -1,0 +1,320 @@
+{
+  "architecture": "arm64",
+  "artifacts": {
+    "gmp": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "destinationFilename": "libgmp.10.dylib",
+      "installName": "@loader_path/libgmp.10.dylib",
+      "normalizedUUID": "4CA8E4B4-7D6D-559F-96B7-AB723F80EDF7",
+      "runtimeSha256": "eb78b4b24ca543c6204ca305fd3dc6b899ccbf3b144405a3982ab512d2c1bfd7",
+      "source": "gmp",
+      "sourceFilename": "libgmp.10.dylib"
+    },
+    "gnutls": {
+      "dependencies": [
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/System/Library/Frameworks/Security.framework/Versions/A/Security",
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libz.1.dylib",
+        "@loader_path/libgmp.10.dylib",
+        "@loader_path/libhogweed.7.dylib",
+        "@loader_path/libidn2.0.dylib",
+        "@loader_path/libnettle.9.dylib",
+        "@loader_path/libtasn1.6.dylib",
+        "@loader_path/libunistring.5.dylib"
+      ],
+      "destinationFilename": "libgnutls.30.dylib",
+      "installName": "@loader_path/libgnutls.30.dylib",
+      "normalizedUUID": "BF4572E1-77C9-5543-89CD-5EA9501C1560",
+      "runtimeSha256": "b574c4db9d38bd2b853ceebc3196ef0d68c3dc11b55a8253cd77646a3e9d2f23",
+      "source": "gnutls",
+      "sourceFilename": "libgnutls.30.dylib"
+    },
+    "hogweed": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/libgmp.10.dylib",
+        "@loader_path/libnettle.9.dylib"
+      ],
+      "destinationFilename": "libhogweed.7.dylib",
+      "installName": "@loader_path/libhogweed.7.dylib",
+      "normalizedUUID": "70951F2E-0F02-57DD-B83E-67BF198EBD33",
+      "runtimeSha256": "fa9f934442f8edca25d526cf20ecdcc0021e4e10dcd87af803978d2a08002ef0",
+      "source": "nettle",
+      "sourceFilename": "libhogweed.7.0.dylib"
+    },
+    "idn2": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "@loader_path/libunistring.5.dylib"
+      ],
+      "destinationFilename": "libidn2.0.dylib",
+      "installName": "@loader_path/libidn2.0.dylib",
+      "normalizedUUID": "CF89DC1A-FF33-5A0D-BF0E-B59BD3D02BB1",
+      "runtimeSha256": "13b8822104ecec8b632672dab4ebed342fa518241da45f83d36b62e9982e9c97",
+      "source": "libidn2",
+      "sourceFilename": "libidn2.0.dylib"
+    },
+    "nettle": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "destinationFilename": "libnettle.9.dylib",
+      "installName": "@loader_path/libnettle.9.dylib",
+      "normalizedUUID": "AFF32795-F754-564A-82AB-51028162A744",
+      "runtimeSha256": "08a16d7377df92b319c079279d58dcc07648c458a453b3932f3daf4807b44a2c",
+      "source": "nettle",
+      "sourceFilename": "libnettle.9.0.dylib"
+    },
+    "tasn1": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "destinationFilename": "libtasn1.6.dylib",
+      "installName": "@loader_path/libtasn1.6.dylib",
+      "normalizedUUID": "C3DD0D29-CDBB-5432-BA86-2408238AA7C0",
+      "runtimeSha256": "d4204a24c0a09fba7a3888b160fb3f9cff71e073e1810d6d6e34e99781e699dd",
+      "source": "libtasn1",
+      "sourceFilename": "libtasn1.6.dylib"
+    },
+    "unistring": {
+      "dependencies": [
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices",
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "destinationFilename": "libunistring.5.dylib",
+      "installName": "@loader_path/libunistring.5.dylib",
+      "normalizedUUID": "9588388E-1733-56D4-AC3D-BFAADF1D1FB5",
+      "runtimeSha256": "ec5f5cb3b559680c0abceaee876b5ed2e9f9431b7dd5633c6e803a50870e08a3",
+      "source": "libunistring",
+      "sourceFilename": "libunistring.5.dylib"
+    }
+  },
+  "build": {
+    "commonConfigureArguments": [
+      "--disable-static",
+      "--enable-shared",
+      "--disable-dependency-tracking"
+    ],
+    "componentConfigureArguments": {
+      "gmp": [
+        "--build=aarch64-apple-darwin"
+      ],
+      "gnutls": [
+        "--disable-rpath",
+        "--disable-doc",
+        "--disable-tools",
+        "--disable-cxx",
+        "--disable-tests",
+        "--disable-nls",
+        "--disable-libdane",
+        "--without-p11-kit",
+        "--without-tpm",
+        "--without-tpm2",
+        "--with-zlib=link",
+        "--without-brotli",
+        "--without-zstd",
+        "--with-system-priority-file="
+      ],
+      "libidn2": [
+        "--disable-rpath",
+        "--disable-doc",
+        "--disable-nls"
+      ],
+      "libtasn1": [
+        "--disable-rpath",
+        "--disable-doc"
+      ],
+      "libunistring": [
+        "--disable-rpath"
+      ],
+      "nettle": [
+        "--disable-documentation"
+      ]
+    },
+    "componentOrder": [
+      "gmp",
+      "libunistring",
+      "libtasn1",
+      "nettle",
+      "libidn2",
+      "gnutls"
+    ],
+    "environment": {
+      "CC": "/usr/bin/clang",
+      "CFLAGS": "-O2 -DNDEBUG -arch arm64 -mmacosx-version-min=14.0 -ffile-prefix-map=$BUILD_ROOT_PHYSICAL=/launchmygames/wine-tls -ffile-prefix-map=$BUILD_ROOT=/launchmygames/wine-tls",
+      "CPPFLAGS": "-I$BUILD_PREFIX/include",
+      "DYLD_FALLBACK_LIBRARY_PATH": "$BUILD_PREFIX/lib",
+      "DYLD_LIBRARY_PATH": "$BUILD_PREFIX/lib",
+      "LANG": "C",
+      "LC_ALL": "C",
+      "LDFLAGS": "-arch arm64 -mmacosx-version-min=14.0 -L$BUILD_PREFIX/lib -Wl,-headerpad_max_install_names -Wl,-reproducible -Wl,-oso_prefix,$BUILD_ROOT_PHYSICAL",
+      "MACOSX_DEPLOYMENT_TARGET": "14.0",
+      "PATH": "/opt/homebrew/opt/gettext/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+      "PKG_CONFIG": "/opt/homebrew/bin/pkg-config",
+      "PKG_CONFIG_PATH": "$BUILD_PREFIX/lib/pkgconfig",
+      "PKG_CONFIG_SYSROOT_DIR": "$BUILD_DESTDIR",
+      "SOURCE_DATE_EPOCH": "0",
+      "ZERO_AR_DATE": "1"
+    },
+    "independentBuildCount": 2,
+    "linkerDebugMapNormalization": "apple-ld-reproducible-physical-oso-prefix-v1",
+    "logicalInstallPrefix": "/launchmygames/wine-tls",
+    "publishedPrefixInstallNameStyle": "@rpath",
+    "publishedTextPathNormalization": "replace-lexical-and-physical-build-root-v1",
+    "runtimeInstallNameStyle": "@loader_path",
+    "stagedLibtoolArchivePolicy": "remove-after-each-component",
+    "uuidNormalization": "sha256-zero-uuid-and-code-signature-v1"
+  },
+  "deployable": false,
+  "kind": "launchmygames-wine-tls-dependency-lock",
+  "minimumMacOS": "14.0",
+  "schemaVersion": 1,
+  "sdkVersion": "26.5",
+  "sources": {
+    "gmp": {
+      "archiveFilename": "gmp-6.3.0.tar.xz",
+      "licenses": [
+        {
+          "path": "COPYING",
+          "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+        },
+        {
+          "path": "COPYING.LESSERv3",
+          "sha256": "a853c2ffec17057872340eee242ae4d96cbf2b520ae27d903e1b2fef1a5f9d1c"
+        },
+        {
+          "path": "COPYINGv2",
+          "sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643"
+        },
+        {
+          "path": "COPYINGv3",
+          "sha256": "e6037104443f9a7829b2aa7c5370d0789a7bda3ca65a0b904cdc0c2e285d9195"
+        }
+      ],
+      "sha256": "a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898",
+      "signatureFilename": "gmp-6.3.0.tar.xz.sig",
+      "signatureSha256": "94def8c1a731854de684689126046ec93589147abd4cd0025f12d741d323aa82",
+      "signatureUrl": "https://ftpmirror.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz.sig",
+      "sourceDirectory": "gmp-6.3.0",
+      "url": "https://ftpmirror.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz",
+      "version": "6.3.0"
+    },
+    "gnutls": {
+      "archiveFilename": "gnutls-3.8.13.tar.xz",
+      "licenses": [
+        {
+          "path": "COPYING",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "COPYING.LESSERv2",
+          "sha256": "20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95"
+        }
+      ],
+      "sha256": "ffed8ec1bf09c2426d4f14aae377de4753b53e537d685e604e99a8b16ca9c97e",
+      "signatureFilename": "gnutls-3.8.13.tar.xz.sig",
+      "signatureSha256": "fbe8e5a702febffba6df45bbcfc0e6f46300e68fb380b0757f3ad0c3544abada",
+      "signatureUrl": "https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.13.tar.xz.sig",
+      "sourceDirectory": "gnutls-3.8.13",
+      "url": "https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.13.tar.xz",
+      "version": "3.8.13"
+    },
+    "libidn2": {
+      "archiveFilename": "libidn2-2.3.8.tar.gz",
+      "licenses": [
+        {
+          "path": "COPYING",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "COPYING.LESSERv3",
+          "sha256": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118"
+        },
+        {
+          "path": "COPYING.unicode",
+          "sha256": "01d621eef165cf4d3d3dbb737aa0699178d94c6f18cf87e9dde6db3ca7790f46"
+        },
+        {
+          "path": "COPYINGv2",
+          "sha256": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6"
+        }
+      ],
+      "sha256": "f557911bf6171621e1f72ff35f5b1825bb35b52ed45325dcdee931e5d3c0787a",
+      "signatureFilename": "libidn2-2.3.8.tar.gz.sig",
+      "signatureSha256": "268ad6787ed902fba2154bcd64347269af6c4298bdeed8d7db59df7b65fd31f2",
+      "signatureUrl": "https://ftpmirror.gnu.org/gnu/libidn/libidn2-2.3.8.tar.gz.sig",
+      "sourceDirectory": "libidn2-2.3.8",
+      "url": "https://ftpmirror.gnu.org/gnu/libidn/libidn2-2.3.8.tar.gz",
+      "version": "2.3.8"
+    },
+    "libtasn1": {
+      "archiveFilename": "libtasn1-4.21.0.tar.gz",
+      "licenses": [
+        {
+          "path": "COPYING",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "COPYING.LESSERv2",
+          "sha256": "20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95"
+        }
+      ],
+      "sha256": "1d8a444a223cc5464240777346e125de51d8e6abf0b8bac742ac84609167dc87",
+      "signatureFilename": "libtasn1-4.21.0.tar.gz.sig",
+      "signatureSha256": "a81037649b953c9ecb2e8f8fa24cb5c79456fd9af31499d6b753fa6569656807",
+      "signatureUrl": "https://ftpmirror.gnu.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz.sig",
+      "sourceDirectory": "libtasn1-4.21.0",
+      "url": "https://ftpmirror.gnu.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz",
+      "version": "4.21.0"
+    },
+    "libunistring": {
+      "archiveFilename": "libunistring-1.4.2.tar.gz",
+      "licenses": [
+        {
+          "path": "COPYING",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "COPYING.LIB",
+          "sha256": "a853c2ffec17057872340eee242ae4d96cbf2b520ae27d903e1b2fef1a5f9d1c"
+        }
+      ],
+      "sha256": "e82664b170064e62331962126b259d452d53b227bb4a93ab20040d846fec01d8",
+      "signatureFilename": "libunistring-1.4.2.tar.gz.sig",
+      "signatureSha256": "bda305fea27509f6a9a340c56dfd7e572c565ab3c5075519adddb2fbe55ff1f4",
+      "signatureUrl": "https://ftpmirror.gnu.org/gnu/libunistring/libunistring-1.4.2.tar.gz.sig",
+      "sourceDirectory": "libunistring-1.4.2",
+      "url": "https://ftpmirror.gnu.org/gnu/libunistring/libunistring-1.4.2.tar.gz",
+      "version": "1.4.2"
+    },
+    "nettle": {
+      "archiveFilename": "nettle-4.0.tar.gz",
+      "licenses": [
+        {
+          "path": "COPYING.LESSERv3",
+          "sha256": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118"
+        },
+        {
+          "path": "COPYINGv2",
+          "sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643"
+        },
+        {
+          "path": "COPYINGv3",
+          "sha256": "e6037104443f9a7829b2aa7c5370d0789a7bda3ca65a0b904cdc0c2e285d9195"
+        }
+      ],
+      "sha256": "3addbc00da01846b232fb3bc453538ea5468da43033f21bb345cb1e9073f5094",
+      "signatureFilename": "nettle-4.0.tar.gz.sig",
+      "signatureSha256": "b617851da180b7a7ee8cdb34e4a9269eaa9ba3c3cfc69a64d0cbcfd0ae42a4d5",
+      "signatureUrl": "https://ftpmirror.gnu.org/gnu/nettle/nettle-4.0.tar.gz.sig",
+      "sourceDirectory": "nettle-4.0",
+      "url": "https://ftpmirror.gnu.org/gnu/nettle/nettle-4.0.tar.gz",
+      "version": "4.0"
+    }
+  },
+  "stage": "build-input"
+}

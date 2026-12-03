@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "seriesID": "launchmygames-dxmt-public-api-v1",
+  "stage": "graphics-spike",
+  "deployable": false,
+  "sourceLock": {
+    "path": "Config/engine/LaunchMyGamesARM64ECProvenance.lock.json",
+    "sha256": "f9cb5d241c295d8e45cdea44bb837a7cbaa8fd09e97cce90e92d7f60b3ea026d"
+  },
+  "component": {
+    "name": "dxmt",
+    "baseCommit": "50102f994b406f58f56d5d09f2ad20f9b90390a2",
+    "enableD3D12": true,
+    "airCacheSalt": {
+      "airconvTreeSha256": "84fdd868b11a6377c11e4b87192a3b8f47ca78ba3fc8d516b8554f77162ed1d2",
+      "revision": 6
+    },
+    "patches": [
+      {
+        "id": "launchmygames-dxmt-v1",
+        "order": 1,
+        "path": "Support/EngineFork/patches/dxmt/0001-launchmygames-dxmt.patch",
+        "sha256": "b08c056a4c7bc7bb15118b09df6c0608d5661d4aa834d887a5c319fecacc06e6"
+      }
+    ]
+  },
+  "buildContract": {
+    "privateMetalAPIsAllowed": false,
+    "requiredDefine": "DXMT_NO_PRIVATE_API",
+    "requiredHostLinkArguments": [
+      "-Wl,--no-insert-timestamp"
+    ],
+    "requiredNativeLinkArguments": [
+      "-Wl,-reproducible",
+      "-Wl,-no_deduplicate",
+      "-Wl,-objc_stubs_small"
+    ],
+    "peTimestampPolicy": "zero-coff-and-debug-directory",
+    "metalSourceIdentity": "stdin-with-canonical-prefix-v1",
+    "metalCanonicalSourceRoot": "/launchmygames/dxmt",
+    "nativeBridgeUUIDNormalization": "sha256-zero-uuid-and-code-signature-v1",
+    "nativeLinkerIdentity": {
+      "project": "ld-1267",
+      "build": "16:38:58 Jun  8 2026",
+      "sha256": "5897b275efd93b201b6df5832dd541262b3f20f290859ba78f2200a6a66ef38b",
+      "xcodeVersion": "26.6",
+      "xcodeBuild": "17F113",
+      "sdkVersion": "26.5"
+    },
+    "requiredFixes": [
+      "public-api-shader-cache-stub-export",
+      "public-api-logic-op-control-flow",
+      "versioned-macdrv-metal-bridge-v1-consumer",
+      "public-presented-frame-times-jsonl-v1",
+      "canonical-metal-stdin-source-v1",
+      "content-derived-native-bridge-uuid-v1"
+    ]
+  },
+  "promotionRequirements": [
+    "matched-arm64ec-renderer-family",
+    "thin-arm64-winemetal-bridge",
+    "versioned-macdrv-metal-bridge-v1-consumer",
+    "public-metal-api-static-audit",
+    "bounded-public-presented-frame-times-evidence",
+    "byte-identical-independent-renderer-builds",
+    "objc-small-stub-scene-avg-and-1pct-at-least-98pct-of-fast-stub",
+    "deterministic-d3d11-scene-30-minutes"
+  ]
+}

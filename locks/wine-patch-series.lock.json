@@ -1,0 +1,53 @@
+{
+  "abiHeader": {
+    "path": "Support/EngineFork/include/launchmygames_shadow_address_v1.h",
+    "sha256": "1d84f7c8ae0e18c570dfbe6fe979280eaff625995a1a6ec4469009532aad8d6c",
+    "version": "0x00010000"
+  },
+  "license": "LGPL-2.1-or-later",
+  "schemaVersion": 1,
+  "seriesID": "launchmygames-steam-games-v1",
+  "wine": {
+    "baseCommit": "f6c044e1890e84a4aa5e77e76ba7276a615630e1",
+    "overlays": [
+      {
+        "destination": "include/wine/launchmygames_shadow_address_v1.h",
+        "sha256": "1d84f7c8ae0e18c570dfbe6fe979280eaff625995a1a6ec4469009532aad8d6c",
+        "source": "Support/EngineFork/include/launchmygames_shadow_address_v1.h"
+      },
+      {
+        "destination": "include/wine/launchmygames_shadow_copy_v2.h",
+        "sha256": "f7681ff6762063b53fa42d35d8af145e6121a3332c51c221b95328ebbb2952a2",
+        "source": "Support/EngineFork/include/launchmygames_shadow_copy_v2.h"
+      },
+      {
+        "destination": "include/wine/launchmygames_wow64_bootstrap_v1.h",
+        "sha256": "b47396e41ceca86a7e321fcb6e9e3ee5cc4f2f8a803e4e28e56dfad5f5e45683",
+        "source": "Support/EngineFork/include/launchmygames_wow64_bootstrap_v1.h"
+      },
+      {
+        "destination": "include/wine/launchmygames_shadow_mutable_v2.h",
+        "sha256": "ad0c5bd0f10833e87509b35b5f100ba82b9f47d0e45f7c098be0bf4b332661d2",
+        "source": "Support/EngineFork/include/launchmygames_shadow_mutable_v2.h"
+      },
+      {
+        "destination": "include/wine/launchmygames_shadow_logical_protection_v1.h",
+        "sha256": "895e4e9e5bdfecd3c98648980dc4b724939d7927f636b0ea96e665fed025bf2a",
+        "source": "Support/EngineFork/include/launchmygames_shadow_logical_protection_v1.h"
+      },
+      {
+        "destination": "include/wine/launchmygames_image_map_pool_v1.h",
+        "sha256": "360164a4d6c3169bb1c1fbb59a04371e3b9b4bb0e39e8d7f2fc3d5f87f6c27bb",
+        "source": "Support/EngineFork/include/launchmygames_image_map_pool_v1.h"
+      }
+    ],
+    "patches": [
+      {
+        "id": "launchmygames-wine-v1",
+        "order": 1,
+        "path": "Support/EngineFork/patches/wine/0001-launchmygames-wine.patch",
+        "sha256": "c2ee49efd523071d7f566c6da453c2b73d3b1e3a767152986fdda080358947b3"
+      }
+    ]
+  }
+}
