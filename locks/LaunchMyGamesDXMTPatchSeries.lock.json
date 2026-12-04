@@ -20,7 +20,7 @@
         "id": "launchmygames-dxmt-v1",
         "order": 1,
         "path": "Support/EngineFork/patches/dxmt/0001-launchmygames-dxmt.patch",
-        "sha256": "b08c056a4c7bc7bb15118b09df6c0608d5661d4aa834d887a5c319fecacc06e6"
+        "sha256": "c47c45e25127f1ee7a4229052c440bdc6d0025fee3f3935cf59d8d6b714c684d"
       }
     ]
   },

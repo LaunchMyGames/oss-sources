@@ -6161,6 +6161,96 @@ index c9fd0b7..bc90846 100644
  extern void runtimehost_uninit(void);
  
  extern void CDECL mono_print_handler_fn(const char *string, INT is_stdout);
+diff --git a/dlls/msvcrt/except.c b/dlls/msvcrt/except.c
+index 8be9ab7..52e4412 100644
+--- a/dlls/msvcrt/except.c
++++ b/dlls/msvcrt/except.c
+@@ -913,6 +913,12 @@ void CDECL _FindAndUnlinkFrame(frame_info *fi)
+ 
+     TRACE("(%p)\n", fi);
+ 
++    if (!cur)
++    {
++        ERR("frame %p not found (empty frame_info_head)\n", fi);
++        return;
++    }
++
+     if (cur == fi)
+     {
+         data->frame_info_head = cur->next;
+@@ -1003,15 +1009,16 @@ void CDECL __CxxUnregisterExceptionObject(cxx_frame_info *frame_info, BOOL in_us
+ 
+     TRACE("(%p)\n", frame_info);
+ 
+-    if(frame_info->rec == (void*)-1)
++    if(!frame_info || frame_info->rec == (void*)-1)
+         return;
+ 
+     _FindAndUnlinkFrame(&frame_info->frame_info);
+-    if(data->exc_record->ExceptionCode == CXX_EXCEPTION && !in_use
++    if(data->exc_record && data->exc_record->ExceptionCode == CXX_EXCEPTION && !in_use
+             && _IsExceptionObjectToBeDestroyed((void*)data->exc_record->ExceptionInformation[1]))
+         __DestructExceptionObject(data->exc_record);
+     data->exc_record = frame_info->rec;
+     data->ctx_record = frame_info->context;
++    frame_info->rec = (void*)-1;
+ }
+ 
+ struct __std_exception_data {
+@@ -1091,6 +1098,23 @@ int* CDECL __processing_throw(void)
+ } while(0)
+ 
+ LONG __C_ExecuteExceptionFilter( EXCEPTION_POINTERS *ptrs, void *frame, PEXCEPTION_FILTER filter, BYTE *nonvolatile );
++
++static BOOL is_target_in_same_finally( const SCOPE_TABLE *table, ULONG_PTR base,
++                                       ULONG_PTR target_pc, unsigned int index )
++{
++    ULONG handler_rva = table->ScopeRecord[index].HandlerAddress;
++    unsigned int j;
++
++    for (j = 0; j < table->Count; j++)
++    {
++        if (table->ScopeRecord[j].JumpTarget) continue;
++        if (table->ScopeRecord[j].HandlerAddress != handler_rva) continue;
++        if (target_pc >= base + table->ScopeRecord[j].BeginAddress &&
++            target_pc < base + table->ScopeRecord[j].EndAddress)
++            return TRUE;
++    }
++    return FALSE;
++}
+ #endif
+ 
+ #if defined(__aarch64__)  || defined(__arm64ec__)
+@@ -1123,8 +1147,7 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
+             if (table->ScopeRecord[i].JumpTarget) continue;
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+-                dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
+-                dispatch->TargetPc < base + table->ScopeRecord[i].EndAddress)
++                is_target_in_same_finally( table, base, dispatch->TargetPc, i ))
+             {
+                 break;
+             }
+@@ -1201,8 +1224,7 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
+             if (table->ScopeRecord[i].JumpTarget) continue;
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+-                dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
+-                dispatch->TargetPc < base + table->ScopeRecord[i].EndAddress)
++                is_target_in_same_finally( table, base, dispatch->TargetPc, i ))
+             {
+                 break;
+             }
+@@ -1278,8 +1300,7 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
+             if (table->ScopeRecord[i].JumpTarget) continue;
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+-                dispatch->TargetIp >= base + table->ScopeRecord[i].BeginAddress &&
+-                dispatch->TargetIp < base + table->ScopeRecord[i].EndAddress)
++                is_target_in_same_finally( table, base, dispatch->TargetIp, i ))
+             {
+                 break;
+             }
 diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
 index 9a15bc3..9457f92 100644
 --- a/dlls/ntdll/Makefile.in
@@ -29818,6 +29908,69 @@ index 9cb4443..13f4abc 100644
  };
  
  extern unixlib_handle_t __wine_unixlib_handle;
+diff --git a/dlls/ntdll/unwind.c b/dlls/ntdll/unwind.c
+index 5b79e48..65b76c2 100644
+--- a/dlls/ntdll/unwind.c
++++ b/dlls/ntdll/unwind.c
+@@ -51,6 +51,28 @@ extern LONG __C_ExecuteExceptionFilter( EXCEPTION_POINTERS *ptrs, void *frame,
+                    (char *)base + table->ScopeRecord[i].JumpTarget );   \
+     } while(0)
+ 
++/* Clang/LLVM can split a single __finally scope across multiple non-contiguous
++ * SCOPE_RECORD entries sharing the same HandlerAddress (for example, the main
++ * __try body and an inner __except handler block). During a target unwind to a
++ * landing pad inside the same __finally handler, do not invoke the __finally
++ * termination handler prematurely. */
++static BOOL is_target_in_same_finally( const SCOPE_TABLE *table, ULONG_PTR base,
++                                       ULONG_PTR target_pc, unsigned int index )
++{
++    ULONG handler_rva = table->ScopeRecord[index].HandlerAddress;
++    unsigned int j;
++
++    for (j = 0; j < table->Count; j++)
++    {
++        if (table->ScopeRecord[j].JumpTarget) continue;
++        if (table->ScopeRecord[j].HandlerAddress != handler_rva) continue;
++        if (target_pc >= base + table->ScopeRecord[j].BeginAddress &&
++            target_pc < base + table->ScopeRecord[j].EndAddress)
++            return TRUE;
++    }
++    return FALSE;
++}
++
+ 
+ /***********************************************************************
+  * Dynamic unwind tables
+@@ -884,8 +906,7 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
+             if (table->ScopeRecord[i].JumpTarget) continue;
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+-                dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
+-                dispatch->TargetPc < base + table->ScopeRecord[i].EndAddress)
++                is_target_in_same_finally( table, base, dispatch->TargetPc, i ))
+             {
+                 break;
+             }
+@@ -1576,8 +1597,7 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
+             if (table->ScopeRecord[i].JumpTarget) continue;
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+-                dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
+-                dispatch->TargetPc < base + table->ScopeRecord[i].EndAddress)
++                is_target_in_same_finally( table, base, dispatch->TargetPc, i ))
+             {
+                 break;
+             }
+@@ -2268,8 +2288,7 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
+             if (table->ScopeRecord[i].JumpTarget) continue;
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+-                dispatch->TargetIp >= base + table->ScopeRecord[i].BeginAddress &&
+-                dispatch->TargetIp < base + table->ScopeRecord[i].EndAddress)
++                is_target_in_same_finally( table, base, dispatch->TargetIp, i ))
+             {
+                 break;
+             }
 diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
 index bf6554d..ffc55df 100644
 --- a/dlls/ntoskrnl.exe/ntoskrnl.c
@@ -48878,7 +49031,7 @@ index 0132297..a0a15ca 100644
  
          irp->IoStatus.Status = STATUS_SUCCESS;
 diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
-index c7e0dc2..906f645 100644
+index c7e0dc2..bf25d8f 100644
 --- a/dlls/winecoreaudio.drv/coreaudio.c
 +++ b/dlls/winecoreaudio.drv/coreaudio.c
 @@ -66,6 +66,7 @@
@@ -49081,7 +49234,52 @@ index c7e0dc2..906f645 100644
              stream->held_frames = stream->bufsize_frames;
          }else
              stream->held_frames += wanted_frames;
-@@ -1464,15 +1559,9 @@ static NTSTATUS unix_get_render_buffer(void *args)
+@@ -1345,14 +1440,22 @@ static NTSTATUS unix_get_current_padding(void *args)
+ static void unix_timer_loop(void *args)
+ {
+     struct coreaudio_stream *stream = args;
+-    LARGE_INTEGER delay, next, last;
++    LARGE_INTEGER delay, next, last, idle_delay;
+     int adjust;
+ 
+     delay.QuadPart = -stream->period;
++    idle_delay.QuadPart = -500000; /* 50 ms calm park while stream is stopped */
+     NtQueryPerformanceCounter(&last, NULL);
+     next.QuadPart = last.QuadPart + stream->period;
+ 
+     while(!stream->please_quit){
++        if(!stream->playing || !stream->event){
++            NtDelayExecution(FALSE, &idle_delay);
++            NtQueryPerformanceCounter(&last, NULL);
++            next.QuadPart = last.QuadPart + stream->period;
++            delay.QuadPart = -stream->period;
++            continue;
++        }
+         NtSetEvent(stream->event, NULL);
+         NtDelayExecution(FALSE, &delay);
+         NtQueryPerformanceCounter(&last, NULL);
+@@ -1373,6 +1476,7 @@ static NTSTATUS unix_start(void *args)
+     struct start_params *params = args;
+     struct coreaudio_stream *stream = handle_get_stream(params->stream);
+     static const WCHAR name[] = {'a','u','d','i','o','_','c','l','i','e','n','t','_','t','i','m','e','r',0};
++    BOOL need_timer = FALSE;
+ 
+     os_unfair_lock_lock(&stream->lock);
+ 
+@@ -1383,10 +1487,11 @@ static NTSTATUS unix_start(void *args)
+     else{
+         stream->playing = TRUE;
+         params->result = S_OK;
++        need_timer = (stream->event != NULL && !stream->timer_thread);
+     }
+ 
+     os_unfair_lock_unlock(&stream->lock);
+-    if (!stream->timer_thread) create_unix_thread( &stream->timer_thread, name, unix_timer_loop, stream );
++    if (need_timer) create_unix_thread( &stream->timer_thread, name, unix_timer_loop, stream );
+ 
+     return STATUS_SUCCESS;
+ }
+@@ -1464,15 +1569,9 @@ static NTSTATUS unix_get_render_buffer(void *args)
  
      if(stream->wri_offs_frames + params->frames > stream->bufsize_frames){
          if(stream->tmp_buffer_frames < params->frames){
@@ -49099,7 +49297,7 @@ index c7e0dc2..906f645 100644
                  stream->tmp_buffer_frames = 0;
                  params->result = E_OUTOFMEMORY;
                  goto end;
-@@ -1486,7 +1575,7 @@ static NTSTATUS unix_get_render_buffer(void *args)
+@@ -1486,7 +1585,7 @@ static NTSTATUS unix_get_render_buffer(void *args)
          stream->getbuf_last = params->frames;
      }
  
@@ -49108,7 +49306,7 @@ index c7e0dc2..906f645 100644
      params->result = S_OK;
  
  end:
-@@ -1512,15 +1601,15 @@ static NTSTATUS unix_release_render_buffer(void *args)
+@@ -1512,15 +1611,15 @@ static NTSTATUS unix_release_render_buffer(void *args)
          params->result = AUDCLNT_E_INVALID_SIZE;
      else{
          if(stream->getbuf_last >= 0)
@@ -49127,7 +49325,7 @@ index c7e0dc2..906f645 100644
                             stream->wri_offs_frames * stream->fmt->nBlockAlign,
                             stream->bufsize_frames * stream->fmt->nBlockAlign,
                             buffer, params->written_frames * stream->fmt->nBlockAlign);
-@@ -1569,13 +1658,12 @@ static NTSTATUS unix_get_capture_buffer(void *args)
+@@ -1569,13 +1668,12 @@ static NTSTATUS unix_get_capture_buffer(void *args)
          chunk_bytes = chunk_frames * stream->fmt->nBlockAlign;
          if(!stream->tmp_buffer){
              size = stream->period_frames * stream->fmt->nBlockAlign;
@@ -49144,7 +49342,7 @@ index c7e0dc2..906f645 100644
                 stream->period_frames * stream->fmt->nBlockAlign - chunk_bytes);
      }else
          *params->data = stream->local_buffer + stream->lcl_offs_frames * stream->fmt->nBlockAlign;
-@@ -1810,12 +1898,18 @@ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == funcs_count);
+@@ -1810,12 +1908,18 @@ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == funcs_count);
  
  typedef UINT PTR32;
  
@@ -49163,7 +49361,7 @@ index c7e0dc2..906f645 100644
      return STATUS_SUCCESS;
  }
  
-@@ -1833,7 +1927,7 @@ static NTSTATUS unix_wow64_get_endpoint_ids(void *args)
+@@ -1833,7 +1937,7 @@ static NTSTATUS unix_wow64_get_endpoint_ids(void *args)
      struct get_endpoint_ids_params params =
      {
          .flow = params32->flow,
@@ -49172,7 +49370,7 @@ index c7e0dc2..906f645 100644
          .size = params32->size
      };
      unix_get_endpoint_ids(&params);
-@@ -1862,16 +1956,16 @@ static NTSTATUS unix_wow64_create_stream(void *args)
+@@ -1862,16 +1966,16 @@ static NTSTATUS unix_wow64_create_stream(void *args)
      } *params32 = args;
      struct create_stream_params params =
      {
@@ -49194,7 +49392,7 @@ index c7e0dc2..906f645 100644
      };
      unix_create_stream(&params);
      params32->result = params.result;
-@@ -1912,7 +2006,7 @@ static NTSTATUS unix_wow64_get_render_buffer(void *args)
+@@ -1912,7 +2016,7 @@ static NTSTATUS unix_wow64_get_render_buffer(void *args)
      };
      unix_get_render_buffer(&params);
      params32->result = params.result;
@@ -49203,7 +49401,7 @@ index c7e0dc2..906f645 100644
      return STATUS_SUCCESS;
  }
  
-@@ -1933,14 +2027,14 @@ static NTSTATUS unix_wow64_get_capture_buffer(void *args)
+@@ -1933,14 +2037,14 @@ static NTSTATUS unix_wow64_get_capture_buffer(void *args)
      {
          .stream = params32->stream,
          .data = &data,
@@ -49223,7 +49421,7 @@ index c7e0dc2..906f645 100644
      return STATUS_SUCCESS;
  };
  
-@@ -1956,10 +2050,10 @@ static NTSTATUS unix_wow64_is_format_supported(void *args)
+@@ -1956,10 +2060,10 @@ static NTSTATUS unix_wow64_is_format_supported(void *args)
      } *params32 = args;
      struct is_format_supported_params params =
      {
@@ -49236,7 +49434,7 @@ index c7e0dc2..906f645 100644
      };
      unix_is_format_supported(&params);
      params32->result = params.result;
-@@ -1977,9 +2071,9 @@ static NTSTATUS unix_wow64_get_mix_format(void *args)
+@@ -1977,9 +2081,9 @@ static NTSTATUS unix_wow64_get_mix_format(void *args)
      } *params32 = args;
      struct get_mix_format_params params =
      {
@@ -49248,7 +49446,7 @@ index c7e0dc2..906f645 100644
      };
      unix_get_mix_format(&params);
      params32->result = params.result;
-@@ -1998,10 +2092,10 @@ static NTSTATUS unix_wow64_get_device_period(void *args)
+@@ -1998,10 +2102,10 @@ static NTSTATUS unix_wow64_get_device_period(void *args)
      } *params32 = args;
      struct get_device_period_params params =
      {
@@ -49262,7 +49460,7 @@ index c7e0dc2..906f645 100644
      };
      unix_get_device_period(&params);
      params32->result = params.result;
-@@ -2019,7 +2113,7 @@ static NTSTATUS unix_wow64_get_buffer_size(void *args)
+@@ -2019,7 +2123,7 @@ static NTSTATUS unix_wow64_get_buffer_size(void *args)
      struct get_buffer_size_params params =
      {
          .stream = params32->stream,
@@ -49271,7 +49469,7 @@ index c7e0dc2..906f645 100644
      };
      unix_get_buffer_size(&params);
      params32->result = params.result;
-@@ -2037,7 +2131,7 @@ static NTSTATUS unix_wow64_get_latency(void *args)
+@@ -2037,7 +2141,7 @@ static NTSTATUS unix_wow64_get_latency(void *args)
      struct get_latency_params params =
      {
          .stream = params32->stream,
@@ -49280,7 +49478,7 @@ index c7e0dc2..906f645 100644
      };
      unix_get_latency(&params);
      params32->result = params.result;
-@@ -2055,7 +2149,7 @@ static NTSTATUS unix_wow64_get_current_padding(void *args)
+@@ -2055,7 +2159,7 @@ static NTSTATUS unix_wow64_get_current_padding(void *args)
      struct get_current_padding_params params =
      {
          .stream = params32->stream,
@@ -49289,7 +49487,7 @@ index c7e0dc2..906f645 100644
      };
      unix_get_current_padding(&params);
      params32->result = params.result;
-@@ -2073,7 +2167,7 @@ static NTSTATUS unix_wow64_get_next_packet_size(void *args)
+@@ -2073,7 +2177,7 @@ static NTSTATUS unix_wow64_get_next_packet_size(void *args)
      struct get_next_packet_size_params params =
      {
          .stream = params32->stream,
@@ -49298,7 +49496,7 @@ index c7e0dc2..906f645 100644
      };
      unix_get_next_packet_size(&params);
      params32->result = params.result;
-@@ -2094,8 +2188,8 @@ static NTSTATUS unix_wow64_get_position(void *args)
+@@ -2094,8 +2198,8 @@ static NTSTATUS unix_wow64_get_position(void *args)
      {
          .stream = params32->stream,
          .device = params32->device,
@@ -49309,7 +49507,7 @@ index c7e0dc2..906f645 100644
      };
      unix_get_position(&params);
      params32->result = params.result;
-@@ -2113,7 +2207,7 @@ static NTSTATUS unix_wow64_get_frequency(void *args)
+@@ -2113,7 +2217,7 @@ static NTSTATUS unix_wow64_get_frequency(void *args)
      struct get_frequency_params params =
      {
          .stream = params32->stream,
@@ -49318,7 +49516,7 @@ index c7e0dc2..906f645 100644
      };
      unix_get_frequency(&params);
      params32->result = params.result;
-@@ -2133,8 +2227,8 @@ static NTSTATUS unix_wow64_set_volumes(void *args)
+@@ -2133,8 +2237,8 @@ static NTSTATUS unix_wow64_set_volumes(void *args)
      {
          .stream = params32->stream,
          .master_volume = params32->master_volume,
@@ -49329,7 +49527,7 @@ index c7e0dc2..906f645 100644
      };
      return unix_set_volumes(&params);
  }
-@@ -2184,19 +2278,19 @@ static NTSTATUS unix_wow64_get_prop_value(void *args)
+@@ -2184,19 +2288,19 @@ static NTSTATUS unix_wow64_get_prop_value(void *args)
      PROPVARIANT value;
      struct get_prop_value_params params =
      {
@@ -49355,7 +49553,7 @@ index c7e0dc2..906f645 100644
          value32->vt = value.vt;
          switch (value.vt)
          {
-@@ -2256,4 +2350,8 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+@@ -2256,4 +2360,8 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
  
  C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == funcs_count);
  

@@ -16,7 +16,7 @@
       "size": 26434
     },
     "README.md": {
-      "sha256": "fa4e734a960104acb22826603ba5f98c3ace67964268ffb838db0c2d0f6562d3",
+      "sha256": "55a929bec8b5a842e1635a48559a5876c57f487f03da3469c5ebe165d4404def",
       "size": 1077
     },
     "THIRD_PARTY_NOTICES.md": {
@@ -24,7 +24,7 @@
       "size": 1661
     },
     "WRITTEN_OFFER.md": {
-      "sha256": "2a6344efe66759020aa76b08e3a8ee562bd7a4ab0a3fc1ac17b686c5d6462651",
+      "sha256": "f5fa369484082d3d120230612caf42a3e990b74064967d3d884d60a4d434ad9c",
       "size": 1356
     },
     "include/wine/launchmygames_image_map_pool_v1.h": {
@@ -56,7 +56,7 @@
       "size": 2024
     },
     "locks/LaunchMyGamesDXMTPatchSeries.lock.json": {
-      "sha256": "d7be6782c4a6e93daf0f8872f9a52a04695b4e212a6fdb8e720681ed533f5c23",
+      "sha256": "58be1ffd2ffe4c88b3253b605db924a212cdd74eb07ae33e11794e303867892f",
       "size": 2392
     },
     "locks/LaunchMyGamesGStreamerBundle.lock.json": {
@@ -88,15 +88,15 @@
       "size": 1158
     },
     "locks/wine-patch-series.lock.json": {
-      "sha256": "15ae03a3e0740e82c6101c63b14ca8cd49f2e08c2e4a2f3ed4ac8f7ffc186a05",
+      "sha256": "5e23ada2b5eda49b1a704cdb15ddebc83a3e2e5cc4a4dfdd34f891abf5d4a5ce",
       "size": 2240
     },
     "patches/dxmt/0001-launchmygames-dxmt.patch": {
-      "sha256": "b08c056a4c7bc7bb15118b09df6c0608d5661d4aa834d887a5c319fecacc06e6",
-      "size": 1742126
+      "sha256": "c47c45e25127f1ee7a4229052c440bdc6d0025fee3f3935cf59d8d6b714c684d",
+      "size": 1759406
     },
     "patches/dxmt/PATCHES.json": {
-      "sha256": "58fd216313b5b9ae15919ef7b34c839a4d7b176ef39101f384f5ca6d088a9bda",
+      "sha256": "6cdbd9ca6aaf50f329ad7ef32de292fcfc5f06de877bd335d3cff2a1cf88c69b",
       "size": 378
     },
     "patches/dxmt/series": {
@@ -104,11 +104,11 @@
       "size": 30
     },
     "patches/wine/0001-launchmygames-wine.patch": {
-      "sha256": "c2ee49efd523071d7f566c6da453c2b73d3b1e3a767152986fdda080358947b3",
-      "size": 3328775
+      "sha256": "a84932eff1556130b6a196c80eaabd8566d427197f5bc6c9f6e8e896134e2433",
+      "size": 3337277
     },
     "patches/wine/PATCHES.json": {
-      "sha256": "4a60be420d2a48e8c6bbe622cb7fa61d00e8a532872521aaaeaf1b2d9b772d37",
+      "sha256": "cc359416339ce2878cf864b461e1b85568e5e95f1e56f01905220ea45b930d2f",
       "size": 1745
     },
     "patches/wine/series": {
@@ -124,7 +124,7 @@
   "license": "LGPL-2.1-or-later",
   "repository": "launchmygames-oss-offer",
   "schemaVersion": 1,
-  "version": "0.6.0",
+  "version": "0.6.1",
   "wineCommit": "f6c044e1890e84a4aa5e77e76ba7276a615630e1",
   "wineOverlayCount": 6,
   "winePatchCount": 1

@@ -46,7 +46,7 @@
         "id": "launchmygames-wine-v1",
         "order": 1,
         "path": "Support/EngineFork/patches/wine/0001-launchmygames-wine.patch",
-        "sha256": "c2ee49efd523071d7f566c6da453c2b73d3b1e3a767152986fdda080358947b3"
+        "sha256": "a84932eff1556130b6a196c80eaabd8566d427197f5bc6c9f6e8e896134e2433"
       }
     ]
   }

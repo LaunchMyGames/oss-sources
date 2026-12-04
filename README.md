@@ -1,6 +1,6 @@
 # Launch My Games Open-Source Compliance & Written Offer (`launchmygames-oss-offer`)
 
-Unified LGPL-2.1-or-later corresponding source & compliance repository for Launch My Games 0.6.0.
+Unified LGPL-2.1-or-later corresponding source & compliance repository for Launch My Games 0.6.1.
 
 ## Contents
 
