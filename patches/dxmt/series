@@ -1,1 +1,3 @@
 0001-launchmygames-dxmt.patch
+0002-launchmygames-dxmt-d3d12-perf.patch
+0003-launchmygames-dxmt-nil-drawable-guard.patch

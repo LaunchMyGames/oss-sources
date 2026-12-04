@@ -6422,6 +6422,28 @@ index cdb9bd6..f6c9aee 100644
      if ((status = call_seh_handlers( rec, context )) == STATUS_SUCCESS)
          NtContinue( context, FALSE );
  
+diff --git a/dlls/ntdll/heap.c b/dlls/ntdll/heap.c
+index feee54e..10c3678 100644
+--- a/dlls/ntdll/heap.c
++++ b/dlls/ntdll/heap.c
+@@ -945,8 +945,15 @@ static NTSTATUS heap_free_block( struct heap *heap, ULONG flags, struct block *b
+     block_init_free( block, flags, subheap, block_size );
+     insert_free_block( heap, flags, subheap, block );
+ 
+-    /* keep room for a full committed block as hysteresis */
+-    if (!next) subheap_decommit( heap, subheap, (char *)((struct entry *)block + 1) + REGION_ALIGN );
++    /* keep room for transient allocations as hysteresis to avoid commit/decommit thrashing */
++    if (!next)
++    {
++        const char *tail = (const char *)((struct entry *)block + 1);
++        const char *commit_end = subheap_commit_end( subheap );
++        const SIZE_T hysteresis = 16 * REGION_ALIGN;
++        if (commit_end > tail && (SIZE_T)(commit_end - tail) > hysteresis)
++            subheap_decommit( heap, subheap, tail + hysteresis );
++    }
+ 
+     return STATUS_SUCCESS;
+ }
 diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
 index 443b984..7745b5a 100644
 --- a/dlls/ntdll/loader.c
@@ -13548,10 +13570,18 @@ index 730a0cd..01c5a71 100644
      /* Signal the parent process to continue */
      SERVER_START_REQ( init_process_done )
 diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
-index 522ade3..b8d8a80 100644
+index 522ade3..65fdc90 100644
 --- a/dlls/ntdll/unix/signal_arm64.c
 +++ b/dlls/ntdll/unix/signal_arm64.c
-@@ -778,6 +778,28 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
+@@ -375,6 +375,7 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
+         NtGetContextThread( GetCurrentThread(), user_context );
+         frame->sp = (ULONG_PTR)user_context;
+         frame->pc = (ULONG_PTR)pKiUserEmulationDispatcher;
++        syscall_frame_fixup_for_fastpath( frame );
+     }
+     return status;
+ }
+@@ -778,6 +779,28 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
      REGn_sig(18, sigcontext) = (ULONG_PTR)data->teb;
  }
  
@@ -13580,7 +13610,7 @@ index 522ade3..b8d8a80 100644
  
  /***********************************************************************
   *           call_user_apc_dispatcher
-@@ -805,6 +827,8 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
+@@ -805,6 +828,8 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
          NtGetContextThread( GetCurrentThread(), &stack->context );
          stack->context.X0 = status;
      }
@@ -13589,7 +13619,7 @@ index 522ade3..b8d8a80 100644
      stack->func      = func;
      stack->args[0]   = arg1;
      stack->args[1]   = arg2;
-@@ -1023,6 +1047,115 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
+@@ -1023,6 +1048,115 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
  }
  
  
@@ -13705,7 +13735,7 @@ index 522ade3..b8d8a80 100644
  /***********************************************************************
   *           NtCallbackReturn  (NTDLL.@)
   */
-@@ -1100,6 +1233,218 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
+@@ -1100,6 +1234,218 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
  }
  
  
@@ -13924,7 +13954,7 @@ index 522ade3..b8d8a80 100644
  /**********************************************************************
   *		segv_handler
   *
-@@ -1113,6 +1458,12 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+@@ -1113,6 +1459,12 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
      EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)PC_sig(sigcontext) };
      DWORD64 esr = get_fault_esr( sigcontext );
  
@@ -13937,7 +13967,7 @@ index 522ade3..b8d8a80 100644
      switch (ESR_ELx_EC(esr))
      {
      case ESR_ELx_EC_IABT_LOW:
-@@ -1130,6 +1481,11 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+@@ -1130,6 +1482,11 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
              return;
          }
  
@@ -13949,7 +13979,7 @@ index 522ade3..b8d8a80 100644
          if (ESR_ELx_ISS_DABT_WNR(esr))
              rec.ExceptionInformation[0] = EXCEPTION_WRITE_FAULT;
          else
-@@ -1139,10 +1495,19 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+@@ -1139,10 +1496,19 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
          rec.ExceptionInformation[0] = EXCEPTION_READ_FAULT;
          break;
      }
@@ -13970,7 +14000,7 @@ index 522ade3..b8d8a80 100644
      if (handle_syscall_fault( data, sigcontext, &rec )) return;
  
      save_context( &context, sigcontext );
-@@ -1163,6 +1528,12 @@ static void ill_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+@@ -1163,6 +1529,12 @@ static void ill_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
      EXCEPTION_RECORD rec = { .ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION,
                               .ExceptionAddress = (void *)PC_sig(sigcontext) };
  
@@ -13983,7 +14013,7 @@ index 522ade3..b8d8a80 100644
      if (!(PSTATE_sig( sigcontext ) & 0x10) && /* AArch64 (not WoW) */
          !(PC_sig( sigcontext ) & 3))
      {
-@@ -1196,6 +1567,12 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+@@ -1196,6 +1568,12 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
                               .ExceptionAddress = (void *)PC_sig(sigcontext) };
      DWORD64 esr = 0;
  
@@ -13996,7 +14026,7 @@ index 522ade3..b8d8a80 100644
      save_context( &context, sigcontext );
  
  #ifdef linux
-@@ -1261,6 +1638,12 @@ static void fpe_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+@@ -1261,6 +1639,12 @@ static void fpe_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
      CONTEXT context;
      EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)PC_sig(sigcontext) };
  
@@ -14009,7 +14039,7 @@ index 522ade3..b8d8a80 100644
      switch (siginfo->si_code & 0xffff )
      {
  #ifdef FPE_FLTSUB
-@@ -1340,6 +1723,12 @@ static void abrt_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+@@ -1340,6 +1724,12 @@ static void abrt_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
                               .ExceptionFlags = EXCEPTION_NONCONTINUABLE,
                               .ExceptionAddress = (void *)PC_sig(sigcontext) };
  
@@ -14022,7 +14052,7 @@ index 522ade3..b8d8a80 100644
      save_context( &context, sigcontext );
      setup_raise_exception( data, sigcontext, &rec, &context );
  }
-@@ -1355,6 +1744,12 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+@@ -1355,6 +1745,12 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
      ucontext_t *sigcontext = _sigcontext;
      struct thread_data *data = get_thread_data();
  
@@ -14035,7 +14065,7 @@ index 522ade3..b8d8a80 100644
      if (is_inside_syscall( data, SP_sig(sigcontext) )) abort_thread(0);
      user_mode_abort_thread( 0, get_syscall_frame( data ));
  }
-@@ -1540,7 +1935,9 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
+@@ -1540,7 +1936,9 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
          XMM_SAVE_AREA32 *fpu = (XMM_SAVE_AREA32 *)i386_context->ExtendedRegisters;
          i386_context->ContextFlags = CONTEXT_I386_ALL;
          i386_context->Eax = (ULONG_PTR)entry;
@@ -14046,7 +14076,7 @@ index 522ade3..b8d8a80 100644
          i386_context->Esp = get_wow_teb( teb )->Tib.StackBase - 16;
          i386_context->Eip = pLdrSystemDllInitBlock->pRtlUserThreadStart;
          i386_context->SegCs = 0x23;
-@@ -1570,6 +1967,9 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
+@@ -1570,6 +1968,9 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
          wait_suspend( &context );
      }
  
@@ -14056,6 +14086,53 @@ index 522ade3..b8d8a80 100644
      ctx = (CONTEXT *)((ULONG_PTR)context.Sp & ~15) - 1;
      *ctx = context;
      ctx->ContextFlags = CONTEXT_FULL;
+@@ -1706,12 +2107,16 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") ":\n\t"
+                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
+                    "tbz x16, #1, 2f\n\t"        /* CONTEXT_INTEGER */
+-                   "ldp x12, x13, [sp, #0x80]\n\t" /* frame->x[16..17] */
+-                   "ldp x14, x15, [sp, #0xf8]\n\t" /* frame->sp, frame->pc */
++                   "ldr x12, [sp, #0x80]\n\t"     /* frame->x[16] */
++                   "ldr x15, [sp, #0x100]\n\t"    /* frame->pc */
+                    "cmp x12, x15\n\t"              /* frame->x16 == frame->pc? */
+-                   "ccmp x13, x14, #0, eq\n\t"     /* frame->x17 == frame->sp? */
+-                   "beq 1f\n\t"                    /* take slowpath if unequal */
+-                   "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n"
++                   "bne 3f\n\t"
++                   "ldr x13, [sp, #0x90]\n\t"     /* frame->x[18] */
++                   "cbz x13, 3f\n\t"
++                   "ldr x14, [x13, #0x378]\n\t"   /* thread_data->syscall_frame */
++                   "cmp sp, x14\n\t"
++                   "beq 1f\n"                       /* fastpath: x17 restored directly */
++                   "3:\tbl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n"
+                    "1:\tldp x0, x1, [sp, #0x00]\n\t"
+                    "ldp x2, x3, [sp, #0x10]\n\t"
+                    "ldp x4, x5, [sp, #0x20]\n\t"
+@@ -1747,12 +2152,21 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+                    "msr FPCR, x17\n\t"
+                    "ldr w17, [sp, #0x12c]\n\t"
+                    "msr FPSR, x17\n"
+-                   "1:\tldp x16, x17, [sp, #0x100]\n\t"
++                   "1:\tldr x17, [sp, #0x108]\n\t"
+                    "msr NZCV, x17\n\t"
+-                   "ldp x30, x17, [sp, #0xf0]\n\t"
++                   "ldr x30, [sp, #0xf0]\n\t"
++                   "tbz w16, #1, 4f\n\t"          /* !CONTEXT_INTEGER: return via x17=pc */
++                   "ldr x17, [sp, #0x88]\n\t"     /* restore exact frame->x[17] */
++                   "ldr x16, [sp, #0xf8]\n\t"     /* frame->sp */
+                    /* switch to user stack */
+-                   "mov sp, x17\n\t"
++                   "mov sp, x16\n\t"
++                   "ldr x16, [x18, #0x378]\n\t"   /* thread_data->syscall_frame */
++                   "ldr x16, [x16, #0x100]\n\t"   /* frame->pc */
+                    "ret x16\n"
++                   "4:\tldp x16, x17, [sp, #0xf8]\n\t"
++                   /* switch to user stack */
++                   "mov sp, x16\n\t"
++                   "ret x17\n"
+ 
+                    __ASM_LOCAL_LABEL("trace_syscall") ":\n\t"
+                    "stp x0, x1, [sp, #-0x40]!\n\t"
 diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
 index ab301f1..0399f2c 100644
 --- a/dlls/ntdll/unix/socket.c
@@ -14328,7 +14405,7 @@ index fbf054e..0067f37 100644
          }
          SERVER_END_REQ;
 diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
-index cf2883f..65097f7 100644
+index cf2883f..29a6cab 100644
 --- a/dlls/ntdll/unix/system.c
 +++ b/dlls/ntdll/unix/system.c
 @@ -1283,10 +1283,14 @@ static NTSTATUS create_logical_proc_info(void)
@@ -14477,6 +14554,171 @@ index cf2883f..65097f7 100644
  static SYSTEM_CPU_INFORMATION get_cpuinfo(void)
  {
      SYSTEM_CPU_INFORMATION info =
+@@ -2008,6 +2110,164 @@ static DWORD get_core_id_regs_arm64( struct smbios_wine_id_reg_value_arm64 *regs
+     return regidx;
+ }
+ 
++#elif defined(__APPLE__)
++
++static struct smbios_wine_id_reg_value_arm64 darwin_id_regs_cache[10];
++static DWORD darwin_id_regs_count;
++static pthread_once_t darwin_id_regs_once = PTHREAD_ONCE_INIT;
++
++static int darwin_has_arm_feature( const char *name )
++{
++    int val = 0;
++    size_t len = sizeof(val);
++    return !sysctlbyname( name, &val, &len, NULL, 0 ) && val != 0;
++}
++
++static void init_darwin_arm64_id_regs( void )
++{
++    UINT64 isar0 = 0, isar1 = 0, isar2 = 0;
++    UINT64 pfr0 = 0, pfr1 = 0;
++    UINT64 mmfr0 = 0, mmfr1 = 0, mmfr2 = 0;
++    UINT64 ctr = 0;
++    uint64_t line_size = 64;
++    size_t len = sizeof(line_size);
++    UINT64 line_log2 = 4; /* 4 << 4 == 64 bytes */
++    DWORD n = 0;
++
++    /* MIDR_EL1 (0x4000): Apple implementer (0x61), ARMv8 architecture (0xf). */
++    darwin_id_regs_cache[n++] = (struct smbios_wine_id_reg_value_arm64){ 0x4000, 0x610f0000ULL };
++
++    /* ID_AA64PFR0_EL1 (0x4020): EL0=1, EL1=1, FP/AdvSIMD supported (0 or 1 for FP16). */
++    pfr0 |= (1ULL << 0) | (1ULL << 4);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_FP16" ))
++        pfr0 |= (1ULL << 16);
++    if (darwin_has_arm_feature( "hw.optional.arm.AdvSIMD_HPFPCvt" ))
++        pfr0 |= (1ULL << 20);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_DIT" ))
++        pfr0 |= (1ULL << 48);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_CSV2" ))
++        pfr0 |= (1ULL << 56);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_CSV3" ))
++        pfr0 |= (1ULL << 60);
++    darwin_id_regs_cache[n++] = (struct smbios_wine_id_reg_value_arm64){ 0x4020, pfr0 };
++
++    /* ID_AA64PFR1_EL1 (0x4021) */
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_BTI" ))
++        pfr1 |= (1ULL << 0);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_SSBS" ))
++        pfr1 |= (2ULL << 4);
++    darwin_id_regs_cache[n++] = (struct smbios_wine_id_reg_value_arm64){ 0x4021, pfr1 };
++
++    /* ID_AA64ISAR0_EL1 (0x4030) */
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_PMULL" ))
++        isar0 |= (2ULL << 4);
++    else if (darwin_has_arm_feature( "hw.optional.arm.FEAT_AES" ))
++        isar0 |= (1ULL << 4);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_SHA1" ))
++        isar0 |= (1ULL << 8);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_SHA512" ))
++        isar0 |= (2ULL << 12);
++    else if (darwin_has_arm_feature( "hw.optional.arm.FEAT_SHA256" ))
++        isar0 |= (1ULL << 12);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_CRC32" ))
++        isar0 |= (1ULL << 16);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_LSE128" ))
++        isar0 |= (3ULL << 20);
++    else if (darwin_has_arm_feature( "hw.optional.arm.FEAT_LSE" ))
++        isar0 |= (2ULL << 20);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_RDM" ))
++        isar0 |= (1ULL << 28);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_SHA3" ))
++        isar0 |= (1ULL << 32);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_DotProd" ))
++        isar0 |= (1ULL << 44);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_FHM" ))
++        isar0 |= (1ULL << 48);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_FlagM2" ))
++        isar0 |= (2ULL << 52);
++    else if (darwin_has_arm_feature( "hw.optional.arm.FEAT_FlagM" ))
++        isar0 |= (1ULL << 52);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_RNG" ))
++        isar0 |= (1ULL << 60);
++    darwin_id_regs_cache[n++] = (struct smbios_wine_id_reg_value_arm64){ 0x4030, isar0 };
++
++    /* ID_AA64ISAR1_EL1 (0x4031) */
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_DPB2" ))
++        isar1 |= (2ULL << 0);
++    else if (darwin_has_arm_feature( "hw.optional.arm.FEAT_DPB" ))
++        isar1 |= (1ULL << 0);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_JSCVT" ))
++        isar1 |= (1ULL << 12);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_FCMA" ))
++        isar1 |= (1ULL << 16);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_LRCPC3" ))
++        isar1 |= (3ULL << 20);
++    else if (darwin_has_arm_feature( "hw.optional.arm.FEAT_LRCPC2" ))
++        isar1 |= (2ULL << 20);
++    else if (darwin_has_arm_feature( "hw.optional.arm.FEAT_LRCPC" ))
++        isar1 |= (1ULL << 20);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_FRINTTS" ))
++        isar1 |= (1ULL << 32);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_SB" ))
++        isar1 |= (1ULL << 36);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_BF16" ))
++        isar1 |= (1ULL << 44);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_I8MM" ))
++        isar1 |= (1ULL << 52);
++    darwin_id_regs_cache[n++] = (struct smbios_wine_id_reg_value_arm64){ 0x4031, isar1 };
++
++    /* ID_AA64ISAR2_EL1 (0x4032) */
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_WFxT" ))
++        isar2 |= (2ULL << 0);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_RPRES" ))
++        isar2 |= (1ULL << 4);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_MOPS" ))
++        isar2 |= (1ULL << 16);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_HBC" ))
++        isar2 |= (1ULL << 20);
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_CSSC" ))
++        isar2 |= (1ULL << 52);
++    darwin_id_regs_cache[n++] = (struct smbios_wine_id_reg_value_arm64){ 0x4032, isar2 };
++
++    /* ID_AA64MMFR0_EL1 (0x4038) */
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_ECV" ))
++        mmfr0 |= (2ULL << 60);
++    darwin_id_regs_cache[n++] = (struct smbios_wine_id_reg_value_arm64){ 0x4038, mmfr0 };
++
++    /* ID_AA64MMFR1_EL1 (0x4039) */
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_AFP" ))
++        mmfr1 |= (1ULL << 44);
++    darwin_id_regs_cache[n++] = (struct smbios_wine_id_reg_value_arm64){ 0x4039, mmfr1 };
++
++    /* ID_AA64MMFR2_EL1 (0x403a) */
++    if (darwin_has_arm_feature( "hw.optional.arm.FEAT_LSE2" ))
++        mmfr2 |= (1ULL << 32);
++    darwin_id_regs_cache[n++] = (struct smbios_wine_id_reg_value_arm64){ 0x403a, mmfr2 };
++
++    /* CTR_EL0 (0x5801): DMinLine [19:16] and IMinLine [3:0] as log2(line_size / 4). */
++    if (!sysctlbyname( "hw.cachelinesize", &line_size, &len, NULL, 0 ) && line_size >= 4)
++    {
++        uint64_t words = line_size / 4;
++        line_log2 = 0;
++        while ((1ULL << line_log2) < words && line_log2 < 15) line_log2++;
++    }
++    ctr = (line_log2 << 16) | line_log2;
++    darwin_id_regs_cache[n++] = (struct smbios_wine_id_reg_value_arm64){ 0x5801, ctr };
++
++    darwin_id_regs_count = n;
++}
++
++static DWORD get_core_id_regs_arm64( struct smbios_wine_id_reg_value_arm64 *regs,
++                                     WORD logical_thread_id )
++{
++    DWORD i;
++
++    pthread_once( &darwin_id_regs_once, init_darwin_arm64_id_regs );
++    for (i = 0; i < darwin_id_regs_count; i++)
++        regs[i] = darwin_id_regs_cache[i];
++    return darwin_id_regs_count;
++}
++
+ #else
+ 
+ static DWORD get_core_id_regs_arm64( struct smbios_wine_id_reg_value_arm64 *regs,
 diff --git a/dlls/ntdll/unix/tape.c b/dlls/ntdll/unix/tape.c
 index b9dadff..f172bc1 100644
 --- a/dlls/ntdll/unix/tape.c
@@ -14835,7 +15077,7 @@ index c8ca97d..28f3d96 100644
                                        const struct pe_mapping_info *pe_mapping );
  
 diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
-index f6173f0..a3dcc2e 100644
+index f6173f0..469e703 100644
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
 @@ -27,10 +27,12 @@
@@ -15338,7 +15580,7 @@ index f6173f0..a3dcc2e 100644
  }
  
  #ifdef USE_UFFD_WRITEWATCH
-@@ -626,1377 +1035,9420 @@ static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
+@@ -626,1377 +1035,9486 @@ static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
      return ptr;
  }
  
@@ -18312,12 +18554,24 @@ index f6173f0..a3dcc2e 100644
      }
 -    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
  }
-+
+-#endif
+ 
 +static NTSTATUS launchmygames_wow64_prepare_guest_slots_locked( ULONG_PTR guest_base, SIZE_T size )
 +{
 +    SIZE_T page_count, host_size;
 +    uintptr_t host;
-+
+ 
+-/***********************************************************************
+- *           find_view
+- *
+- * Find the view containing a given address. virtual_mutex must be held by caller.
+- *
+- * PARAMS
+- *      addr  [I] Address
+- *
+- * RETURNS
+- *	View: Success
+- *	NULL: Failure
 +    if (!size || size & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1) ||
 +        guest_base & (PM_SHADOW_GUEST_PAGE_SIZE_V1 - 1))
 +        return STATUS_INVALID_PARAMETER;
@@ -18892,9 +19146,11 @@ index f6173f0..a3dcc2e 100644
 + * directly faults (write() returns EFAULT).  Ranges outside the populated
 + * guest window, and every address without shadow addressing, are returned
 + * unchanged.
-+ */
+  */
+-static struct file_view *find_view( const void *addr, size_t size )
 +const void *virtual_launchmygames_wow64_host_ptr( ULONG guest, size_t size )
-+{
+ {
+-    struct wine_rb_entry *ptr = views_tree.root;
 +    if (!launchmygames_shadow_enabled || !guest || size > PM_SHADOW_IDENTITY_FLOOR_V1 ||
 +        guest > PM_SHADOW_IDENTITY_FLOOR_V1 - size)
 +        return ULongToPtr( guest );
@@ -21912,9 +22168,17 @@ index f6173f0..a3dcc2e 100644
 + *
 + * Deletes a view. virtual_mutex must be held by caller.
 + */
++#ifdef __APPLE__
++static unsigned int emu_stack_cache_gen;
++#endif
++
 +static NTSTATUS delete_view( struct file_view *view ) /* [in] View */
 +{
 +    struct launchmygames_arm64ec_relocation_scope *scope = view->relocation_scope;
++
++#ifdef __APPLE__
++    __atomic_fetch_add( &emu_stack_cache_gen, 1, __ATOMIC_RELEASE );
++#endif
 +
 +    if (launchmygames_is_shadow_view( view ))
 +    {
@@ -22369,6 +22633,64 @@ index f6173f0..a3dcc2e 100644
 +    size = ROUND_SIZE( base, size, host_page_mask );
 +    if (!size) return 0;
 +    pages = size / host_page_size;
++
++#ifdef __APPLE__
++    if (view && !(view->protect & SEC_IMAGE) &&
++        ((mode == MPROTECT_TARGET_VPROT && !(vprot_override & (VPROT_WRITE | VPROT_WRITECOPY))) ||
++         (mode != MPROTECT_TARGET_VPROT && (clear & (VPROT_WRITE | VPROT_WRITECOPY)))))
++        __atomic_fetch_add( &emu_stack_cache_gen, 1, __ATOMIC_RELEASE );
++#endif
++
++    /* Fast path for uniform host-granule-aligned non-shadow, non-managed-exec,
++     * non-writewatch ranges. Avoids two O(N) per-page metadata scans under
++     * virtual_mutex for VirtualAlloc(MEM_COMMIT) / VirtualProtect. */
++    if (mode == MPROTECT_TARGET_VPROT &&
++        (host_page_size == page_size ||
++         (!((ULONG_PTR)base & host_page_mask) && !(requested_size & host_page_mask))) &&
++        view && !launchmygames_is_shadow_view( view ) &&
++        !is_managed_exec_view( view ) &&
++        !(view->protect & VPROT_WRITEWATCH) &&
++        !(is_arm64ec() && (view->protect & VPROT_ARM64EC)))
++    {
++        vprot = vprot_override & ~VPROT_LAUNCHMYGAMES_SMC_TRAP;
++        prot = get_view_unix_prot( view, range_base, vprot, &invalid );
++        if (invalid)
++        {
++            errno = EACCES;
++            return -1;
++        }
++        if (!mprotect_exec( launchmygames_view_host_address( view, range_base ),
++                            size, prot, FALSE ) ||
++            !launchmygames_exec_image_range_fallback( view,
++                launchmygames_view_host_address( view, range_base ), size, prot ))
++            return 0;
++        count = pages;
++        goto failed;
++    }
++
++    if (pages == 1)
++    {
++        vprot = mode == MPROTECT_TARGET_METADATA &&
++                !launchmygames_is_shadow_view( view )
++                ? (get_host_page_vprot( addr ) & ~clear) | set
++                : get_override_host_page_vprot(
++                    view, addr, base, requested_size, set, clear,
++                    mode == MPROTECT_TARGET_METADATA ? MPROTECT_TARGET_BITS : mode,
++                    vprot_override );
++        prot = get_view_unix_prot( view, addr, vprot, &invalid );
++        if (invalid)
++        {
++            errno = EACCES;
++            return -1;
++        }
++        if (!mprotect_exec( launchmygames_view_host_address( view, addr ),
++                            host_page_size, prot, is_managed_exec_view( view ) ) ||
++            !launchmygames_exec_image_range_fallback( view,
++                launchmygames_view_host_address( view, addr ), host_page_size, prot ))
++            return 0;
++        count = 1;
++        goto failed;
++    }
 +
 +    /* Validate every target host granule before changing any permission. */
 +    for (i = 0; i < pages; i++)
@@ -24112,7 +24434,8 @@ index f6173f0..a3dcc2e 100644
 +        status = STATUS_INVALID_DEVICE_STATE;
 +        goto done;
 +    }
-+
+ 
+-    if ((const char *)addr + size < (const char *)addr) return NULL; /* overflow */
 +    peb_block = launchmygames_wow64_find_object_kind_locked(
 +        LAUNCHMYGAMES_WOW64_SHADOW_OBJECT_PEB32_BLOCK );
 +    teb_block = launchmygames_wow64_find_object_kind_locked(
@@ -24129,7 +24452,10 @@ index f6173f0..a3dcc2e 100644
 +        status = STATUS_INVALID_DEVICE_STATE;
 +        goto done;
 +    }
-+
+ 
+-    while (ptr)
+-    {
+-        struct file_view *view = WINE_RB_ENTRY_VALUE( ptr, struct file_view, entry );
 +    guest_peb32 = peb_block->guest_base + PM_SHADOW_GUEST_PAGE_SIZE_V1;
 +    guest_teb32 = teb_block->guest_base + teb_offset;
 +    guest_peb32_host = launchmygames_wow64_guest_span_locked(
@@ -24152,7 +24478,11 @@ index f6173f0..a3dcc2e 100644
 +        status = STATUS_INVALID_DEVICE_STATE;
 +        goto done;
 +    }
-+
+ 
+-        if (view->base > addr) ptr = ptr->left;
+-        else if ((const char *)view->base + view->size <= (const char *)addr) ptr = ptr->right;
+-        else if ((const char *)view->base + view->size < (const char *)addr + size) break;  /* size too large */
+-        else return view;
 +    native_wow64_information = (WOW64INFO *)(wow_peb + 1);
 +    memcpy( preserved_wow64_information, native_wow64_information,
 +            sizeof(preserved_wow64_information) );
@@ -24165,7 +24495,8 @@ index f6173f0..a3dcc2e 100644
 +    {
 +        status = STATUS_INVALID_DEVICE_STATE;
 +        goto done;
-+    }
+     }
+-    return NULL;
 +
 +    descriptor.struct_size = sizeof(descriptor);
 +    descriptor.abi_version = PM_WOW64_BOOTSTRAP_ABI_VERSION_V1;
@@ -24193,29 +24524,14 @@ index f6173f0..a3dcc2e 100644
 +#else
 +    if (!launchmygames_shadow_enabled) return STATUS_NOT_SUPPORTED;
 +    return STATUS_INVALID_DEVICE_STATE;
- #endif
-+}
++#endif
+ }
  
--
--/***********************************************************************
-- *           find_view
-- *
-- * Find the view containing a given address. virtual_mutex must be held by caller.
-- *
-- * PARAMS
-- *      addr  [I] Address
-- *
-- * RETURNS
-- *	View: Success
-- *	NULL: Failure
-- */
--static struct file_view *find_view( const void *addr, size_t size )
 +/* Publish the sole process BOP as a logical x86 address backed by Wine's
 + * sparse high alias.  Darwin executes none of these bytes, so the host page
 + * is read-only and never uses MAP_JIT. */
 +static NTSTATUS launchmygames_wow64_prepare_bop_descriptor_locked(void)
- {
--    struct wine_rb_entry *ptr = views_tree.root;
++{
 +    struct launchmygames_wow64_shadow_object *object;
 +    PMWOW64BopDescriptorV1 descriptor = { 0 };
 +    const BYTE expected_code[] = { 0xcd, 0x2e, 0xcd, 0x2e };
@@ -24248,14 +24564,18 @@ index f6173f0..a3dcc2e 100644
 +    return STATUS_SUCCESS;
 +}
  
--    if ((const char *)addr + size < (const char *)addr) return NULL; /* overflow */
+-/***********************************************************************
+- *           is_write_watch_range
+- */
+-static inline BOOL is_write_watch_range( const void *addr, size_t size )
 +ULONG_PTR virtual_launchmygames_get_wow64_peb_guest(void)
-+{
+ {
+-    struct file_view *view = find_view( addr, size );
+-    return view && (view->protect & VPROT_WRITEWATCH);
 +    struct launchmygames_wow64_shadow_object *object;
 +    ULONG_PTR guest_peb = 0;
 +    sigset_t sigset;
- 
--    while (ptr)
++
 +    if (!launchmygames_shadow_enabled) return (ULONG_PTR)wow_peb;
 +    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 +    if (launchmygames_wow64_shadow_catalog_ready_locked() &&
@@ -24266,38 +24586,16 @@ index f6173f0..a3dcc2e 100644
 +        guest_peb = object->guest_base + PM_SHADOW_GUEST_PAGE_SIZE_V1;
 +    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
 +    if (!guest_peb)
-     {
--        struct file_view *view = WINE_RB_ENTRY_VALUE( ptr, struct file_view, entry );
--
--        if (view->base > addr) ptr = ptr->left;
--        else if ((const char *)view->base + view->size <= (const char *)addr) ptr = ptr->right;
--        else if ((const char *)view->base + view->size < (const char *)addr + size) break;  /* size too large */
--        else return view;
++    {
 +        ERR( "LaunchMyGames WoW64 guest PEB requested before frozen catalog publication\n" );
 +        exit(1);
-     }
--    return NULL;
++    }
 +    return guest_peb;
  }
  
--
--/***********************************************************************
-- *           is_write_watch_range
-- */
--static inline BOOL is_write_watch_range( const void *addr, size_t size )
 +static uint32_t launchmygames_wow64_shadow_vprot( BYTE vprot )
- {
--    struct file_view *view = find_view( addr, size );
--    return view && (view->protect & VPROT_WRITEWATCH);
--}
++{
 +    uint32_t protection = PM_SHADOW_PROTECTION_NONE_V1;
- 
-+    if (!(vprot & VPROT_COMMITTED) || (vprot & VPROT_GUARD)) return protection;
-+    if (vprot & VPROT_READ) protection |= PM_SHADOW_PROTECTION_READ_V1;
-+    if (vprot & (VPROT_WRITE | VPROT_WRITECOPY)) protection |= PM_SHADOW_PROTECTION_WRITE_V1;
-+    if (vprot & VPROT_EXEC) protection |= PM_SHADOW_PROTECTION_EXECUTE_V1;
-+    return protection;
-+}
  
 -/***********************************************************************
 - *           find_view_range
@@ -24306,6 +24604,13 @@ index f6173f0..a3dcc2e 100644
 - * virtual_mutex must be held by caller.
 - */
 -static struct file_view *find_view_range( const void *addr, size_t size )
++    if (!(vprot & VPROT_COMMITTED) || (vprot & VPROT_GUARD)) return protection;
++    if (vprot & VPROT_READ) protection |= PM_SHADOW_PROTECTION_READ_V1;
++    if (vprot & (VPROT_WRITE | VPROT_WRITECOPY)) protection |= PM_SHADOW_PROTECTION_WRITE_V1;
++    if (vprot & VPROT_EXEC) protection |= PM_SHADOW_PROTECTION_EXECUTE_V1;
++    return protection;
++}
++
 +static PMShadowStatusV1 launchmygames_wow64_shadow_lookup_guest_locked(
 +    uint64_t guest_address, uintptr_t *host_address, uint64_t *available,
 +    uint32_t *protection )
@@ -25463,54 +25768,32 @@ index f6173f0..a3dcc2e 100644
 -    /* Check for overlapping views. This can happen if the previous view
 -     * was a system view that got unmapped behind our back. In that case
 -     * we recover by simply deleting it. */
+-
+-    while ((view = find_view_range( base, size )))
+-    {
+-        TRACE( "overlapping view %p-%p for %p-%p\n",
+-               view->base, (char *)view->base + view->size, base, (char *)base + size );
+-        assert( view->protect & VPROT_SYSTEM );
+-        delete_view( view );
+-    }
+-
+-    if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
+-
+-    /* Create the view structure */
 +    BYTE old = get_page_vprot( page );
  
--    while ((view = find_view_range( base, size )))
+-    if (!(view = alloc_view()))
 +    if ((!use_kernel_writewatch || launchmygames_is_shadow_view( view )) &&
 +        (view->protect & VPROT_WRITEWATCH))
 +        vprot = (old & VPROT_WRITEWATCH) | (vprot & ~VPROT_WRITEWATCH);
 +    if (!launchmygames_shadow_enabled && view && (view->protect & VPROT_GUEST_EXEC_DATA))
      {
--        TRACE( "overlapping view %p-%p for %p-%p\n",
--               view->base, (char *)view->base + view->size, base, (char *)base + size );
--        assert( view->protect & VPROT_SYSTEM );
--        delete_view( view );
+-        FIXME( "out of memory for %p-%p\n", base, (char *)base + size );
+-        return STATUS_NO_MEMORY;
 +        if ((vprot & (VPROT_WRITE|VPROT_WRITECOPY)) && !(vprot & VPROT_GUARD))
 +            vprot |= old & VPROT_LAUNCHMYGAMES_SMC_TRAP;
 +        else vprot &= ~VPROT_LAUNCHMYGAMES_SMC_TRAP;
 +        return vprot;
-     }
-+    if (launchmygames_is_shadow_view( view ) && is_vprot_exec_write( vprot ))
-+        vprot |= old & VPROT_LAUNCHMYGAMES_SMC_TRAP;
-+    else vprot &= ~VPROT_LAUNCHMYGAMES_SMC_TRAP;
-+    return vprot;
-+}
- 
--    if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
- 
--    /* Create the view structure */
-+/***********************************************************************
-+ *           set_vprot_metadata
-+ *
-+ * Install logical Windows protection metadata without changing host pages.
-+ * PE image loading uses this to stage every 4 KiB section before applying
-+ * the resulting 16 KiB host-page protections in one pass.
-+ */
-+static void set_vprot_metadata( struct file_view *view, void *base, size_t size, BYTE vprot )
-+{
-+    char *page, *end;
- 
--    if (!(view = alloc_view()))
-+    if (!launchmygames_is_shadow_view( view ))
-     {
--        FIXME( "out of memory for %p-%p\n", base, (char *)base + size );
--        return STATUS_NO_MEMORY;
-+        if ((!use_kernel_writewatch || launchmygames_is_shadow_view( view )) &&
-+            (view->protect & VPROT_WRITEWATCH))
-+            set_page_vprot_bits( base, size, vprot & ~VPROT_WRITEWATCH,
-+                                 ~vprot & ~VPROT_WRITEWATCH );
-+        else set_page_vprot( base, size, vprot );
-+        return;
      }
 -
 -    view->base    = base;
@@ -25524,37 +25807,32 @@ index f6173f0..a3dcc2e 100644
 -
 -    *view_ret = view;
 -    return STATUS_SUCCESS;
-+    page = ROUND_ADDR( base, page_mask );
-+    end = page + ROUND_SIZE( base, size, page_mask );
-+    for (; page < end; page += page_size)
-+        set_page_vprot( page, page_size,
-+                        prospective_page_vprot( view, page, vprot ) );
++    if (launchmygames_is_shadow_view( view ) && is_vprot_exec_write( vprot ))
++        vprot |= old & VPROT_LAUNCHMYGAMES_SMC_TRAP;
++    else vprot &= ~VPROT_LAUNCHMYGAMES_SMC_TRAP;
++    return vprot;
  }
  
  
  /***********************************************************************
 - *           get_win32_prot
-+ *           set_vprot
++ *           set_vprot_metadata
   *
 - * Convert page protections to Win32 flags.
-+ * Change the protection of a range of pages.
++ * Install logical Windows protection metadata without changing host pages.
++ * PE image loading uses this to stage every 4 KiB section before applying
++ * the resulting 16 KiB host-page protections in one pass.
   */
 -static DWORD get_win32_prot( BYTE vprot, unsigned int map_prot )
-+static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
++static void set_vprot_metadata( struct file_view *view, void *base, size_t size, BYTE vprot )
  {
 -    DWORD ret = VIRTUAL_Win32Flags[vprot & 0x0f];
 -    if (vprot & VPROT_GUARD) ret |= PAGE_GUARD;
 -    if (map_prot & SEC_NOCACHE) ret |= PAGE_NOCACHE;
 -    return ret;
-+    vprot = normalize_vprot( view, vprot );
-+    /* mprotect_range_transaction validates every final host granule before
-+       any host mprotect or Wine metadata update. */
-+    if (mprotect_range_transaction( view, base, size, 0, 0,
-+                                    MPROTECT_TARGET_VPROT, vprot )) return FALSE;
-+    set_vprot_metadata( view, base, size, vprot );
-+    return TRUE;
- }
- 
+-}
+-
++    char *page, *end;
  
 -/***********************************************************************
 - *           get_vprot_flags
@@ -25562,15 +25840,10 @@ index f6173f0..a3dcc2e 100644
 - * Build page protections from Win32 flags.
 - */
 -static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image )
-+/* Mirror an internal Wine metadata transition into the public mutable table
-+ * under the provider's existing odd epoch.  virtual_mutex is held throughout;
-+ * the only nested lock is epoch_mutex, preserving virtual -> epoch order. */
-+static BOOL launchmygames_wow64_mirror_vprot_update_locked(
-+    struct file_view *view, void *base, size_t size, BYTE set, BYTE clear,
-+    enum mprotect_target_mode mode )
- {
+-{
 -    switch(protect & 0xff)
--    {
++    if (!launchmygames_is_shadow_view( view ))
+     {
 -    case PAGE_READONLY:
 -        *vprot = VPROT_READ;
 -        break;
@@ -25603,10 +25876,69 @@ index f6173f0..a3dcc2e 100644
 -        break;
 -    default:
 -        return STATUS_INVALID_PAGE_PROTECTION;
--    }
++        if ((!use_kernel_writewatch || launchmygames_is_shadow_view( view )) &&
++            (view->protect & VPROT_WRITEWATCH))
++            set_page_vprot_bits( base, size, vprot & ~VPROT_WRITEWATCH,
++                                 ~vprot & ~VPROT_WRITEWATCH );
++        else set_page_vprot( base, size, vprot );
++        return;
+     }
 -    if (protect & PAGE_GUARD) *vprot |= VPROT_GUARD;
 -    return STATUS_SUCCESS;
--}
++    page = ROUND_ADDR( base, page_mask );
++    end = page + ROUND_SIZE( base, size, page_mask );
++    for (; page < end; page += page_size)
++        set_page_vprot( page, page_size,
++                        prospective_page_vprot( view, page, vprot ) );
+ }
+ 
+ 
+ /***********************************************************************
+- *           mprotect_exec
++ *           set_vprot
+  *
+- * Wrapper for mprotect, adds PROT_EXEC if forced by force_exec_prot
++ * Change the protection of a range of pages.
+  */
+-static inline int mprotect_exec( void *base, size_t size, int unix_prot )
++static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
+ {
+-    if (force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
+-    {
+-        TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
+-        if (!mprotect( base, size, unix_prot | PROT_EXEC )) return 0;
+-        /* exec + write may legitimately fail, in that case fall back to write only */
+-        if (!(unix_prot & PROT_WRITE)) return -1;
+-    }
+-
+-    return mprotect( base, size, unix_prot );
++    vprot = normalize_vprot( view, vprot );
++    /* mprotect_range_transaction validates every final host granule before
++       any host mprotect or Wine metadata update. */
++    if (mprotect_range_transaction( view, base, size, 0, 0,
++                                    MPROTECT_TARGET_VPROT, vprot )) return FALSE;
++    set_vprot_metadata( view, base, size, vprot );
++    return TRUE;
+ }
+ 
+ 
+-/***********************************************************************
+- *           mprotect_range
+- *
+- * Call mprotect on a page range, applying the protections from the per-page byte.
+- */
+-static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
++/* Mirror an internal Wine metadata transition into the public mutable table
++ * under the provider's existing odd epoch.  virtual_mutex is held throughout;
++ * the only nested lock is epoch_mutex, preserving virtual -> epoch order. */
++static BOOL launchmygames_wow64_mirror_vprot_update_locked(
++    struct file_view *view, void *base, size_t size, BYTE set, BYTE clear,
++    enum mprotect_target_mode mode )
+ {
+-    size_t i, count;
+-    char *addr = ROUND_ADDR( base, host_page_mask );
+-    int prot, next;
+-    BYTE vprot;
 +    BOOL success = FALSE;
 +    uint64_t token, generation = 0;
 +    PMShadowStatusV1 shadow_status;
@@ -25621,7 +25953,8 @@ index f6173f0..a3dcc2e 100644
 +        return FALSE;
 +    if (!(pages = malloc( count )) || !(map_state = malloc( count )))
 +        goto done;
-+
+ 
+-    size = ROUND_SIZE( base, size, host_page_mask );
 +    pthread_mutex_lock( &launchmygames_wow64_mutable_epoch_mutex );
 +    token = launchmygames_wow64_mutable_update_token;
 +    shadow_status = launchmygames_wow64_mutable_validate_update_locked(
@@ -25655,6 +25988,9 @@ index f6173f0..a3dcc2e 100644
 +        }
 +        else new_vprot = (new_vprot & ~clear) | set;
  
+-    vprot = get_host_page_vprot( addr );
+-    prot = get_unix_prot( (vprot & ~clear) | set );
+-    for (count = i = 1; i < size / host_page_size; i++, count++)
 +        if (new_vprot & VPROT_COMMITTED)
 +            new_map_state |= PM_SHADOW_MAP_COMMIT_V1;
 +        else new_map_state &= ~PM_SHADOW_MAP_COMMIT_V1;
@@ -25664,32 +26000,27 @@ index f6173f0..a3dcc2e 100644
 +                first + page, pages[page], map_state[page] ))
 +            shadow_status = PM_SHADOW_STATUS_INTERNAL_ERROR_V1;
 +    }
- 
--/***********************************************************************
-- *           mprotect_exec
-- *
-- * Wrapper for mprotect, adds PROT_EXEC if forced by force_exec_prot
-- */
--static inline int mprotect_exec( void *base, size_t size, int unix_prot )
--{
--    if (force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
++
 +    if (!shadow_status)
 +        shadow_status = launchmygames_wow64_mutable_apply_pages_locked(
 +            first, count, pages, map_state );
 +    if (!shadow_status)
      {
--        TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
--        if (!mprotect( base, size, unix_prot | PROT_EXEC )) return 0;
--        /* exec + write may legitimately fail, in that case fall back to write only */
--        if (!(unix_prot & PROT_WRITE)) return -1;
+-        vprot = get_host_page_vprot( addr + count * host_page_size );
+-        next = get_unix_prot( (vprot & ~clear) | set );
+-        if (next == prot) continue;
+-        if (mprotect_exec( addr, count * host_page_size, prot )) return -1;
+-        addr += count * host_page_size;
+-        prot = next;
+-        count = 0;
 +        if (mode == MPROTECT_TARGET_EXEC_WRITE)
 +            launchmygames_set_page_vprot_exec_write_trap( base, size );
 +        else set_page_vprot_bits( base, size, set, clear );
 +        success = TRUE;
      }
+-    return mprotect_exec( addr, count * host_page_size, prot );
 +    pthread_mutex_unlock( &launchmygames_wow64_mutable_epoch_mutex );
- 
--    return mprotect( base, size, unix_prot );
++
 +done:
 +    free( pages );
 +    free( map_state );
@@ -25698,57 +26029,16 @@ index f6173f0..a3dcc2e 100644
  
  
  /***********************************************************************
-- *           mprotect_range
+- *           set_vprot
 + *           update_vprot_bits
   *
-- * Call mprotect on a page range, applying the protections from the per-page byte.
+- * Change the protection of a range of pages.
 + * Transactionally change selected logical protection bits.  This is used by
 + * fault, guard, and write-watch paths that previously changed Wine metadata
 + * before discovering that the corresponding host mprotect had failed.
   */
--static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
-+static BOOL update_vprot_bits( void *base, size_t size, BYTE set, BYTE clear )
- {
--    size_t i, count;
--    char *addr = ROUND_ADDR( base, host_page_mask );
--    int prot, next;
--    BYTE vprot;
--
--    size = ROUND_SIZE( base, size, host_page_mask );
--
--    vprot = get_host_page_vprot( addr );
--    prot = get_unix_prot( (vprot & ~clear) | set );
--    for (count = i = 1; i < size / host_page_size; i++, count++)
--    {
--        vprot = get_host_page_vprot( addr + count * host_page_size );
--        next = get_unix_prot( (vprot & ~clear) | set );
--        if (next == prot) continue;
--        if (mprotect_exec( addr, count * host_page_size, prot )) return -1;
--        addr += count * host_page_size;
--        prot = next;
--        count = 0;
--    }
--    return mprotect_exec( addr, count * host_page_size, prot );
-+    struct file_view *view = launchmygames_resolve_view_range_locked( &base, size );
-+
-+    if (!view) return FALSE;
-+    if (launchmygames_is_shadow_view( view ) && !launchmygames_x64_low_window())
-+        return launchmygames_wow64_mirror_vprot_update_locked(
-+            view, base, size, set, clear, MPROTECT_TARGET_BITS );
-+    if (mprotect_range_transaction( view, base, size, set, clear,
-+                                    MPROTECT_TARGET_BITS, 0 )) return FALSE;
-+    set_page_vprot_bits( base, size, set, clear );
-+    return TRUE;
- }
- 
- 
--/***********************************************************************
-- *           set_vprot
-- *
-- * Change the protection of a range of pages.
-- */
 -static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
-+static BOOL update_exec_write_vprot( void *base, size_t size )
++static BOOL update_vprot_bits( void *base, size_t size, BYTE set, BYTE clear )
  {
 -    if (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
 -    {
@@ -25760,6 +26050,21 @@ index f6173f0..a3dcc2e 100644
 -        if (enable_write_exceptions && is_vprot_exec_write( vprot )) vprot |= VPROT_WRITEWATCH;
 -        else if (use_kernel_writewatch && view->protect & VPROT_WRITEWATCH) vprot &= ~VPROT_WRITEWATCH;
 -        set_page_vprot( base, size, vprot );
++    struct file_view *view = launchmygames_resolve_view_range_locked( &base, size );
++
++    if (!view) return FALSE;
++    if (launchmygames_is_shadow_view( view ) && !launchmygames_x64_low_window())
++        return launchmygames_wow64_mirror_vprot_update_locked(
++            view, base, size, set, clear, MPROTECT_TARGET_BITS );
++    if (mprotect_range_transaction( view, base, size, set, clear,
++                                    MPROTECT_TARGET_BITS, 0 )) return FALSE;
++    set_page_vprot_bits( base, size, set, clear );
++    return TRUE;
++}
++
++
++static BOOL update_exec_write_vprot( void *base, size_t size )
++{
 +    struct file_view *view = launchmygames_resolve_view_range_locked( &base, size );
 +    const char *page, *end;
 +    BOOL changed = FALSE;
@@ -25790,7 +26095,7 @@ index f6173f0..a3dcc2e 100644
  }
  
  
-@@ -2009,8 +10461,21 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
+@@ -2009,8 +10527,21 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
  {
      unsigned int vprot;
      NTSTATUS status;
@@ -25812,7 +26117,7 @@ index f6173f0..a3dcc2e 100644
      if (is_view_valloc( view ))
      {
          if (vprot & VPROT_WRITECOPY) return STATUS_INVALID_PAGE_PROTECTION;
-@@ -2026,34 +10491,76 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
+@@ -2026,34 +10557,76 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
  }
  
  
@@ -25894,7 +26199,7 @@ index f6173f0..a3dcc2e 100644
  }
  
  
-@@ -2062,17 +10569,20 @@ static void update_write_watches( void *base, size_t size, size_t accessed_size
+@@ -2062,17 +10635,20 @@ static void update_write_watches( void *base, size_t size, size_t accessed_size
   *
   * Reset write watches in a memory range.
   */
@@ -25921,7 +26226,7 @@ index f6173f0..a3dcc2e 100644
  }
  
  
-@@ -2193,7 +10703,12 @@ static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
+@@ -2193,7 +10769,12 @@ static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
      char *start = base, *end = (char *)base + ROUND_SIZE( 0, size, host_page_mask );
  
      if ((UINT_PTR)base & host_page_mask) return STATUS_CONFLICTING_ADDRESSES;
@@ -25935,7 +26240,7 @@ index f6173f0..a3dcc2e 100644
  
      LIST_FOR_EACH_ENTRY( area, &reserved_areas, struct reserved_area, entry )
      {
-@@ -2242,34 +10757,92 @@ failed:
+@@ -2242,34 +10823,92 @@ failed:
   * Create a view and mmap the corresponding memory area.
   * virtual_mutex must be held by caller.
   */
@@ -26032,7 +26337,7 @@ index f6173f0..a3dcc2e 100644
          }
          *view_ret = view;
          return STATUS_SUCCESS;
-@@ -2277,17 +10850,124 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+@@ -2277,17 +10916,124 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
  
      if (limit_high && limit_low >= limit_high) return STATUS_INVALID_PARAMETER;
  
@@ -26161,7 +26466,7 @@ index f6173f0..a3dcc2e 100644
          if ((status = map_fixed_area( base, size, unix_prot ))) return status;
          if (is_beyond_limit( base, size, working_set_limit )) working_set_limit = address_space_limit;
          ptr = base;
-@@ -2302,6 +10982,90 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+@@ -2302,6 +11048,90 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
          if (limit_low && (void *)limit_low > start) start = (void *)limit_low;
          if (limit_high && (void *)limit_high < end) end = (char *)limit_high + 1;
  
@@ -26252,7 +26557,7 @@ index f6173f0..a3dcc2e 100644
          if ((ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
          {
              TRACE( "got mem in reserved area %p-%p\n", ptr, (char *)ptr + size );
-@@ -2311,7 +11075,12 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+@@ -2311,7 +11141,12 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
          if (start > address_space_start || end < host_addr_space_limit || top_down)
          {
              if (!(ptr = map_free_area( start, end, host_size, top_down, unix_prot, align_mask )))
@@ -26265,7 +26570,7 @@ index f6173f0..a3dcc2e 100644
              TRACE( "got mem with map_free_area %p-%p\n", ptr, (char *)ptr + size );
              goto done;
          }
-@@ -2321,6 +11090,8 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+@@ -2321,6 +11156,8 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
              if ((ptr = anon_mmap_alloc( view_size, unix_prot )) == MAP_FAILED)
              {
                  status = (errno == ENOMEM) ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
@@ -26274,7 +26579,7 @@ index f6173f0..a3dcc2e 100644
                  ERR( "anon mmap error %s, size %p, unix_prot %#x\n",
                       strerror(errno), (void *)view_size, unix_prot );
                  return status;
-@@ -2334,12 +11105,75 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+@@ -2334,12 +11171,75 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
          ptr = unmap_extra_space( ptr, view_size, host_size, align_mask );
      }
  done:
@@ -26351,7 +26656,7 @@ index f6173f0..a3dcc2e 100644
  /***********************************************************************
   *           map_file_into_view
   *
-@@ -2349,14 +11183,13 @@ done:
+@@ -2349,14 +11249,13 @@ done:
  static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start, size_t size,
                                      off_t offset, unsigned int vprot, BOOL removable )
  {
@@ -26368,7 +26673,7 @@ index f6173f0..a3dcc2e 100644
      if (vprot & VPROT_WRITE) flags |= MAP_SHARED;
      else if (vprot & VPROT_WRITECOPY) flags |= MAP_PRIVATE;
      else
-@@ -2373,14 +11206,15 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
+@@ -2373,14 +11272,15 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
  
      map_size = ROUND_SIZE( start, size, page_mask );
      map_addr = ROUND_ADDR( (char *)view->base + start, page_mask );
@@ -26386,7 +26691,7 @@ index f6173f0..a3dcc2e 100644
      {
          if (mmap( host_addr, host_size, prot, flags, fd, offset ) != MAP_FAILED)
              return STATUS_SUCCESS;
-@@ -2414,8 +11248,14 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
+@@ -2414,8 +11314,14 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
          return STATUS_INVALID_PARAMETER;
      }
  
@@ -26403,7 +26708,7 @@ index f6173f0..a3dcc2e 100644
      return STATUS_SUCCESS;
  }
  
-@@ -2472,6 +11312,11 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
+@@ -2472,6 +11378,11 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
  static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size )
  {
      char *host_end, *host_start = (char *)ROUND_SIZE( 0, base, host_page_mask );
@@ -26415,7 +26720,7 @@ index f6173f0..a3dcc2e 100644
  
      if (!size)
      {
-@@ -2480,6 +11325,33 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size
+@@ -2480,6 +11391,33 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size
      }
      else host_end = ROUND_ADDR( base + size, host_page_mask );
  
@@ -26449,7 +26754,7 @@ index f6173f0..a3dcc2e 100644
      if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
      set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );
      if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
-@@ -2496,6 +11368,8 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size
+@@ -2496,6 +11434,8 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size
  static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size_t size )
  {
      assert( size < view->size );
@@ -26458,7 +26763,7 @@ index f6173f0..a3dcc2e 100644
  
      if (view->base != base && base + size != (char *)view->base + view->size)
      {
-@@ -2506,12 +11380,18 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
+@@ -2506,12 +11446,18 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
              ERR( "out of memory for %p-%p\n", base, base + size );
              return STATUS_NO_MEMORY;
          }
@@ -26480,7 +26785,7 @@ index f6173f0..a3dcc2e 100644
          register_view( view );
          register_view( new_view );
  
-@@ -2523,11 +11403,15 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
+@@ -2523,11 +11469,15 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
          unregister_view( view );
          if (view->base == base)
          {
@@ -26496,7 +26801,7 @@ index f6173f0..a3dcc2e 100644
          register_view( view );
          VIRTUAL_DEBUG_DUMP_VIEW( view );
      }
-@@ -2545,6 +11429,8 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
+@@ -2545,6 +11495,8 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
  {
      NTSTATUS status;
  
@@ -26505,7 +26810,7 @@ index f6173f0..a3dcc2e 100644
      if (!size) return STATUS_INVALID_PARAMETER_3;
      if (!(view->protect & VPROT_PLACEHOLDER)) return STATUS_CONFLICTING_ADDRESSES;
      if (view->protect & VPROT_FREE_PLACEHOLDER && size == view->size) return STATUS_CONFLICTING_ADDRESSES;
-@@ -2561,7 +11447,8 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
+@@ -2561,7 +11513,8 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
          status = remove_pages_from_view( view, base, size );
          if (status) return status;
  
@@ -26515,7 +26820,7 @@ index f6173f0..a3dcc2e 100644
          if (status) return status;
      }
  
-@@ -2584,13 +11471,18 @@ static NTSTATUS free_pages( struct file_view *view, char *base, size_t size )
+@@ -2584,13 +11537,18 @@ static NTSTATUS free_pages( struct file_view *view, char *base, size_t size )
      char *host_end = base + size;
      NTSTATUS status;
  
@@ -26536,7 +26841,7 @@ index f6173f0..a3dcc2e 100644
      /* new view needs to start on page boundary */
  
      if (view->base == base)  /* shrink from the start */
-@@ -2660,6 +11552,8 @@ static NTSTATUS coalesce_placeholders( struct file_view *view, char *base, size_
+@@ -2660,6 +11618,8 @@ static NTSTATUS coalesce_placeholders( struct file_view *view, char *base, size_
  
      unregister_view( view );
      view->size = views_size;
@@ -26545,7 +26850,7 @@ index f6173f0..a3dcc2e 100644
      register_view( view );
  
      VIRTUAL_DEBUG_DUMP_VIEW( view );
-@@ -2690,7 +11584,7 @@ static NTSTATUS allocate_dos_memory( struct file_view **view, unsigned int vprot
+@@ -2690,7 +11650,7 @@ static NTSTATUS allocate_dos_memory( struct file_view **view, unsigned int vprot
      if (mmap_is_in_reserved_area( low_64k, dosmem_size - 0x10000 ) != 1)
      {
          addr = anon_mmap_tryfixed( low_64k, dosmem_size - 0x10000, unix_prot, 0 );
@@ -26554,7 +26859,7 @@ index f6173f0..a3dcc2e 100644
      }
  
      /* now try to allocate the low 64K too */
-@@ -2718,7 +11612,7 @@ static NTSTATUS allocate_dos_memory( struct file_view **view, unsigned int vprot
+@@ -2718,7 +11678,7 @@ static NTSTATUS allocate_dos_memory( struct file_view **view, unsigned int vprot
  
      size = (char *)dosmem_size - (char *)addr;
      anon_mmap_fixed( addr, size, unix_prot, 0 );
@@ -26563,7 +26868,7 @@ index f6173f0..a3dcc2e 100644
  }
  
  
-@@ -2801,7 +11695,7 @@ static void alloc_arm64ec_map(void)
+@@ -2801,7 +11761,7 @@ static void alloc_arm64ec_map(void)
      SIZE_T size = ((ULONG_PTR)address_space_limit + page_size) >> (page_shift + 3);  /* one bit per page */
  
      size = ROUND_SIZE( 0, size, host_page_mask );
@@ -26572,7 +26877,7 @@ index f6173f0..a3dcc2e 100644
      if (status)
      {
          ERR( "failed to allocate ARM64EC map: %08x\n", status );
-@@ -2814,7 +11708,7 @@ static void alloc_arm64ec_map(void)
+@@ -2814,7 +11774,7 @@ static void alloc_arm64ec_map(void)
  /***********************************************************************
   *           update_arm64ec_ranges
   */
@@ -26581,7 +26886,7 @@ index f6173f0..a3dcc2e 100644
                                     const IMAGE_DATA_DIRECTORY *dir, UINT *entry_point )
  {
      const IMAGE_ARM64EC_METADATA *metadata;
-@@ -2823,13 +11717,13 @@ static void update_arm64ec_ranges( struct file_view *view, IMAGE_NT_HEADERS *nt,
+@@ -2823,13 +11783,13 @@ static void update_arm64ec_ranges( struct file_view *view, IMAGE_NT_HEADERS *nt,
      const IMAGE_LOAD_CONFIG_DIRECTORY *cfg = (void *)(base + dir->VirtualAddress);
      ULONG i, size = min( dir->Size, cfg->Size );
  
@@ -26599,7 +26904,7 @@ index f6173f0..a3dcc2e 100644
      map = (void *)(base + metadata->CodeMap);
  
      for (i = 0; i < metadata->CodeMapCount; i++)
-@@ -2837,6 +11731,7 @@ static void update_arm64ec_ranges( struct file_view *view, IMAGE_NT_HEADERS *nt,
+@@ -2837,6 +11797,7 @@ static void update_arm64ec_ranges( struct file_view *view, IMAGE_NT_HEADERS *nt,
          if ((map[i].StartOffset & 0x3) != 1 /* arm64ec */) continue;
          set_arm64ec_range( base + (map[i].StartOffset & ~3), map[i].Length );
      }
@@ -26607,7 +26912,7 @@ index f6173f0..a3dcc2e 100644
  }
  
  
-@@ -2898,6 +11793,19 @@ static void update_arm64x_mapping( struct file_view *view, IMAGE_NT_HEADERS *nt,
+@@ -2898,6 +11859,19 @@ static void update_arm64x_mapping( struct file_view *view, IMAGE_NT_HEADERS *nt,
      sec = cfg->DynamicValueRelocTableSection;
      if (!sec || sec > nt->FileHeader.NumberOfSections) return;
      if (offset >= sections[sec - 1].Misc.VirtualSize) return;
@@ -26627,7 +26932,7 @@ index f6173f0..a3dcc2e 100644
      table = (const IMAGE_DYNAMIC_RELOCATION_TABLE *)(base + sections[sec - 1].VirtualAddress + offset);
      ptr = (const char *)(table + 1);
      end = ptr + table->Size;
-@@ -2964,6 +11872,148 @@ static IMAGE_DATA_DIRECTORY *get_data_dir( IMAGE_NT_HEADERS *nt, SIZE_T total_si
+@@ -2964,6 +11938,148 @@ static IMAGE_DATA_DIRECTORY *get_data_dir( IMAGE_NT_HEADERS *nt, SIZE_T total_si
      return data;
  }
  
@@ -26776,7 +27081,7 @@ index f6173f0..a3dcc2e 100644
  
  /***********************************************************************
   *           process_relocation_block
-@@ -3020,6 +12070,79 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
+@@ -3020,6 +12136,79 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
      return (IMAGE_BASE_RELOCATION *)reloc;  /* return address of next block */
  }
  
@@ -26856,7 +27161,7 @@ index f6173f0..a3dcc2e 100644
  
  /***********************************************************************
   *           map_image_into_view
-@@ -3092,8 +12215,24 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+@@ -3092,8 +12281,24 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                  goto done;  /* Windows refuses to load in that case too */
          }
  
@@ -26883,7 +27188,7 @@ index f6173f0..a3dcc2e 100644
  
          /* no relocations are performed on non page-aligned binaries */
          status = STATUS_SUCCESS;
-@@ -3134,6 +12273,21 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+@@ -3134,6 +12339,21 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                              debugstr_us(nt_name), sec[i].Name, ptr + sec[i].VirtualAddress,
                              sec[i].PointerToRawData, (int)pos, file_size, map_size,
                              sec[i].Characteristics );
@@ -26905,7 +27210,7 @@ index f6173f0..a3dcc2e 100644
              if (map_file_into_view( view, shared_fd, sec[i].VirtualAddress, map_size, pos,
                                      VPROT_COMMITTED | VPROT_READ | VPROT_WRITE, FALSE ) != STATUS_SUCCESS)
              {
-@@ -3202,10 +12356,20 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+@@ -3202,10 +12422,20 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
              /* reload changed machine from NT header */
              image_info->machine = nt->FileHeader.Machine;
          }
@@ -26928,7 +27233,7 @@ index f6173f0..a3dcc2e 100644
      if (machine && machine != nt->FileHeader.Machine)
      {
          status = STATUS_NOT_SUPPORTED;
-@@ -3236,7 +12400,11 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+@@ -3236,7 +12466,11 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
  
      /* set the image protections */
  
@@ -26941,7 +27246,7 @@ index f6173f0..a3dcc2e 100644
  
      for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
      {
-@@ -3252,11 +12420,19 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+@@ -3252,11 +12486,19 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
          if (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)   vprot |= VPROT_WRITECOPY;
          if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) vprot |= VPROT_EXEC;
  
@@ -26950,21 +27255,21 @@ index f6173f0..a3dcc2e 100644
 -                 sec[i].Characteristics, debugstr_us(nt_name), sec[i].Name );
 +        set_vprot_metadata( view, ptr + sec[i].VirtualAddress, size,
 +                            normalize_vprot( view, vprot ));
-     }
- 
++    }
++
 +    if (mprotect_range( view->base, view->size, 0, 0 ))
 +    {
 +        ERR( "failed to apply final host protections on image %s\n", debugstr_us(nt_name) );
 +        status = STATUS_ACCESS_DENIED;
 +        goto done;
-+    }
-+
+     }
+ 
 +    launchmygames_arm_relocation_pending( view, nt );
 +
  #ifdef VALGRIND_LOAD_PDB_DEBUGINFO
      VALGRIND_LOAD_PDB_DEBUGINFO(fd, ptr, total_size, ptr - (char *)wine_server_get_ptr( image_info->base ));
  #endif
-@@ -3343,9 +12519,122 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
+@@ -3343,9 +12585,122 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
      BOOL top_down = (image_info->image_charact & IMAGE_FILE_DLL) &&
                      (image_info->image_flags & IMAGE_FLAGS_ImageDynamicallyRelocated);
  
@@ -27087,7 +27392,7 @@ index f6173f0..a3dcc2e 100644
      /* first try the specified base */
  
      if (image_info->map_addr)
-@@ -3360,7 +12649,7 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
+@@ -3360,7 +12715,7 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
      }
      if (base)
      {
@@ -27096,7 +27401,7 @@ index f6173f0..a3dcc2e 100644
          if (!status) return status;
      }
  
-@@ -3378,13 +12667,13 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
+@@ -3378,13 +12733,13 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
      }
      if (start < end && (start != limit_low || end != limit_high))
      {
@@ -27112,7 +27417,7 @@ index f6173f0..a3dcc2e 100644
  }
  
  
-@@ -3402,6 +12691,8 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+@@ -3402,6 +12757,8 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
      int shared_fd = -1, shared_needs_close = 0;
      SIZE_T size = pe_mapping->image.map_size;
      struct file_view *view;
@@ -27121,7 +27426,7 @@ index f6173f0..a3dcc2e 100644
      unsigned int status;
      sigset_t sigset;
  
-@@ -3439,6 +12730,19 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+@@ -3439,6 +12796,19 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
      status = map_image_into_view( view, &pe_mapping->nt_name, unix_fd, &pe_mapping->image,
                                    machine, shared_fd, needs_close );
      if (status == STATUS_SUCCESS)
@@ -27141,7 +27446,7 @@ index f6173f0..a3dcc2e 100644
      {
          if (offset)
          {
-@@ -3446,7 +12750,12 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+@@ -3446,7 +12816,12 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
              size -= offset;
          }
  
@@ -27155,7 +27460,7 @@ index f6173f0..a3dcc2e 100644
          SERVER_START_REQ( map_image_view )
          {
              req->mapping = wine_server_obj_handle( mapping );
-@@ -3458,6 +12767,20 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+@@ -3458,6 +12833,20 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
              status = wine_server_call( req );
          }
          SERVER_END_REQ;
@@ -27176,7 +27481,7 @@ index f6173f0..a3dcc2e 100644
      }
      if (NT_SUCCESS(status))
      {
-@@ -3466,7 +12789,21 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+@@ -3466,7 +12855,21 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
          *size_ptr = size;
          VIRTUAL_DEBUG_DUMP_VIEW( view );
      }
@@ -27199,7 +27504,7 @@ index f6173f0..a3dcc2e 100644
  
  done:
      server_leave_uninterrupted_section( &virtual_mutex, &sigset );
-@@ -3496,7 +12833,11 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+@@ -3496,7 +12899,11 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
      unsigned int vprot, sec_flags;
      struct file_view *view;
      LARGE_INTEGER offset;
@@ -27211,7 +27516,7 @@ index f6173f0..a3dcc2e 100644
  
      switch(protect)
      {
-@@ -3574,8 +12915,37 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+@@ -3574,8 +12981,37 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
      if ((res = server_get_unix_fd( handle, 0, &unix_handle, &needs_close, NULL, NULL ))) return res;
  
      server_enter_uninterrupted_section( &virtual_mutex, &sigset );
@@ -27251,7 +27556,7 @@ index f6173f0..a3dcc2e 100644
      if (res) goto done;
  
      TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
-@@ -3583,18 +12953,21 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+@@ -3583,18 +13019,21 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
      if (res == STATUS_SUCCESS)
      {
          /* file mappings must always be accessible */
@@ -27283,7 +27588,7 @@ index f6173f0..a3dcc2e 100644
      }
      else ERR( "mapping %p %lx %s failed\n", view->base, size, wine_dbgstr_longlong(offset.QuadPart) );
  
-@@ -3626,8 +12999,16 @@ static void *alloc_virtual_heap( SIZE_T size )
+@@ -3626,8 +13065,16 @@ static void *alloc_virtual_heap( SIZE_T size )
          void *base = area->base;
          void *end = (char *)base + area->size;
  
@@ -27300,7 +27605,7 @@ index f6173f0..a3dcc2e 100644
          if (is_win64 && base < (void *)0x80000000) break;
          if (preload_reserve_end >= end)
          {
-@@ -3678,6 +13059,8 @@ void virtual_init(void)
+@@ -3678,6 +13125,8 @@ void virtual_init(void)
      host_addr_space_limit = address_space_limit;
  #endif
  
@@ -27309,7 +27614,7 @@ index f6173f0..a3dcc2e 100644
      kernel_writewatch_init();
  
      if (preload_info && *preload_info)
-@@ -3699,6 +13082,8 @@ void virtual_init(void)
+@@ -3699,6 +13148,8 @@ void virtual_init(void)
          }
          unsetenv( "WINEPRELOADRESERVE" );
      }
@@ -27318,7 +27623,7 @@ index f6173f0..a3dcc2e 100644
  
      /* try to find space in a reserved area for the views and pages protection table */
  #ifdef _WIN64
-@@ -3722,6 +13107,14 @@ void virtual_init(void)
+@@ -3722,6 +13173,14 @@ void virtual_init(void)
      size = (char *)address_space_start - (char *)0x10000;
      if (size && mmap_is_in_reserved_area( (void*)0x10000, size ) == 1)
          anon_mmap_fixed( (void *)0x10000, size, PROT_READ | PROT_WRITE, 0 );
@@ -27333,7 +27638,7 @@ index f6173f0..a3dcc2e 100644
  }
  
  
-@@ -3884,7 +13277,7 @@ NTSTATUS virtual_create_builtin_view( void *module, const UNICODE_STRING *nt_nam
+@@ -3884,7 +13343,7 @@ NTSTATUS virtual_create_builtin_view( void *module, const UNICODE_STRING *nt_nam
      int i;
  
      server_enter_uninterrupted_section( &virtual_mutex, &sigset );
@@ -27342,7 +27647,7 @@ index f6173f0..a3dcc2e 100644
                            VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY | VPROT_EXEC );
      if (!status)
      {
-@@ -3931,15 +13324,23 @@ NTSTATUS virtual_create_builtin_view( void *module, const UNICODE_STRING *nt_nam
+@@ -3931,15 +13390,23 @@ NTSTATUS virtual_create_builtin_view( void *module, const UNICODE_STRING *nt_nam
   */
  NTSTATUS virtual_relocate_module( void *module )
  {
@@ -27367,7 +27672,7 @@ index f6173f0..a3dcc2e 100644
  
      if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
          image_base = ((const IMAGE_NT_HEADERS64 *)nt)->OptionalHeader.ImageBase;
-@@ -3953,39 +13354,104 @@ NTSTATUS virtual_relocate_module( void *module )
+@@ -3953,39 +13420,104 @@ NTSTATUS virtual_relocate_module( void *module )
      {
          ERR( "Need to relocate module from %p to %p, but relocation records are stripped\n",
               (void *)image_base, module );
@@ -27487,7 +27792,7 @@ index f6173f0..a3dcc2e 100644
  }
  
  
-@@ -4053,21 +13519,58 @@ TEB *virtual_alloc_first_teb(void)
+@@ -4053,21 +13585,58 @@ TEB *virtual_alloc_first_teb(void)
      SIZE_T total = 32 * block_size;
      struct thread_data *thread_data;
  
@@ -27554,7 +27859,7 @@ index f6173f0..a3dcc2e 100644
      peb = (PEB *)((char *)teb_block + 31 * block_size + (is_win64 ? 0 : page_size));
      teb = init_teb( ptr, FALSE );
  
-@@ -4103,8 +13606,39 @@ NTSTATUS virtual_alloc_teb( struct thread_data *data )
+@@ -4103,8 +13672,39 @@ NTSTATUS virtual_alloc_teb( struct thread_data *data )
          {
              SIZE_T total = 32 * block_size;
  
@@ -27596,7 +27901,7 @@ index f6173f0..a3dcc2e 100644
              {
                  server_leave_uninterrupted_section( &virtual_mutex, &sigset );
                  return status;
-@@ -4113,8 +13647,14 @@ NTSTATUS virtual_alloc_teb( struct thread_data *data )
+@@ -4113,8 +13713,14 @@ NTSTATUS virtual_alloc_teb( struct thread_data *data )
              teb_block_pos = 32;
          }
          ptr = ((char *)teb_block + --teb_block_pos * block_size);
@@ -27613,7 +27918,7 @@ index f6173f0..a3dcc2e 100644
      }
      data->teb = init_teb( ptr, is_wow64() );
      list_add_head( &teb_list, &data->entry );
-@@ -4141,7 +13681,7 @@ struct thread_data *virtual_alloc_thread_data(void)
+@@ -4141,7 +13747,7 @@ struct thread_data *virtual_alloc_thread_data(void)
      SIZE_T size = signal_stack_mask + 1 + kernel_stack_size;
  
      server_enter_uninterrupted_section( &virtual_mutex, &sigset );
@@ -27622,7 +27927,7 @@ index f6173f0..a3dcc2e 100644
      if (!status)
      {
          data = view->base;
-@@ -4159,6 +13699,89 @@ struct thread_data *virtual_alloc_thread_data(void)
+@@ -4159,6 +13765,89 @@ struct thread_data *virtual_alloc_thread_data(void)
      return data;
  }
  
@@ -27712,7 +28017,7 @@ index f6173f0..a3dcc2e 100644
  
  /***********************************************************************
   *           virtual_free_thread_data
-@@ -4185,7 +13808,9 @@ void virtual_free_thread_data( struct thread_data *data )
+@@ -4185,7 +13874,9 @@ void virtual_free_thread_data( struct thread_data *data )
          NtFreeVirtualMemory( GetCurrentProcess(), (void **)&teb->ChpeV2CpuAreaInfo, &size, MEM_RELEASE );
      }
  #endif
@@ -27723,7 +28028,7 @@ index f6173f0..a3dcc2e 100644
      {
          size = 0;
          NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE );
-@@ -4235,7 +13860,7 @@ WORD ldt_update_entry( WORD sel, LDT_ENTRY entry )
+@@ -4235,7 +13926,7 @@ WORD ldt_update_entry( WORD sel, LDT_ENTRY entry )
  
          if (map_view( &view, NULL, sizeof(*ldt_copy), MEM_TOP_DOWN,
                        VPROT_COMMITTED | VPROT_READ | VPROT_WRITE,
@@ -27732,7 +28037,7 @@ index f6173f0..a3dcc2e 100644
          ldt_copy = view->base;
          if (is_win64) wow_peb->SpareUlongs[0] = PtrToUlong( ldt_copy );
          else peb->SpareUlongs[0] = PtrToUlong( ldt_copy );
-@@ -4344,6 +13969,61 @@ NTSTATUS WINAPI NtSetLdtEntries( ULONG sel1, ULONG entry1_low, ULONG entry1_high
+@@ -4344,6 +14035,61 @@ NTSTATUS WINAPI NtSetLdtEntries( ULONG sel1, ULONG entry1_low, ULONG entry1_high
  #endif /* defined(__i386__) || defined(__x86_64__) */
  
  
@@ -27794,7 +28099,7 @@ index f6173f0..a3dcc2e 100644
  /***********************************************************************
   *           virtual_clear_tls_index
   */
-@@ -4351,20 +14031,33 @@ NTSTATUS virtual_clear_tls_index( ULONG index )
+@@ -4351,20 +14097,33 @@ NTSTATUS virtual_clear_tls_index( ULONG index )
  {
      struct thread_data *data;
      sigset_t sigset;
@@ -27828,7 +28133,7 @@ index f6173f0..a3dcc2e 100644
          server_leave_uninterrupted_section( &virtual_mutex, &sigset );
      }
      else
-@@ -4373,23 +14066,37 @@ NTSTATUS virtual_clear_tls_index( ULONG index )
+@@ -4373,23 +14132,37 @@ NTSTATUS virtual_clear_tls_index( ULONG index )
          if (index >= 8 * sizeof(peb->TlsExpansionBitmapBits)) return STATUS_INVALID_PARAMETER;
  
          server_enter_uninterrupted_section( &virtual_mutex, &sigset );
@@ -27868,7 +28173,7 @@ index f6173f0..a3dcc2e 100644
  }
  
  
-@@ -4413,8 +14120,12 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
+@@ -4413,8 +14186,12 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
  
      server_enter_uninterrupted_section( &virtual_mutex, &sigset );
  
@@ -27882,7 +28187,7 @@ index f6173f0..a3dcc2e 100644
      if (status != STATUS_SUCCESS) goto done;
  
  #ifdef VALGRIND_STACK_REGISTER
-@@ -4427,19 +14138,372 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
+@@ -4427,19 +14204,372 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
          set_page_vprot( view->base, host_page_size, 0 );
          set_page_vprot( (char *)view->base + host_page_size, host_page_size,
                          VPROT_READ | VPROT_WRITE | VPROT_COMMITTED | VPROT_GUARD );
@@ -27983,7 +28288,7 @@ index f6173f0..a3dcc2e 100644
 +    {
 +        status = STATUS_NO_MEMORY;
 +        goto done;
-+    }
+     }
 +    status = map_view( &view, NULL, size, 0,
 +                       VPROT_READ | VPROT_WRITE | VPROT_COMMITTED, 0, 0, 0, FALSE );
 +    if (status) goto done;
@@ -28054,7 +28359,7 @@ index f6173f0..a3dcc2e 100644
 +    else if ((status = launchmygames_wow64_insert_object_locked( &object )))
 +    {
 +        goto failed_slots;
-     }
++    }
 +    object.page_vprot = NULL; /* ownership moved into the catalog */
 +
 +    stack->OldStackBase = 0;
@@ -28221,14 +28526,7 @@ index f6173f0..a3dcc2e 100644
 +    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
 +    return out->GuestTeb32 ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_STATE;
 +}
- 
--    /* note: limit is lower than base since the stack grows down */
--    stack->OldStackBase = 0;
--    stack->OldStackLimit = 0;
--    stack->DeallocationStack = view->base;
--    stack->StackBase = (char *)view->base + view->size;
--    stack->StackLimit = (char *)view->base + (guard_page ? 2 * host_page_size : 0);
--done:
++
 +/* Query-only catalog lookup.  Unlike the staging accessor this never runs
 + * during the owner-only odd mutation generation: a PE ThreadBasicInformation
 + * caller still holds FEX's execution pin and may observe only a stable even
@@ -28238,7 +28536,14 @@ index f6173f0..a3dcc2e 100644
 +    struct launchmygames_wow64_shadow_object *teb_object;
 +    sigset_t sigset;
 +    BOOL stable;
-+
+ 
+-    /* note: limit is lower than base since the stack grows down */
+-    stack->OldStackBase = 0;
+-    stack->OldStackLimit = 0;
+-    stack->DeallocationStack = view->base;
+-    stack->StackBase = (char *)view->base + view->size;
+-    stack->StackLimit = (char *)view->base + (guard_page ? 2 * host_page_size : 0);
+-done:
 +    if (!teb || !guest_teb || !launchmygames_shadow_enabled) return STATUS_INVALID_PARAMETER;
 +    *guest_teb = 0;
 +    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
@@ -28264,7 +28569,7 @@ index f6173f0..a3dcc2e 100644
  }
  
  
-@@ -4470,6 +14534,7 @@ void virtual_map_user_shared_data(void)
+@@ -4470,6 +14600,7 @@ void virtual_map_user_shared_data(void)
      }
      if (needs_close) close( fd );
      NtClose( section );
@@ -28272,7 +28577,7 @@ index f6173f0..a3dcc2e 100644
  }
  
  
-@@ -4564,22 +14629,32 @@ static BOOL is_inside_thread_stack( struct thread_data *data, void *ptr, struct
+@@ -4564,22 +14695,32 @@ static BOOL is_inside_thread_stack( struct thread_data *data, void *ptr, struct
  /***********************************************************************
   *           grow_thread_stack
   */
@@ -28314,7 +28619,7 @@ index f6173f0..a3dcc2e 100644
          ret = STATUS_STACK_OVERFLOW;
      }
      if (stack_info->is_wow)
-@@ -4595,16 +14670,154 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct
+@@ -4595,16 +14736,154 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct
  /***********************************************************************
   *           virtual_handle_fault
   */
@@ -28471,7 +28776,7 @@ index f6173f0..a3dcc2e 100644
  
  #ifdef __APPLE__
      /* Rosetta on Apple Silicon misreports certain write faults as read faults. */
-@@ -4615,16 +14828,31 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+@@ -4615,16 +14894,31 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
      }
  #endif
  
@@ -28507,7 +28812,7 @@ index f6173f0..a3dcc2e 100644
      }
      else if (err == EXCEPTION_WRITE_FAULT)
      {
-@@ -4638,12 +14866,31 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+@@ -4638,12 +14932,31 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
              }
              else
              {
@@ -28542,7 +28847,7 @@ index f6173f0..a3dcc2e 100644
          {
              if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ))
                  ret = STATUS_SUCCESS;
-@@ -4673,6 +14920,40 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
+@@ -4673,6 +14986,55 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
          WARN( "exception outside of stack limits addr %p stack %p (%p-%p-%p)\n",
                rec->ExceptionAddress, stack, data->teb->DeallocationStack,
                data->teb->Tib.StackLimit, data->teb->Tib.StackBase );
@@ -28554,8 +28859,17 @@ index f6173f0..a3dcc2e 100644
 +            abort_thread(1);
 +        }
 +        {
++            static __thread mach_vm_address_t cached_base;
++            static __thread mach_vm_address_t cached_end;
++            static __thread unsigned int cached_gen;
 +            mach_vm_address_t addr = (mach_vm_address_t)(stack - size);
 +            mach_vm_address_t end = (mach_vm_address_t)stack;
++            unsigned int gen = __atomic_load_n( &emu_stack_cache_gen, __ATOMIC_ACQUIRE );
++
++            if (gen == cached_gen && cached_end > cached_base &&
++                addr >= cached_base && end <= cached_end)
++                return stack - size;
++
 +            while (addr < end)
 +            {
 +                mach_vm_address_t region = addr;
@@ -28575,6 +28889,12 @@ index f6173f0..a3dcc2e 100644
 +                         kr == KERN_SUCCESS ? info.protection : 0, rec->ExceptionAddress );
 +                    abort_thread(1);
 +                }
++                if (region <= (mach_vm_address_t)(stack - size) && region + region_size >= end)
++                {
++                    cached_base = region;
++                    cached_end = region + region_size;
++                    cached_gen = gen;
++                }
 +                if (region + region_size <= addr) break;
 +                addr = region + region_size;
 +            }
@@ -28583,7 +28903,7 @@ index f6173f0..a3dcc2e 100644
          return stack - size;
      }
  
-@@ -4690,7 +14971,8 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
+@@ -4690,7 +15052,8 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
      {
          char *page = ROUND_ADDR( stack, host_page_mask );
          mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
@@ -28593,7 +28913,7 @@ index f6173f0..a3dcc2e 100644
          {
              rec->ExceptionCode = STATUS_STACK_OVERFLOW;
              rec->NumberParameters = 0;
-@@ -4714,8 +14996,48 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
+@@ -4714,8 +15077,48 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
  static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_watch )
  {
      size_t i;
@@ -28643,7 +28963,7 @@ index f6173f0..a3dcc2e 100644
      size = ROUND_SIZE( base, size, host_page_mask );
      for (i = 0; i < size; i += host_page_size)
      {
-@@ -4724,8 +15046,8 @@ static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_wat
+@@ -4724,8 +15127,8 @@ static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_wat
          if (!(get_unix_prot( vprot & ~VPROT_WRITEWATCH ) & PROT_WRITE))
              return STATUS_INVALID_USER_BUFFER;
      }
@@ -28654,7 +28974,7 @@ index f6173f0..a3dcc2e 100644
      return STATUS_SUCCESS;
  }
  
-@@ -4748,7 +15070,8 @@ unsigned int virtual_locked_server_call( void *req_ptr )
+@@ -4748,7 +15151,8 @@ unsigned int virtual_locked_server_call( void *req_ptr )
      if (!(ret = check_write_access( addr, size, &has_write_watch )))
      {
          ret = server_call_unlocked( req );
@@ -28664,7 +28984,7 @@ index f6173f0..a3dcc2e 100644
      }
      else memset( &req->u.reply, 0, sizeof(req->u.reply) );
      server_leave_uninterrupted_section( &virtual_mutex, &sigset );
-@@ -4773,7 +15096,11 @@ ssize_t virtual_locked_read( int fd, void *addr, size_t size )
+@@ -4773,7 +15177,11 @@ ssize_t virtual_locked_read( int fd, void *addr, size_t size )
      {
          ret = read( fd, addr, size );
          err = errno;
@@ -28677,7 +28997,7 @@ index f6173f0..a3dcc2e 100644
      }
      server_leave_uninterrupted_section( &virtual_mutex, &sigset );
      errno = err;
-@@ -4798,7 +15125,11 @@ ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset )
+@@ -4798,7 +15206,11 @@ ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset )
      {
          ret = pread( fd, addr, size, offset );
          err = errno;
@@ -28690,7 +29010,7 @@ index f6173f0..a3dcc2e 100644
      }
      server_leave_uninterrupted_section( &virtual_mutex, &sigset );
      errno = err;
-@@ -4829,7 +15160,12 @@ ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags )
+@@ -4829,7 +15241,12 @@ ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags )
          err = errno;
      }
      if (has_write_watch)
@@ -28704,7 +29024,7 @@ index f6173f0..a3dcc2e 100644
  
      server_leave_uninterrupted_section( &virtual_mutex, &sigset );
      errno = err;
-@@ -4976,7 +15312,8 @@ NTSTATUS virtual_uninterrupted_write_memory( void *addr, const void *buffer, SIZ
+@@ -4976,7 +15393,8 @@ NTSTATUS virtual_uninterrupted_write_memory( void *addr, const void *buffer, SIZ
      if (!(ret = check_write_access( addr, size, &has_write_watch )))
      {
          memcpy( addr, buffer, size );
@@ -28714,7 +29034,7 @@ index f6173f0..a3dcc2e 100644
      }
      server_leave_uninterrupted_section( &virtual_mutex, &sigset );
      return ret;
-@@ -4990,22 +15327,18 @@ NTSTATUS virtual_uninterrupted_write_memory( void *addr, const void *buffer, SIZ
+@@ -4990,22 +15408,18 @@ NTSTATUS virtual_uninterrupted_write_memory( void *addr, const void *buffer, SIZ
   */
  void virtual_set_force_exec( BOOL enable )
  {
@@ -28746,7 +29066,7 @@ index f6173f0..a3dcc2e 100644
      server_leave_uninterrupted_section( &virtual_mutex, &sigset );
  }
  
-@@ -5022,8 +15355,10 @@ void virtual_enable_write_exceptions( BOOL enable )
+@@ -5022,8 +15436,10 @@ void virtual_enable_write_exceptions( BOOL enable )
      if (!enable_write_exceptions && enable)  /* change all existing views */
      {
          WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
@@ -28759,7 +29079,7 @@ index f6173f0..a3dcc2e 100644
      }
      enable_write_exceptions = enable;
      server_leave_uninterrupted_section( &virtual_mutex, &sigset );
-@@ -5085,7 +15420,7 @@ void virtual_set_large_address_space(void)
+@@ -5085,7 +15501,7 @@ void virtual_set_large_address_space(void)
      {
          if (!is_wow64())
          {
@@ -28768,7 +29088,7 @@ index f6173f0..a3dcc2e 100644
  #ifndef __APPLE__  /* don't free the zerofill section on macOS */
              if ((main_image_info.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA) &&
                  (main_image_info.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE))
-@@ -5112,13 +15447,50 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+@@ -5112,13 +15528,50 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
                                           ULONG_PTR limit_low, ULONG_PTR limit_high,
                                           ULONG_PTR align, ULONG attributes )
  {
@@ -28820,7 +29140,7 @@ index f6173f0..a3dcc2e 100644
  
      /* Round parameters to a page boundary */
  
-@@ -5148,6 +15520,15 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+@@ -5148,6 +15601,15 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
          size = ROUND_SIZE( 0, size, page_mask );
      }
  
@@ -28836,7 +29156,7 @@ index f6173f0..a3dcc2e 100644
      /* Compute the alloc type flags */
  
      if (!(type & (MEM_COMMIT | MEM_RESERVE | MEM_RESET))
-@@ -5158,43 +15539,182 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+@@ -5158,43 +15620,182 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
      }
  
      if (type & MEM_RESERVE_PLACEHOLDER && (protect != PAGE_NOACCESS)) return STATUS_INVALID_PARAMETER;
@@ -29027,7 +29347,7 @@ index f6173f0..a3dcc2e 100644
          else if (!(status = set_protection( view, base, size, protect )) && (view->protect & SEC_RESERVE))
          {
              SERVER_START_REQ( add_mapping_committed_range )
-@@ -5208,12 +15728,28 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+@@ -5208,12 +15809,28 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
          }
      }
  
@@ -29058,7 +29378,7 @@ index f6173f0..a3dcc2e 100644
      if (!status) VIRTUAL_DEBUG_DUMP_VIEW( view );
  
      server_leave_uninterrupted_section( &virtual_mutex, &sigset );
-@@ -5224,7 +15760,12 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+@@ -5224,7 +15841,12 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
          *size_ptr = size;
      }
      else if (status == STATUS_NO_MEMORY)
@@ -29071,7 +29391,7 @@ index f6173f0..a3dcc2e 100644
  
      return status;
  }
-@@ -5242,6 +15783,30 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
+@@ -5242,6 +15864,30 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
  
      TRACE("%p %p %08lx %x %08x\n", process, *ret, *size_ptr, type, protect );
  
@@ -29102,7 +29422,7 @@ index f6173f0..a3dcc2e 100644
      if (!*size_ptr) return STATUS_INVALID_PARAMETER;
      if (zero_bits > 21 && zero_bits < 32) return STATUS_INVALID_PARAMETER_3;
      if (zero_bits > 32 && zero_bits < granularity_mask) return STATUS_INVALID_PARAMETER_3;
-@@ -5392,6 +15957,17 @@ NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *s
+@@ -5392,6 +16038,17 @@ NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *s
                                    &align, &attributes, &machine );
      if (status) return status;
  
@@ -29120,7 +29440,7 @@ index f6173f0..a3dcc2e 100644
      if (type & ~type_mask) return STATUS_INVALID_PARAMETER;
      if (*ret && (align || limit_low || limit_high)) return STATUS_INVALID_PARAMETER;
      if (!*size_ptr) return STATUS_INVALID_PARAMETER;
-@@ -5484,6 +16060,9 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
+@@ -5484,6 +16141,9 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
      }
      else if (!(view = find_view( base, 0 ))) status = STATUS_MEMORY_NOT_ALLOCATED;
      else if (!is_view_valloc( view )) status = STATUS_INVALID_PARAMETER;
@@ -29130,7 +29450,7 @@ index f6173f0..a3dcc2e 100644
      else if (!size && base != view->base) status = STATUS_FREE_VM_NOT_AT_BASE;
      else if ((char *)view->base + view->size - base < size && !(type & MEM_COALESCE_PLACEHOLDERS))
               status = STATUS_UNABLE_TO_FREE_VM;
-@@ -5520,6 +16099,64 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
+@@ -5520,6 +16180,64 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
  }
  
  
@@ -29195,7 +29515,7 @@ index f6173f0..a3dcc2e 100644
  /***********************************************************************
   *             NtProtectVirtualMemory   (NTDLL.@)
   *             ZwProtectVirtualMemory   (NTDLL.@)
-@@ -5527,6 +16164,7 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
+@@ -5527,6 +16245,7 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
  NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr,
                                          ULONG new_prot, ULONG *old_prot )
  {
@@ -29203,7 +29523,7 @@ index f6173f0..a3dcc2e 100644
      struct file_view *view;
      sigset_t sigset;
      unsigned int status = STATUS_SUCCESS;
-@@ -5574,17 +16212,37 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T
+@@ -5574,17 +16293,37 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T
  
      if ((view = find_view( base, size )))
      {
@@ -29243,7 +29563,7 @@ index f6173f0..a3dcc2e 100644
  
      server_leave_uninterrupted_section( &virtual_mutex, &sigset );
  
-@@ -5674,6 +16332,207 @@ static struct file_view *get_memory_region_size( char *base, char **region_start
+@@ -5674,6 +16413,207 @@ static struct file_view *get_memory_region_size( char *base, char **region_start
  }
  
  
@@ -29451,7 +29771,7 @@ index f6173f0..a3dcc2e 100644
  static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFORMATION *info )
  {
      char *base, *alloc_base, *alloc_end;
-@@ -5689,6 +16548,17 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
+@@ -5689,6 +16629,17 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
  
      server_enter_uninterrupted_section( &virtual_mutex, &sigset );
      view = get_memory_region_size( base, &alloc_base, &alloc_end, &fake_reserved );
@@ -29469,7 +29789,7 @@ index f6173f0..a3dcc2e 100644
  
      /* Fill the info structure */
  
-@@ -5719,7 +16589,9 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
+@@ -5719,7 +16670,9 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
          BYTE vprot;
  
          info->AllocationBase = alloc_base;
@@ -29480,7 +29800,7 @@ index f6173f0..a3dcc2e 100644
          info->State = (vprot & VPROT_COMMITTED) ? MEM_COMMIT : MEM_RESERVE;
          info->Protect = (vprot & VPROT_COMMITTED) ? get_win32_prot( vprot, view->protect ) : 0;
          info->AllocationProtect = get_win32_prot( view->protect, view->protect );
-@@ -6047,7 +16919,9 @@ static NTSTATUS get_working_set_ex( HANDLE process, LPCVOID addr,
+@@ -6047,7 +17000,9 @@ static NTSTATUS get_working_set_ex( HANDLE process, LPCVOID addr,
          while (start != (char *)view->base + view->size && r != ref + count
                 && r->addr < (char *)view->base + view->size)
          {
@@ -29491,7 +29811,7 @@ index f6173f0..a3dcc2e 100644
              i = 0;
              while (r + i != ref + count && r[i].addr < start) ++i;
              if (vprot & VPROT_COMMITTED) fill_working_set_info( &data, view, vprot, r, i, info );
-@@ -6454,6 +17328,7 @@ NTSTATUS WINAPI NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID *addr
+@@ -6454,6 +17409,7 @@ NTSTATUS WINAPI NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID *addr
   */
  static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
  {
@@ -29499,7 +29819,7 @@ index f6173f0..a3dcc2e 100644
      struct file_view *view;
      unsigned int status = STATUS_NOT_MAPPED_VIEW;
      sigset_t sigset;
-@@ -6474,7 +17349,37 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
+@@ -6474,7 +17430,37 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
      }
  
      server_enter_uninterrupted_section( &virtual_mutex, &sigset );
@@ -29538,7 +29858,7 @@ index f6173f0..a3dcc2e 100644
  
      if (flags & MEM_PRESERVE_PLACEHOLDER && !(view->protect & VPROT_PLACEHOLDER))
      {
-@@ -6496,7 +17401,11 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
+@@ -6496,7 +17482,11 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
  
      SERVER_START_REQ( unmap_view )
      {
@@ -29551,7 +29871,7 @@ index f6173f0..a3dcc2e 100644
          status = wine_server_call( req );
      }
      SERVER_END_REQ;
-@@ -6723,11 +17632,9 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
+@@ -6723,11 +17713,9 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
          }
          if (flags & WRITE_WATCH_FLAG_RESET && (enable_write_exceptions || !use_kernel_writewatch))
          {
@@ -29566,7 +29886,7 @@ index f6173f0..a3dcc2e 100644
          }
          *granularity = page_size;
      }
-@@ -6757,7 +17664,9 @@ NTSTATUS WINAPI NtResetWriteWatch( HANDLE process, PVOID base, SIZE_T size )
+@@ -6757,7 +17745,9 @@ NTSTATUS WINAPI NtResetWriteWatch( HANDLE process, PVOID base, SIZE_T size )
      server_enter_uninterrupted_section( &virtual_mutex, &sigset );
  
      if (is_write_watch_range( base, size ))
@@ -29577,7 +29897,7 @@ index f6173f0..a3dcc2e 100644
      else
          status = STATUS_INVALID_PARAMETER;
  
-@@ -6913,28 +17822,178 @@ static NTSTATUS prefetch_memory( HANDLE process, ULONG_PTR count,
+@@ -6913,28 +17903,178 @@ static NTSTATUS prefetch_memory( HANDLE process, ULONG_PTR count,
      return STATUS_SUCCESS;
  }
  
@@ -29760,7 +30080,7 @@ index f6173f0..a3dcc2e 100644
      server_leave_uninterrupted_section( &virtual_mutex, &sigset );
      return ret;
  }
-@@ -6960,13 +18019,47 @@ NTSTATUS WINAPI NtSetInformationVirtualMemory( HANDLE process,
+@@ -6960,13 +18100,47 @@ NTSTATUS WINAPI NtSetInformationVirtualMemory( HANDLE process,
          return prefetch_memory( process, count, addresses, *(ULONG *)ptr );
  
      case VmPageDirtyStateInformation:

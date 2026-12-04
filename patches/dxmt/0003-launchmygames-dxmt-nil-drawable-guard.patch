@@ -1,0 +1,277 @@
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index f0d87a9..4a24478 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -4016,11 +4016,13 @@ public:
+     return dxmt::CreateSwapChain(pFactory, device_, this, hWnd, pDesc, pFullscreenDesc, ppSwapChain);
+   }
+ 
+-  void
++  WMT::MetalDrawable
+   EncodePresentPass(
+       WMT::CommandBuffer cmdbuf, Presenter *presenter, const DXMTPresentMetadata &metadata, WMT::MetalDrawable drawable,
+       WMT::Texture texture, SpatialScaler *scaler, WMT::Texture upscaled
+   ) {
++    if (!drawable)
++      return {};
+     WMT::Texture source = texture;
+     WMT::Fence source_fence = fence_;
+     if (scaler) {
+@@ -4032,11 +4034,18 @@ public:
+       source = upscaled;
+       source_fence = scaler->fence();
+     }
+-    presenter->encodeCommands(
++    auto presented = presenter->encodeCommands(
+         cmdbuf, drawable, source, metadata,
+         [&](auto encoder) { encoder.waitForFence(source_fence, WMTRenderStageFragment); },
+         [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }
+     );
++    if (!presented && scaler) {
++      auto end_scaler = cmdbuf.blitCommandEncoder();
++      end_scaler.waitForFence(source_fence);
++      end_scaler.updateFence(fence_);
++      end_scaler.endEncoding();
++    }
++    return presented;
+   }
+ 
+   HRESULT
+@@ -4312,28 +4321,16 @@ public:
+     auto &view = g->texture->view(g->texture->fullView);
+ 
+     auto state = presenter->synchronizeLayerProperties();
+-    WMT::Texture source = view.texture;
+-    WMT::Fence source_fence = fence_;
+-    if (scaler) {
+-      /* MetalFX spatial upscale between the queue's work and the present pass, ordered by fences */
+-      auto begin_scaler = cmdbuf.blitCommandEncoder();
+-      begin_scaler.waitForFence(fence_);
+-      begin_scaler.updateFence(scaler->fence());
+-      begin_scaler.endEncoding();
+-      cmdbuf.encodeSpatialScale(scaler->scaler(), view.texture, upscaled, scaler->fence());
+-      source = upscaled;
+-      source_fence = scaler->fence();
++    auto drawable = presenter->nextDrawable();
++    if (drawable) {
++      auto presented = EncodePresentPass(cmdbuf, presenter, state.metadata, drawable, view.texture, scaler, upscaled);
++      if (presented) {
++        if (after > 0)
++          cmdbuf.presentDrawableAfterMinimumDuration(presented, after);
++        else
++          cmdbuf.presentDrawable(presented);
++      }
+     }
+-    auto drawable = presenter->encodeCommands(
+-        cmdbuf, source, state.metadata,
+-        [&](auto encoder) { encoder.waitForFence(source_fence, WMTRenderStageFragment); },
+-        [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }
+-    );
+-
+-    if (after > 0)
+-      cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
+-    else
+-      cmdbuf.presentDrawable(drawable);
+     scope.inflight.semaphore = hLantecyWaitable;
+ 
+     return S_OK;
+@@ -4402,12 +4399,14 @@ public:
+     if (!framegen->present(desc, res)) {
+       /* External framegen sidecar absent or declined: fall back cleanly to normal presentation. */
+       auto drawable = presenter->nextDrawable();
+-      if (drawable.handle != NULL_OBJECT_HANDLE) {
+-        EncodePresentPass(cmdbuf, presenter, state.metadata, drawable, view.texture, scaler, upscaled);
+-        if (after > 0)
+-          cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
+-        else
+-          cmdbuf.presentDrawable(drawable);
++      if (drawable) {
++        auto presented = EncodePresentPass(cmdbuf, presenter, state.metadata, drawable, view.texture, scaler, upscaled);
++        if (presented) {
++          if (after > 0)
++            cmdbuf.presentDrawableAfterMinimumDuration(presented, after);
++          else
++            cmdbuf.presentDrawable(presented);
++        }
+       }
+     }
+ 
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 048e1d2..66894db 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -1446,10 +1446,18 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+         );
+         auto t1 = clock::now();
+         currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
+-        if (data->after > 0)
+-          cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
+-        else
+-          cmdbuf.presentDrawable(drawable);
++        if (drawable) {
++          if (data->after > 0)
++            cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
++          else
++            cmdbuf.presentDrawable(drawable);
++        } else if (!data->fence_wait.empty() || !data->fence_update.empty()) {
++          /* Layer transiently had no drawable (e.g. 0x0 during fullscreen switch); preserve fence ordering. */
++          auto blit = cmdbuf.blitCommandEncoder();
++          data->fence_wait.forEach([&](auto id) { blit.waitForFence(fence_pool_[id]); });
++          data->fence_update.forEach([&](auto id) { blit.updateFence(fence_pool_[id]); });
++          blit.endEncoding();
++        }
+       }
+       data->~PresentData();
+       break;
+diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
+index 043fcff..3d61c09 100644
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -165,20 +165,33 @@ Presenter::encodeCommands(
+     std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
+     std::function<void(WMT::RenderCommandEncoder)> &&update_fences
+ ) {
++  if (!drawable)
++    return {};
++  auto drawable_texture = drawable.texture();
++  if (!drawable_texture)
++    return {};
++
++  double width = layer_props_.drawable_width;
++  double height = layer_props_.drawable_height;
++  if (width <= 0.0 || height <= 0.0) {
++    width = static_cast<double>(drawable_texture.width());
++    height = static_cast<double>(drawable_texture.height());
++  }
++  if (width <= 0.0 || height <= 0.0)
++    return {};
+ 
+   WMTRenderPassInfo info;
+   WMT::InitializeRenderPassInfo(info);
+   info.colors[0].load_action = WMTLoadActionDontCare;
+   info.colors[0].store_action = WMTStoreActionStore;
+-  info.colors[0].texture = drawable.texture();
++  info.colors[0].texture = drawable_texture;
+   auto encoder = cmdbuf.renderCommandEncoder(info);
++  if (!encoder)
++    return {};
+   wait_fences(encoder);
+   encoder.setFragmentTexture(backbuffer, 0);
+   encoder.setFragmentTexture(gamma_lut_texture_, 1);
+ 
+-  double width = layer_props_.drawable_width;
+-  double height = layer_props_.drawable_height;
+-
+   encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
+   if (backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height) {
+     encoder.setRenderPipelineState(present_blit_);
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 545ebd9..b60305a 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -134,7 +134,7 @@ launchmygames_record_presented_time(CFTimeInterval presented_time) {
+ 
+ static void
+ launchmygames_instrument_presented_drawable(id<MTLDrawable> drawable) {
+-  if (!launchmygames_frame_times_enabled()) return;
++  if (!drawable || !launchmygames_frame_times_enabled()) return;
+   [drawable addPresentedHandler:^(id<MTLDrawable> presented_drawable) {
+     launchmygames_record_presented_time([presented_drawable presentedTime]);
+   }];
+@@ -1817,19 +1817,25 @@ _MTLBuffer_didModifyRange(void *obj) {
+ static NTSTATUS
+ _MTLCommandBuffer_presentDrawable(void *obj) {
+   struct unixcall_generic_obj_obj_noret *params = obj;
++  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
+   id<MTLDrawable> drawable = (id<MTLDrawable>)params->arg;
++  if (!cmdbuf || !drawable)
++    return STATUS_SUCCESS;
+   launchmygames_instrument_presented_drawable(drawable);
+-  [(id<MTLCommandBuffer>)params->handle presentDrawable:drawable];
++  [cmdbuf presentDrawable:drawable];
+   return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS
+ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
+   struct unixcall_generic_obj_obj_double_noret *params = obj;
++  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
+   id<MTLDrawable> drawable = (id<MTLDrawable>)params->arg0;
++  if (!cmdbuf || !drawable)
++    return STATUS_SUCCESS;
+   launchmygames_instrument_presented_drawable(drawable);
+-  [(id<MTLCommandBuffer>)params->handle presentDrawable:drawable
+-                                   afterMinimumDuration:params->arg1];
++  [cmdbuf presentDrawable:drawable
++     afterMinimumDuration:params->arg1];
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -2398,14 +2404,16 @@ _DeveloperHUDProperties_remove(void *obj) {
+ static NTSTATUS
+ _MetalDrawable_texture(void *obj) {
+   struct unixcall_generic_obj_obj_ret *params = obj;
+-  params->ret = (obj_handle_t)[(id<CAMetalDrawable>)params->handle texture];
++  id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)params->handle;
++  params->ret = drawable ? (obj_handle_t)[drawable texture] : NULL_OBJECT_HANDLE;
+   return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS
+ _MetalLayer_nextDrawable(void *obj) {
+   struct unixcall_generic_obj_obj_ret *params = obj;
+-  params->ret = (obj_handle_t)[(CAMetalLayer *)params->handle nextDrawable];
++  CAMetalLayer *layer = (CAMetalLayer *)params->handle;
++  params->ret = layer ? (obj_handle_t)[layer nextDrawable] : NULL_OBJECT_HANDLE;
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -7005,8 +7013,9 @@ _MTL4CommandQueue_presentD3D12(void *obj) {
+       id<MTLTexture> backbuffer = (id<MTLTexture>)desc->backbuffer;
+       id<MTLTexture> gamma_lut = (id<MTLTexture>)desc->gamma_lut_texture;
+ 
+-      id<CAMetalDrawable> drawable = [layer nextDrawable];
+-      if (drawable) {
++      id<CAMetalDrawable> drawable = layer ? [layer nextDrawable] : nil;
++      id<MTLTexture> drawable_texture = drawable ? [drawable texture] : nil;
++      if (drawable && drawable_texture) {
+         const MTLStages kAllStages =
+             MTLStageVertex | MTLStageFragment | MTLStageTile | MTLStageObject | MTLStageMesh |
+             MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure | MTLStageResourceState | MTLStageMachineLearning;
+@@ -7015,7 +7024,7 @@ _MTL4CommandQueue_presentD3D12(void *obj) {
+ 
+         [cb beginCommandBufferWithAllocator:allocator];
+         MTL4RenderPassDescriptor *rpd = [[MTL4RenderPassDescriptor alloc] init];
+-        rpd.colorAttachments[0].texture = drawable.texture;
++        rpd.colorAttachments[0].texture = drawable_texture;
+         rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+         rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+         id<MTL4RenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+@@ -7026,13 +7035,15 @@ _MTL4CommandQueue_presentD3D12(void *obj) {
+                             beforeStages:MTLStageFragment
+                        visibilityOptions:MTL4VisibilityOptionDevice];
+           }
++          const double vp_w = desc->drawable_width > 0.0 ? desc->drawable_width : (double)[drawable_texture width];
++          const double vp_h = desc->drawable_height > 0.0 ? desc->drawable_height : (double)[drawable_texture height];
+           const bool size_matched =
+-              [backbuffer width] == (NSUInteger)desc->drawable_width &&
+-              [backbuffer height] == (NSUInteger)desc->drawable_height;
++              [backbuffer width] == (NSUInteger)vp_w &&
++              [backbuffer height] == (NSUInteger)vp_h;
+           id<MTLRenderPipelineState> pso = (id<MTLRenderPipelineState>)(
+               size_matched ? desc->present_blit_pso : desc->present_scale_pso
+           );
+-          if (pso) {
++          if (pso && vp_w > 0.0 && vp_h > 0.0) {
+             [enc setArgumentTable:frag_table atStages:MTLRenderStageFragment];
+             [frag_table setTexture:[backbuffer gpuResourceID] atIndex:0];
+             [frag_table setTexture:(gamma_lut ? [gamma_lut gpuResourceID] : (MTLResourceID){0}) atIndex:1];
+@@ -7042,7 +7053,7 @@ _MTL4CommandQueue_presentD3D12(void *obj) {
+               [frag_table setAddress:desc->inline_gpu_addr atIndex:0];
+             }
+             [enc setRenderPipelineState:pso];
+-            MTLViewport vp = {0.0, 0.0, desc->drawable_width, desc->drawable_height, 0.0, 1.0};
++            MTLViewport vp = {0.0, 0.0, vp_w, vp_h, 0.0, 1.0};
+             [enc setViewport:vp];
+             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+           }

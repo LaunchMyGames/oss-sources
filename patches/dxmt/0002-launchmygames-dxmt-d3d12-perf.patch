@@ -1,0 +1,1360 @@
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index 9ba2e47..4df9a01 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -59,6 +59,9 @@ struct ClearEncoderData : EncoderData {
+   unsigned height;
+   unsigned depth_plane;
+   unsigned sample_count = 1;
++  uint16_t mip_start = 0;
++  uint16_t array_start = 0;
++  uint16_t slice_offset = 0;
+   bool barrier_before = false;
+ 
+   ClearEncoderData() {}
+@@ -66,10 +69,14 @@ struct ClearEncoderData : EncoderData {
+ 
+ struct RenderEncoderColorAttachmentData {
+   TextureViewRef attachment;
++  Texture *texture_ptr = nullptr;
+   enum WMTLoadAction load_action;
+   enum WMTStoreAction store_action;
+   uint16_t level;
+   uint16_t slice;
++  uint16_t view_mip_start = 0;
++  uint16_t view_array_start = 0;
++  uint16_t view_array_count = 1;
+   uint32_t depth_plane;
+   struct WMTClearColor clear_color;
+   TextureViewRef resolve_attachment;
+@@ -80,24 +87,37 @@ struct RenderEncoderColorAttachmentData {
+ 
+ struct RenderEncoderDepthAttachmentData {
+   TextureViewRef attachment;
++  Texture *texture_ptr = nullptr;
+   enum WMTLoadAction load_action;
+   enum WMTStoreAction store_action;
+   uint16_t level;
+   uint16_t slice;
++  uint16_t view_mip_start = 0;
++  uint16_t view_array_start = 0;
++  uint16_t view_array_count = 1;
+   uint32_t depth_plane;
+   float clear_depth;
+ };
+ 
+ struct RenderEncoderStencilAttachmentData {
+   TextureViewRef attachment;
++  Texture *texture_ptr = nullptr;
+   enum WMTLoadAction load_action;
+   enum WMTStoreAction store_action;
+   uint16_t level;
+   uint16_t slice;
++  uint16_t view_mip_start = 0;
++  uint16_t view_array_start = 0;
++  uint16_t view_array_count = 1;
+   uint32_t depth_plane;
+   uint8_t clear_stencil;
+ };
+ 
++constexpr uint8_t kRtLeaveColor = 1u << 0;
++constexpr uint8_t kRtLeaveDsv = 1u << 1;
++constexpr uint8_t kRtLeaveUav = 1u << 2;
++constexpr uint8_t kRtLeaveAll = kRtLeaveColor | kRtLeaveDsv | kRtLeaveUav;
++
+ struct RenderEncoderData : EncoderData {
+   std::array<RenderEncoderColorAttachmentData, 8> colors;
+   RenderEncoderDepthAttachmentData depth;
+@@ -141,7 +161,7 @@ struct RenderEncoderData : EncoderData {
+   bool merge_if_no_uav = false;
+   bool merge_barrier_before = false;
+   bool wave_barrier_before = false;
+-  bool rt_leave_barrier = false;
++  uint8_t rt_leave_barrier = 0;
+   bool barrier_after = false;
+ };
+ 
+@@ -150,7 +170,7 @@ struct BlitEncoderData : EncoderData {
+   wmtcmd_base *cmd_tail;
+   bool barrier_before = false;
+   bool barrier_from_comp = false;
+-  bool rt_leave_barrier = false;
++  uint8_t rt_leave_barrier = 0;
+   bool is_sinkable_wbi = false;
+ };
+ 
+@@ -159,7 +179,7 @@ struct ComputeEncoderData : EncoderData {
+   wmtcmd_base *cmd_tail;
+   bool barrier_before = false;
+   bool barrier_from_blit = false;
+-  bool rt_leave_barrier = false;
++  uint8_t rt_leave_barrier = 0;
+   bool is_as_helper = false;
+ };
+ struct ResolveEncoderData : EncoderData {
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index fe7d53e..8e56328 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -495,7 +495,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   bool next_render_merge_barrier_ = false;
+   bool next_render_merge_if_no_uav_ = false;
+   bool next_render_wave_barrier_ = false;
+-  bool next_rt_leave_barrier_ = false;
++  uint8_t next_rt_leave_barrier_ = 0;
+   RenderEncoderData *last_render_ = nullptr;
+   uint32_t compute_dirty_raw_scope_ = 0;
+   uint32_t compute_dirty_war_scope_ = 0;
+@@ -728,7 +728,7 @@ public:
+     next_render_merge_barrier_ = false;
+     next_render_merge_if_no_uav_ = false;
+     next_render_wave_barrier_ = false;
+-    next_rt_leave_barrier_ = false;
++    next_rt_leave_barrier_ = 0;
+     last_render_ = nullptr;
+     compute_dirty_raw_scope_ = 0;
+     compute_dirty_war_scope_ = 0;
+@@ -844,6 +844,8 @@ public:
+     unsigned array_length;
+     unsigned width;
+     unsigned height;
++    uint64_t remaining_slices = 1ull;
++    uint64_t full_mask = 1ull;
+   };
+   std::vector<PendingClear> pending_clears_;
+   bool defer_clears_ = env::getEnvVar("DXMT_D3D12_DEFER_CLEARS") != "0";
+@@ -902,7 +904,7 @@ public:
+       blit->cmd_tail = (wmtcmd_base *)&blit->cmd_head;
+       blit->barrier_before = false;
+       blit->barrier_from_comp = false;
+-      blit->rt_leave_barrier = false;
++      blit->rt_leave_barrier = 0;
+       blit->is_sinkable_wbi = true;
+       for (const auto &w : sink) {
+         auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(UINT), 4);
+@@ -919,26 +921,68 @@ public:
+     }
+   }
+ 
++  static uint64_t
++  ComputeClearSliceMask(Texture *texture, unsigned array_length) {
++    if (array_length > 1 && array_length <= 64 && texture && texture->textureType() != WMTTextureType3D)
++      return (array_length == 64) ? ~0ull : ((1ull << array_length) - 1ull);
++    return 1ull;
++  }
++
+   void
+   EmitClearPass(const PendingClear &clear) {
++    if (clear.remaining_slices == 0ull)
++      return;
+     allocator_->InvalidateCurrentPass();
+-    auto encoder_info = allocator_->AllocatePass<ClearEncoderData>();
+-    encoder_info->type = EncoderType::Clear;
+-    encoder_info->clear_dsv = clear.clear_dsv;
+-    if (clear.clear_dsv)
+-      encoder_info->depth_stencil = {clear.depth, clear.stencil};
+-    else
+-      encoder_info->color = clear.color;
+-    encoder_info->attachment = clear.texture->view(clear.view);
+-    encoder_info->texture_ptr = clear.texture;
+-    encoder_info->array_length = clear.array_length;
+-    encoder_info->width = clear.width;
+-    encoder_info->height = clear.height;
+-    encoder_info->depth_plane = clear.depth_plane;
+-    encoder_info->sample_count = clear.texture->sampleCount();
+-    encoder_info->barrier_before = next_render_had_barrier_;
+-    allocator_->InvalidateCurrentPass();
+-    launchmygames_clears_alone_++;
++    if (clear.remaining_slices == clear.full_mask) {
++      auto encoder_info = allocator_->AllocatePass<ClearEncoderData>();
++      encoder_info->type = EncoderType::Clear;
++      encoder_info->clear_dsv = clear.clear_dsv;
++      if (clear.clear_dsv)
++        encoder_info->depth_stencil = {clear.depth, clear.stencil};
++      else
++        encoder_info->color = clear.color;
++      encoder_info->attachment = clear.texture->view(clear.view);
++      encoder_info->texture_ptr = clear.texture;
++      encoder_info->array_length = clear.array_length;
++      encoder_info->width = clear.width;
++      encoder_info->height = clear.height;
++      encoder_info->depth_plane = clear.depth_plane;
++      encoder_info->sample_count = clear.texture->sampleCount();
++      encoder_info->mip_start = clear.view.mip_start;
++      encoder_info->array_start = clear.view.array_start;
++      encoder_info->slice_offset = 0;
++      encoder_info->barrier_before = next_render_had_barrier_;
++      allocator_->InvalidateCurrentPass();
++      launchmygames_clears_alone_++;
++      return;
++    }
++    uint64_t mask = clear.remaining_slices;
++    bool first_slice = true;
++    while (mask) {
++      unsigned s = static_cast<unsigned>(__builtin_ctzll(mask));
++      mask &= (mask - 1ull);
++      auto encoder_info = allocator_->AllocatePass<ClearEncoderData>();
++      encoder_info->type = EncoderType::Clear;
++      encoder_info->clear_dsv = clear.clear_dsv;
++      if (clear.clear_dsv)
++        encoder_info->depth_stencil = {clear.depth, clear.stencil};
++      else
++        encoder_info->color = clear.color;
++      encoder_info->attachment = clear.texture->view(clear.view);
++      encoder_info->texture_ptr = clear.texture;
++      encoder_info->array_length = 0;
++      encoder_info->width = clear.width;
++      encoder_info->height = clear.height;
++      encoder_info->depth_plane = clear.depth_plane;
++      encoder_info->sample_count = clear.texture->sampleCount();
++      encoder_info->mip_start = clear.view.mip_start;
++      encoder_info->array_start = static_cast<uint16_t>(clear.view.array_start + s);
++      encoder_info->slice_offset = static_cast<uint16_t>(s);
++      encoder_info->barrier_before = first_slice ? next_render_had_barrier_ : false;
++      first_slice = false;
++      allocator_->InvalidateCurrentPass();
++      launchmygames_clears_alone_++;
++    }
+   }
+ 
+   /* texture == nullptr: every pending clear */
+@@ -972,6 +1016,13 @@ public:
+         ++it;
+         continue;
+       }
++      if (it->full_mask > 1ull) {
++        uint64_t bit = 1ull << (slice - it->view.array_start);
++        if ((it->remaining_slices & bit) == 0ull) {
++          ++it;
++          continue;
++        }
++      }
+       EmitClearPass(*it);
+       it = pending_clears_.erase(it);
+     }
+@@ -993,7 +1044,10 @@ public:
+   }
+ 
+   void
+-  DeferClear(const PendingClear &clear) {
++  DeferClear(const PendingClear &clear_in) {
++    PendingClear clear = clear_in;
++    clear.full_mask = ComputeClearSliceMask(clear.texture, clear.array_length);
++    clear.remaining_slices = clear.full_mask;
+     if (!defer_clears_ ||
+         (allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Render &&
+          RenderHasTexture(static_cast<const RenderEncoderData *>(allocator_->encoder_current), clear.texture)))
+@@ -1010,7 +1064,10 @@ public:
+         /* the same view cleared again before any use: the later values win, plane by plane */
+         if (!clear.clear_dsv) {
+           pending.color = clear.color;
++          pending.remaining_slices = pending.full_mask;
+         } else {
++          if (pending.remaining_slices != pending.full_mask)
++            break;
+           if (clear.clear_dsv & 1)
+             pending.depth = clear.depth;
+           if (clear.clear_dsv & 2)
+@@ -1157,29 +1214,66 @@ public:
+         }
+         for (auto it = pending_clears_.begin(); it != pending_clears_.end();) {
+           bool used = false, foldable = false;
++          bool partial_possible = it->full_mask > 1ull && it->width == pass_width && it->height == pass_height &&
++                                  std::max(pass_array_length, 1u) == 1u;
++          bool partial_ok = partial_possible;
++          uint64_t matched_slice_mask = 0ull;
++          small_vector<TextureViewKey, 4> matched_slice_views;
+           for (unsigned i = 0; i < attached_count; i++) {
+             if (attached[i].Texture != it->texture)
+               continue;
+             used = true;
+             bool is_depth = i >= color_count;
+-            if (attached[i].View == it->view && is_depth == !!it->clear_dsv &&
++            if (it->remaining_slices == it->full_mask &&
++                attached[i].View == it->view && is_depth == !!it->clear_dsv &&
+                 (is_depth || attached[i].DepthPlane == it->depth_plane) && it->width == pass_width &&
+-                it->height == pass_height && std::max(it->array_length, 1u) == std::max(pass_array_length, 1u))
++                it->height == pass_height && std::max(it->array_length, 1u) == std::max(pass_array_length, 1u)) {
+               foldable = true;
+-            else
++              partial_ok = false;
++            } else if (partial_ok && is_depth == !!it->clear_dsv &&
++                       (is_depth || attached[i].DepthPlane == it->depth_plane) &&
++                       attached[i].View.mip_start == it->view.mip_start &&
++                       (attached[i].View.array_end - attached[i].View.array_start) == 1u &&
++                       attached[i].View.array_start >= it->view.array_start &&
++                       attached[i].View.array_start < it->view.array_start + it->array_length) {
++              uint64_t bit = 1ull << (attached[i].View.array_start - it->view.array_start);
++              if (it->remaining_slices & bit) {
++                matched_slice_mask |= bit;
++                matched_slice_views.push_back(attached[i].View);
++              }
++            } else {
+               foldable = false;
+-            if (!foldable)
++              partial_ok = false;
+               break;
++            }
+           }
+           if (!used) {
+             ++it;
+             continue;
+           }
+-          if (foldable)
++          if (foldable) {
+             folded_clears.push_back(*it);
+-          else
++            it = pending_clears_.erase(it);
++          } else if (partial_ok) {
++            if (matched_slice_mask) {
++              for (const auto &sv : matched_slice_views) {
++                PendingClear slice_copy = *it;
++                slice_copy.view = sv;
++                slice_copy.array_length = 1;
++                slice_copy.remaining_slices = 1ull;
++                slice_copy.full_mask = 1ull;
++                folded_clears.push_back(slice_copy);
++              }
++              it->remaining_slices &= ~matched_slice_mask;
++            }
++            if (it->remaining_slices == 0ull)
++              it = pending_clears_.erase(it);
++            else
++              ++it;
++          } else {
+             EmitClearPass(*it);
+-          it = pending_clears_.erase(it);
++            it = pending_clears_.erase(it);
++          }
+         }
+       }
+ 
+@@ -1238,7 +1332,7 @@ public:
+       next_render_merge_barrier_ = false;
+       next_render_merge_if_no_uav_ = false;
+       next_render_wave_barrier_ = false;
+-      next_rt_leave_barrier_ = false;
++      next_rt_leave_barrier_ = 0;
+       const bool was_first_render = (last_render_ == nullptr);
+       last_render_ = render;
+       cl_unbarriered_comp_raw_scope_ = 0;
+@@ -1277,6 +1371,10 @@ public:
+         effective_rtvs++;
+         auto &rt = render->colors[i];
+         rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
++        rt.texture_ptr = AttachmentDesc.Texture;
++        rt.view_mip_start = AttachmentDesc.View.mip_start;
++        rt.view_array_start = AttachmentDesc.View.array_start;
++        rt.view_array_count = static_cast<uint16_t>(AttachmentDesc.View.array_end - AttachmentDesc.View.array_start);
+         rt.depth_plane = AttachmentDesc.DepthPlane;
+         bool disc_load = use_discard && (ConsumePendingDiscard(AttachmentDesc.Texture) ||
+                                          (in_render_pass_ && (rp_discard_load_colors_ & (1u << i))));
+@@ -1302,6 +1400,10 @@ public:
+           if (dsv_planar_flags & 1) {
+             auto &rt = render->depth;
+             rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
++            rt.texture_ptr = AttachmentDesc.Texture;
++            rt.view_mip_start = AttachmentDesc.View.mip_start;
++            rt.view_array_start = AttachmentDesc.View.array_start;
++            rt.view_array_count = static_cast<uint16_t>(AttachmentDesc.View.array_end - AttachmentDesc.View.array_start);
+             rt.depth_plane = 0; // DSV cannot be 3D
+             bool disc_load = tex_discarded || (use_discard && in_render_pass_ && rp_discard_load_depth_);
+             bool ro_skip_store = ro_dsv_dontcare && (dsv_ro_flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH);
+@@ -1316,6 +1418,10 @@ public:
+           if (dsv_planar_flags & 2) {
+             auto &rt = render->stencil;
+             rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
++            rt.texture_ptr = AttachmentDesc.Texture;
++            rt.view_mip_start = AttachmentDesc.View.mip_start;
++            rt.view_array_start = AttachmentDesc.View.array_start;
++            rt.view_array_count = static_cast<uint16_t>(AttachmentDesc.View.array_end - AttachmentDesc.View.array_start);
+             rt.depth_plane = 0; // DSV cannot be 3D
+             bool disc_load = tex_discarded || (use_discard && in_render_pass_ && rp_discard_load_stencil_);
+             bool ro_skip_store = ro_dsv_dontcare && (dsv_ro_flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL);
+@@ -1877,7 +1983,7 @@ public:
+       compute->barrier_from_blit = next_comp_from_blit_barrier_;
+       next_comp_from_blit_barrier_ = false;
+       compute->rt_leave_barrier = next_rt_leave_barrier_;
+-      next_rt_leave_barrier_ = false;
++      next_rt_leave_barrier_ = 0;
+       if (compute->barrier_before) {
+         cl_unbarriered_comp_raw_scope_ = 0;
+         compute_dirty_raw_scope_ = 0;
+@@ -1989,12 +2095,12 @@ public:
+       render->barrier_from_comp = next_blit_from_comp_barrier_;
+       next_blit_from_comp_barrier_ = false;
+       render->rt_leave_barrier = next_rt_leave_barrier_;
+-      next_rt_leave_barrier_ = false;
++      next_rt_leave_barrier_ = 0;
+       render->is_sinkable_wbi = false;
+       blit_since_barrier_ = false;
+     } else if (next_rt_leave_barrier_) {
+-      static_cast<BlitEncoderData *>(allocator_->encoder_current)->rt_leave_barrier = true;
+-      next_rt_leave_barrier_ = false;
++      static_cast<BlitEncoderData *>(allocator_->encoder_current)->rt_leave_barrier |= next_rt_leave_barrier_;
++      next_rt_leave_barrier_ = 0;
+     }
+     had_blit_unbarriered_for_comp_ = true;
+     return true;
+@@ -2927,7 +3033,7 @@ public:
+     bool merge_if_no_uav_needed = false;
+     bool wave_barrier_needed = !smart_barrier;
+     bool breaks_last_render_merge = !smart_barrier;
+-    bool rt_leave_needed = !smart_barrier;
++    uint8_t rt_leave_needed = smart_barrier ? 0u : kRtLeaveAll;
+     bool blit_barrier_needed = false;
+     bool comp_from_blit_needed = !smart_barrier;
+     bool blit_from_comp_needed = !smart_barrier;
+@@ -3028,10 +3134,17 @@ public:
+               (resource->texture && (before == D3D12_RESOURCE_STATE_COMMON || after == D3D12_RESOURCE_STATE_COMMON)))
+             wave_barrier_needed = true;
+         }
+-        if (smart_barrier && !rt_leave_needed) {
+-          if ((!resource || resource->texture) &&
+-              (before == D3D12_RESOURCE_STATE_COMMON || (before & kRenderWriteStates)))
+-            rt_leave_needed = true;
++        if (smart_barrier) {
++          if (!resource || resource->texture) {
++            if (before == D3D12_RESOURCE_STATE_COMMON) {
++              rt_leave_needed |= kRtLeaveAll;
++            } else {
++              if (before & (D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_RESOLVE_DEST))
++                rt_leave_needed |= kRtLeaveColor;
++              if (before & D3D12_RESOURCE_STATE_DEPTH_WRITE)
++                rt_leave_needed |= kRtLeaveDsv;
++            }
++          }
+         }
+         if (exact_stage_wait) {
+           const bool from_write = before == D3D12_RESOURCE_STATE_COMMON || (before & kWriteStates) != 0;
+@@ -3180,8 +3293,8 @@ public:
+           else if (resource->buffer && resource->buffer->current())
+             FlushPendingWbi(resource->buffer->current()->buffer().handle, true);
+         }
+-        if (!resource || resource->texture)
+-          rt_leave_needed = true;
++        if (!resource || (resource->texture && resource->allows_uav))
++          rt_leave_needed |= kRtLeaveUav;
+         if (exact_stage_wait) {
+           constexpr uint8_t kUavSrc = kVtxSrcRender | kVtxSrcComp;
+           if (resource && resource->texture) {
+@@ -3284,7 +3397,7 @@ public:
+           }
+         }
+         if (!is_buf_only)
+-          rt_leave_needed = true;
++          rt_leave_needed |= kRtLeaveAll;
+         blit_barrier_needed = true;
+         comp_from_blit_needed = true;
+         blit_from_comp_needed = true;
+@@ -3358,7 +3471,7 @@ public:
+       next_render_wave_barrier_ = true;
+     }
+     if (rt_leave_needed) {
+-      next_rt_leave_barrier_ = true;
++      next_rt_leave_barrier_ |= rt_leave_needed;
+     }
+     if (breaks_last_render_merge && last_render_) {
+       last_render_->barrier_after = true;
+@@ -3906,7 +4019,7 @@ public:
+         next_render_merge_barrier_ = false;
+         next_render_merge_if_no_uav_ = false;
+         next_render_wave_barrier_ = false;
+-        next_rt_leave_barrier_ = false;
++        next_rt_leave_barrier_ = 0;
+         last_render_ = r;
+         cl_unbarriered_comp_raw_scope_ = 0;
+         had_blit_unbarriered_for_comp_ = false;
+@@ -3996,7 +4109,7 @@ public:
+         next_render_merge_barrier_ = false;
+         next_render_merge_if_no_uav_ = false;
+         next_render_wave_barrier_ = false;
+-        next_rt_leave_barrier_ = false;
++        next_rt_leave_barrier_ = 0;
+         last_render_ = r;
+         cl_unbarriered_comp_raw_scope_ = 0;
+         had_blit_unbarriered_for_comp_ = false;
+@@ -4107,8 +4220,8 @@ public:
+           next_comp_from_blit_barrier_ = false;
+         }
+         if (next_rt_leave_barrier_) {
+-          comp->rt_leave_barrier = true;
+-          next_rt_leave_barrier_ = false;
++          comp->rt_leave_barrier |= next_rt_leave_barrier_;
++          next_rt_leave_barrier_ = 0;
+         }
+         if (comp->barrier_before) {
+           cl_unbarriered_comp_raw_scope_ = 0;
+@@ -4212,8 +4325,8 @@ public:
+           next_comp_from_blit_barrier_ = false;
+         }
+         if (next_rt_leave_barrier_) {
+-          comp->rt_leave_barrier = true;
+-          next_rt_leave_barrier_ = false;
++          comp->rt_leave_barrier |= next_rt_leave_barrier_;
++          next_rt_leave_barrier_ = 0;
+         }
+         if (comp->barrier_before) {
+           cl_unbarriered_comp_raw_scope_ = 0;
+@@ -4246,7 +4359,7 @@ public:
+     next_render_had_barrier_ = true;
+     next_render_merge_barrier_ = true;
+     next_render_wave_barrier_ = true;
+-    next_rt_leave_barrier_ = true;
++    next_rt_leave_barrier_ |= kRtLeaveAll;
+     if (last_render_)
+       last_render_->barrier_after = true;
+     if (auto resource = static_cast<MTLD3D12Resource *>(pResource); resource && resource->texture) {
+@@ -4611,7 +4724,7 @@ public:
+     next_render_had_barrier_ = true;
+     next_render_merge_barrier_ = true;
+     next_render_wave_barrier_ = true;
+-    next_rt_leave_barrier_ = true;
++    next_rt_leave_barrier_ |= kRtLeaveAll;
+     if (last_render_)
+       last_render_->barrier_after = true;
+     next_compute_barrier_ = true;
+@@ -4645,7 +4758,7 @@ public:
+     next_render_had_barrier_ = true;
+     next_render_merge_barrier_ = true;
+     next_render_wave_barrier_ = true;
+-    next_rt_leave_barrier_ = true;
++    next_rt_leave_barrier_ |= kRtLeaveAll;
+     if (last_render_)
+       last_render_->barrier_after = true;
+     next_compute_barrier_ = true;
+@@ -4678,7 +4791,7 @@ public:
+     next_render_had_barrier_ = true;
+     next_render_merge_barrier_ = true;
+     next_render_wave_barrier_ = true;
+-    next_rt_leave_barrier_ = true;
++    next_rt_leave_barrier_ |= kRtLeaveAll;
+     if (last_render_)
+       last_render_->barrier_after = true;
+     next_compute_barrier_ = true;
+@@ -4721,7 +4834,7 @@ public:
+       compute->barrier_from_blit = next_comp_from_blit_barrier_;
+       next_comp_from_blit_barrier_ = false;
+       compute->rt_leave_barrier = next_rt_leave_barrier_;
+-      next_rt_leave_barrier_ = false;
++      next_rt_leave_barrier_ = 0;
+       if (compute->barrier_before) {
+         cl_unbarriered_comp_raw_scope_ = 0;
+         compute_dirty_raw_scope_ = 0;
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 7fc9aba..f0d87a9 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -100,7 +100,7 @@ struct MTL4UnifiedEngine {
+     bool inherit_barrier;
+     bool inherit_merge_barrier;
+     bool inherit_wave_barrier;
+-    bool inherit_rt_leave_barrier;
++    uint8_t inherit_rt_leave_barrier;
+     bool inherit_comp_barrier;
+     bool inherit_blit_barrier;
+     bool inherit_comp_from_blit;
+@@ -594,9 +594,13 @@ struct MTL4UnifiedEngine {
+     struct PendingClearEntry {
+       ClearEncoderData *cl;
+       bool barrier_before;
++      uint64_t remaining_slices;
++      uint64_t full_mask;
+     };
+     std::vector<PendingClearEntry> pending_clears;
+-    auto flush_pending_clears = [&](obj_handle_t only_view = 0, Texture *only_tex = nullptr, unsigned att_arr = 0) {
++    auto flush_pending_clears = [&](obj_handle_t only_view = 0, Texture *only_tex = nullptr, unsigned att_arr = 0,
++                                    uint16_t att_mip = 0, uint16_t att_slice_start = 0, uint16_t att_slice_count = 0,
++                                    uint8_t leave_mask = kRtLeaveAll) {
+       if (pending_clears.empty())
+         return;
+       std::vector<PendingClearEntry> to_flush;
+@@ -606,9 +610,43 @@ struct MTL4UnifiedEngine {
+         for (auto &pe : pending_clears) {
+           const obj_handle_t pe_tex = pe.cl->attachment.texture();
+           const bool view_match = only_view && (pe_tex == only_view);
+-          const bool multi_match = only_tex && (pe.cl->texture_ptr == only_tex) &&
+-                                   (pe.cl->array_length > 1 || att_arr > 1);
+-          if (view_match || multi_match)
++          bool tex_overlap = false;
++          if (only_tex && pe.cl->texture_ptr == only_tex) {
++            if (att_slice_count > 0 && pe.full_mask > 1ull) {
++              if (pe.cl->mip_start == att_mip) {
++                for (unsigned s = 0; s < att_slice_count; s++) {
++                  unsigned sl = att_slice_start + s;
++                  if (sl >= pe.cl->array_start && sl < pe.cl->array_start + pe.cl->array_length) {
++                    if (pe.remaining_slices & (1ull << (sl - pe.cl->array_start))) {
++                      tex_overlap = true;
++                      break;
++                    }
++                  }
++                }
++              }
++            } else if (pe.cl->array_length > 1 || att_arr > 1 || pe.cl->slice_offset != 0) {
++              tex_overlap = true;
++            }
++          }
++          if (view_match || tex_overlap)
++            to_flush.push_back(pe);
++          else
++            kept.push_back(pe);
++        }
++        pending_clears = std::move(kept);
++        if (to_flush.empty())
++          return;
++      } else if ((leave_mask & (kRtLeaveColor | kRtLeaveDsv)) != (kRtLeaveColor | kRtLeaveDsv)) {
++        std::vector<PendingClearEntry> kept;
++        kept.reserve(pending_clears.size());
++        for (auto &pe : pending_clears) {
++          const bool is_dsv = pe.cl->clear_dsv != 0;
++          const bool is_uav = pe.cl->texture_ptr && (pe.cl->texture_ptr->usage() & WMTTextureUsageShaderWrite);
++          const bool match =
++              ((leave_mask & kRtLeaveDsv) && is_dsv) ||
++              ((leave_mask & kRtLeaveColor) && !is_dsv) ||
++              ((leave_mask & kRtLeaveUav) && is_uav);
++          if (match)
+             to_flush.push_back(pe);
+           else
+             kept.push_back(pe);
+@@ -620,48 +658,74 @@ struct MTL4UnifiedEngine {
+         to_flush.swap(pending_clears);
+       }
+       bool wave_bar_emitted = false;
+-      if (!batch_clears || to_flush.size() == 1) {
++      auto emit_single_clear = [&](ClearEncoderData *data, bool bar_bef, uint16_t slice_idx, unsigned arr_len) {
++        WMTRenderPassInfo info;
++        WMT::InitializeRenderPassInfo(info);
++        if (data->clear_dsv) {
++          if (data->clear_dsv & 1) {
++            info.depth.clear_depth = data->depth_stencil.first;
++            info.depth.texture = data->attachment.texture();
++            info.depth.load_action = WMTLoadActionClear;
++            info.depth.store_action = WMTStoreActionStore;
++            info.depth.slice = slice_idx;
++            info.depth.depth_plane = data->depth_plane;
++          }
++          if (data->clear_dsv & 2) {
++            info.stencil.clear_stencil = data->depth_stencil.second;
++            info.stencil.texture = data->attachment.texture();
++            info.stencil.load_action = WMTLoadActionClear;
++            info.stencil.store_action = WMTStoreActionStore;
++            info.stencil.slice = slice_idx;
++            info.stencil.depth_plane = data->depth_plane;
++          }
++          info.render_target_width = data->width;
++          info.render_target_height = data->height;
++        } else {
++          info.colors[0].clear_color = data->color;
++          info.colors[0].texture = data->attachment.texture();
++          info.colors[0].load_action = WMTLoadActionClear;
++          info.colors[0].store_action = WMTStoreActionStore;
++          info.colors[0].slice = slice_idx;
++          info.colors[0].depth_plane = data->depth_plane;
++        }
++        info.render_target_array_length = arr_len;
++        uint32_t rp_idx = static_cast<uint32_t>(rp_infos.size());
++        rp_infos.push_back(info);
++        uint32_t cl_flags = WMT_MTL4_PASS_FLAG_IS_CLEAR;
++        if (bar_bef) {
++          cl_flags |= WMT_MTL4_PASS_FLAG_BARRIER_BEFORE;
++          if (!wave_bar_emitted) {
++            cl_flags |= WMT_MTL4_PASS_FLAG_WAVE_BARRIER_BEFORE;
++            wave_bar_emitted = true;
++          }
++        }
++        staged_passes.push_back({WMTMTL4PassRender, cl_flags, rp_idx, 0u, 0u});
++        ++s_clear_passes;
++      };
++      bool any_partial = false;
++      for (const auto &pe : to_flush) {
++        if (pe.remaining_slices != pe.full_mask || pe.cl->slice_offset != 0) {
++          any_partial = true;
++          break;
++        }
++      }
++      if (!batch_clears || to_flush.size() == 1 || any_partial) {
+         for (auto &pe : to_flush) {
+           auto *data = pe.cl;
+-          WMTRenderPassInfo info;
+-          WMT::InitializeRenderPassInfo(info);
+-          if (data->clear_dsv) {
+-            if (data->clear_dsv & 1) {
+-              info.depth.clear_depth = data->depth_stencil.first;
+-              info.depth.texture = data->attachment.texture();
+-              info.depth.load_action = WMTLoadActionClear;
+-              info.depth.store_action = WMTStoreActionStore;
+-              info.depth.depth_plane = data->depth_plane;
+-            }
+-            if (data->clear_dsv & 2) {
+-              info.stencil.clear_stencil = data->depth_stencil.second;
+-              info.stencil.texture = data->attachment.texture();
+-              info.stencil.load_action = WMTLoadActionClear;
+-              info.stencil.store_action = WMTStoreActionStore;
+-              info.stencil.depth_plane = data->depth_plane;
+-            }
+-            info.render_target_width = data->width;
+-            info.render_target_height = data->height;
++          if (pe.remaining_slices == 0ull)
++            continue;
++          if (pe.remaining_slices == pe.full_mask) {
++            emit_single_clear(data, pe.barrier_before, data->slice_offset, data->array_length);
+           } else {
+-            info.colors[0].clear_color = data->color;
+-            info.colors[0].texture = data->attachment.texture();
+-            info.colors[0].load_action = WMTLoadActionClear;
+-            info.colors[0].store_action = WMTStoreActionStore;
+-            info.colors[0].depth_plane = data->depth_plane;
+-          }
+-          info.render_target_array_length = data->array_length;
+-          uint32_t rp_idx = static_cast<uint32_t>(rp_infos.size());
+-          rp_infos.push_back(info);
+-          uint32_t cl_flags = WMT_MTL4_PASS_FLAG_IS_CLEAR;
+-          if (pe.barrier_before) {
+-            cl_flags |= WMT_MTL4_PASS_FLAG_BARRIER_BEFORE;
+-            if (!wave_bar_emitted) {
+-              cl_flags |= WMT_MTL4_PASS_FLAG_WAVE_BARRIER_BEFORE;
+-              wave_bar_emitted = true;
++            uint64_t mask = pe.remaining_slices;
++            bool first_sl = true;
++            while (mask) {
++              unsigned s = static_cast<unsigned>(__builtin_ctzll(mask));
++              mask &= (mask - 1ull);
++              emit_single_clear(data, first_sl ? pe.barrier_before : false, static_cast<uint16_t>(s), 0u);
++              first_sl = false;
+             }
+           }
+-          staged_passes.push_back({WMTMTL4PassRender, cl_flags, rp_idx, 0u, 0u});
+-          ++s_clear_passes;
+         }
+         return;
+       }
+@@ -715,6 +779,7 @@ struct MTL4UnifiedEngine {
+               info.depth.texture = c->attachment.texture();
+               info.depth.load_action = WMTLoadActionClear;
+               info.depth.store_action = WMTStoreActionStore;
++              info.depth.slice = c->slice_offset;
+               info.depth.depth_plane = c->depth_plane;
+               has_depth = true;
+             }
+@@ -723,6 +788,7 @@ struct MTL4UnifiedEngine {
+               info.stencil.texture = c->attachment.texture();
+               info.stencil.load_action = WMTLoadActionClear;
+               info.stencil.store_action = WMTStoreActionStore;
++              info.stencil.slice = c->slice_offset;
+               info.stencil.depth_plane = c->depth_plane;
+               has_stencil = true;
+             }
+@@ -731,6 +797,7 @@ struct MTL4UnifiedEngine {
+             info.colors[color_slots].texture = c->attachment.texture();
+             info.colors[color_slots].load_action = WMTLoadActionClear;
+             info.colors[color_slots].store_action = WMTStoreActionStore;
++            info.colors[color_slots].slice = c->slice_offset;
+             info.colors[color_slots].depth_plane = c->depth_plane;
+             color_slots++;
+           }
+@@ -977,7 +1044,7 @@ struct MTL4UnifiedEngine {
+       }
+     };
+ 
+-    static const bool defer_clear_comp = env::getEnvVar("DXMT_D3D12_DEFER_CLEAR_COMP") == "1";
++    static const bool defer_clear_comp = env::getEnvVar("DXMT_D3D12_DEFER_CLEAR_COMP") != "0";
+     size_t eidx = 0;
+     while (eidx < encoders.size()) {
+       const auto cur_entry = encoders[eidx++];
+@@ -994,21 +1061,30 @@ struct MTL4UnifiedEngine {
+         auto *cl = static_cast<ClearEncoderData *>(current);
+         const bool cl_bar = cl->barrier_before || cur_entry.inherit_barrier;
+         const obj_handle_t cl_tex = cl->attachment.texture();
++        const uint64_t fmask =
++            (cl->array_length > 1 && cl->array_length <= 64 && cl->texture_ptr &&
++             cl->texture_ptr->textureType() != WMTTextureType3D)
++                ? ((cl->array_length == 64) ? ~0ull : ((1ull << cl->array_length) - 1ull))
++                : 1ull;
+         bool superseded = false;
+         if (!cl_bar && !pending_clears.empty()) {
+           auto &pe = pending_clears.back();
+           auto *previous = pe.cl;
+-          if (static_cast<obj_handle_t>(previous->attachment.texture()) == cl_tex &&
++          if (pe.remaining_slices == pe.full_mask &&
++              static_cast<obj_handle_t>(previous->attachment.texture()) == cl_tex &&
+               previous->depth_plane == cl->depth_plane && previous->clear_dsv == cl->clear_dsv &&
+-              previous->array_length == cl->array_length && previous->width == cl->width &&
+-              previous->height == cl->height && previous->sample_count == cl->sample_count) {
++              previous->array_length == cl->array_length && previous->slice_offset == cl->slice_offset &&
++              previous->width == cl->width && previous->height == cl->height &&
++              previous->sample_count == cl->sample_count) {
+             pe.cl = cl;
++            pe.remaining_slices = fmask;
++            pe.full_mask = fmask;
+             // The replacement has no barrier; retain the earlier clear's barrier.
+             superseded = true;
+           }
+         }
+         if (!superseded)
+-          pending_clears.push_back({cl, cl_bar});
++          pending_clears.push_back({cl, cl_bar, fmask, fmask});
+         break;
+       }
+       case EncoderType::Render: {
+@@ -1086,85 +1162,169 @@ struct MTL4UnifiedEngine {
+                 }
+               }
+             }
+-            bool folded = false;
++            bool folded_all = false;
++            bool folded_any = false;
+             if (!texture_reused_in_pending && cl->width == data->render_target_width &&
+-                cl->height == data->render_target_height &&
+-                std::max(cl->array_length, 1u) == std::max<unsigned>(data->render_target_array_length, 1u)) {
+-              if (cl->clear_dsv) {
+-                bool ok_d = !(cl->clear_dsv & 1) ||
+-                            (render_pass_info.depth.texture == cl_tex &&
+-                             render_pass_info.depth.level == 0 && render_pass_info.depth.slice == 0 &&
+-                             render_pass_info.depth.depth_plane == cl->depth_plane);
+-                bool ok_s = !(cl->clear_dsv & 2) ||
+-                            (render_pass_info.stencil.texture == cl_tex &&
+-                             render_pass_info.stencil.level == 0 && render_pass_info.stencil.slice == 0 &&
+-                             render_pass_info.stencil.depth_plane == cl->depth_plane);
+-                if (ok_d && ok_s) {
+-                  if ((cl->clear_dsv & 1) && render_pass_info.depth.load_action != WMTLoadActionClear) {
+-                    render_pass_info.depth.load_action = WMTLoadActionClear;
+-                    render_pass_info.depth.clear_depth = cl->depth_stencil.first;
+-                    if (render_pass_info.depth.store_action == WMTStoreActionDontCare)
+-                      render_pass_info.depth.store_action = WMTStoreActionStore;
++                cl->height == data->render_target_height) {
++              if (pending_clears[k].remaining_slices == pending_clears[k].full_mask &&
++                  cl->slice_offset == 0 &&
++                  std::max(cl->array_length, 1u) == std::max<unsigned>(data->render_target_array_length, 1u)) {
++                if (cl->clear_dsv) {
++                  bool ok_d = !(cl->clear_dsv & 1) ||
++                              (render_pass_info.depth.texture == cl_tex &&
++                               render_pass_info.depth.level == 0 && render_pass_info.depth.slice == 0 &&
++                               render_pass_info.depth.depth_plane == cl->depth_plane);
++                  bool ok_s = !(cl->clear_dsv & 2) ||
++                              (render_pass_info.stencil.texture == cl_tex &&
++                               render_pass_info.stencil.level == 0 && render_pass_info.stencil.slice == 0 &&
++                               render_pass_info.stencil.depth_plane == cl->depth_plane);
++                  if (ok_d && ok_s) {
++                    if ((cl->clear_dsv & 1) && render_pass_info.depth.load_action != WMTLoadActionClear) {
++                      render_pass_info.depth.load_action = WMTLoadActionClear;
++                      render_pass_info.depth.clear_depth = cl->depth_stencil.first;
++                      if (render_pass_info.depth.store_action == WMTStoreActionDontCare)
++                        render_pass_info.depth.store_action = WMTStoreActionStore;
++                    }
++                    if ((cl->clear_dsv & 2) && render_pass_info.stencil.load_action != WMTLoadActionClear) {
++                      render_pass_info.stencil.load_action = WMTLoadActionClear;
++                      render_pass_info.stencil.clear_stencil = cl->depth_stencil.second;
++                      if (render_pass_info.stencil.store_action == WMTStoreActionDontCare)
++                        render_pass_info.stencil.store_action = WMTStoreActionStore;
++                    }
++                    folded_all = true;
++                    folded_any = true;
+                   }
+-                  if ((cl->clear_dsv & 2) && render_pass_info.stencil.load_action != WMTLoadActionClear) {
+-                    render_pass_info.stencil.load_action = WMTLoadActionClear;
+-                    render_pass_info.stencil.clear_stencil = cl->depth_stencil.second;
+-                    if (render_pass_info.stencil.store_action == WMTStoreActionDontCare)
+-                      render_pass_info.stencil.store_action = WMTStoreActionStore;
++                } else {
++                  for (unsigned c = 0; c < std::size(render_pass_info.colors); c++) {
++                    auto &ci = render_pass_info.colors[c];
++                    if (ci.texture == cl_tex && ci.level == 0 && ci.slice == 0 &&
++                        ci.depth_plane == cl->depth_plane) {
++                      if (ci.load_action != WMTLoadActionClear) {
++                        ci.load_action = WMTLoadActionClear;
++                        ci.clear_color = cl->color;
++                        if (ci.store_action == WMTStoreActionDontCare)
++                          ci.store_action = WMTStoreActionStore;
++                      }
++                      folded_all = true;
++                      folded_any = true;
++                      break;
++                    }
+                   }
+-                  folded = true;
+                 }
+-              } else {
+-                for (unsigned c = 0; c < std::size(render_pass_info.colors); c++) {
+-                  auto &ci = render_pass_info.colors[c];
+-                  if (ci.texture == cl_tex && ci.level == 0 && ci.slice == 0 &&
+-                      ci.depth_plane == cl->depth_plane) {
+-                    if (ci.load_action != WMTLoadActionClear) {
+-                      ci.load_action = WMTLoadActionClear;
+-                      ci.clear_color = cl->color;
+-                      if (ci.store_action == WMTStoreActionDontCare)
+-                        ci.store_action = WMTStoreActionStore;
++              }
++              /* Multi-slice array clear (or partial slice clear) -> fold individual slices into single-slice passes */
++              if (!folded_all && cl->texture_ptr && std::max<unsigned>(data->render_target_array_length, 1u) == 1u &&
++                  (pending_clears[k].full_mask > 1ull || cl->slice_offset != 0)) {
++                const unsigned cl_arr_cnt = (pending_clears[k].full_mask > 1ull) ? cl->array_length : 1u;
++                if (cl->clear_dsv) {
++                  bool ok_d = !(cl->clear_dsv & 1) ||
++                              (data->depth.attachment && data->depth.texture_ptr == cl->texture_ptr &&
++                               data->depth.view_mip_start == cl->mip_start && data->depth.view_array_count == 1u &&
++                               data->depth.view_array_start >= cl->array_start &&
++                               data->depth.view_array_start < cl->array_start + cl_arr_cnt &&
++                               render_pass_info.depth.level == 0 && render_pass_info.depth.slice == 0 &&
++                               render_pass_info.depth.depth_plane == cl->depth_plane);
++                  bool ok_s = !(cl->clear_dsv & 2) ||
++                              (data->stencil.attachment && data->stencil.texture_ptr == cl->texture_ptr &&
++                               data->stencil.view_mip_start == cl->mip_start && data->stencil.view_array_count == 1u &&
++                               data->stencil.view_array_start >= cl->array_start &&
++                               data->stencil.view_array_start < cl->array_start + cl_arr_cnt &&
++                               render_pass_info.stencil.level == 0 && render_pass_info.stencil.slice == 0 &&
++                               render_pass_info.stencil.depth_plane == cl->depth_plane);
++                  if (ok_d && ok_s &&
++                      (!((cl->clear_dsv & 1) && (cl->clear_dsv & 2)) ||
++                       data->depth.view_array_start == data->stencil.view_array_start)) {
++                    const uint16_t sl = (cl->clear_dsv & 1) ? data->depth.view_array_start
++                                                            : data->stencil.view_array_start;
++                    const uint64_t bit = 1ull << (sl - cl->array_start);
++                    if (pending_clears[k].remaining_slices & bit) {
++                      if ((cl->clear_dsv & 1) && render_pass_info.depth.load_action != WMTLoadActionClear) {
++                        render_pass_info.depth.load_action = WMTLoadActionClear;
++                        render_pass_info.depth.clear_depth = cl->depth_stencil.first;
++                        if (render_pass_info.depth.store_action == WMTStoreActionDontCare)
++                          render_pass_info.depth.store_action = WMTStoreActionStore;
++                      }
++                      if ((cl->clear_dsv & 2) && render_pass_info.stencil.load_action != WMTLoadActionClear) {
++                        render_pass_info.stencil.load_action = WMTLoadActionClear;
++                        render_pass_info.stencil.clear_stencil = cl->depth_stencil.second;
++                        if (render_pass_info.stencil.store_action == WMTStoreActionDontCare)
++                          render_pass_info.stencil.store_action = WMTStoreActionStore;
++                      }
++                      pending_clears[k].remaining_slices &= ~bit;
++                      folded_any = true;
++                      if (pending_clears[k].remaining_slices == 0ull)
++                        folded_all = true;
++                    }
++                  }
++                } else {
++                  for (unsigned c = 0; c < std::size(render_pass_info.colors); c++) {
++                    auto &cd = data->colors[c];
++                    auto &ci = render_pass_info.colors[c];
++                    if (cd.attachment && cd.texture_ptr == cl->texture_ptr &&
++                        cd.view_mip_start == cl->mip_start && cd.view_array_count == 1u &&
++                        cd.view_array_start >= cl->array_start &&
++                        cd.view_array_start < cl->array_start + cl_arr_cnt &&
++                        ci.level == 0 && ci.slice == 0 && ci.depth_plane == cl->depth_plane) {
++                      const uint64_t bit = 1ull << (cd.view_array_start - cl->array_start);
++                      if (pending_clears[k].remaining_slices & bit) {
++                        if (ci.load_action != WMTLoadActionClear) {
++                          ci.load_action = WMTLoadActionClear;
++                          ci.clear_color = cl->color;
++                          if (ci.store_action == WMTStoreActionDontCare)
++                            ci.store_action = WMTStoreActionStore;
++                        }
++                        pending_clears[k].remaining_slices &= ~bit;
++                        folded_any = true;
++                        if (pending_clears[k].remaining_slices == 0ull)
++                          folded_all = true;
++                      }
+                     }
+-                    folded = true;
+-                    break;
+                   }
+                 }
+               }
+             }
+-            if (folded) {
++            if (folded_any) {
+               if (pending_clears[k].barrier_before) {
+                 merged_barrier_before = true;
+                 merged_wave_barrier_before = true;
+               }
+               ++s_clears_folded;
+-            } else {
++            }
++            if (!folded_all) {
+               remaining.push_back(pending_clears[k]);
+             }
+           }
+           pending_clears = std::move(remaining);
+         }
+         if (!pending_clears.empty()) {
+-          if (!defer_clear_comp || data->rt_leave_barrier || cur_entry.inherit_rt_leave_barrier) {
++          const uint8_t leave_mask = data->rt_leave_barrier | cur_entry.inherit_rt_leave_barrier;
++          if (!defer_clear_comp) {
+             flush_pending_clears();
+           } else {
++            if (leave_mask)
++              flush_pending_clears(0, nullptr, 0, 0, 0, 0, leave_mask);
+             const unsigned arr = data->render_target_array_length;
+             for (unsigned c = 0; c < std::size(data->colors); c++) {
+               if (data->colors[c].attachment)
+                 flush_pending_clears(
+                     data->colors[c].attachment.texture(),
+-                    data->colors[c].attachment->allocation ? data->colors[c].attachment->allocation->descriptor : nullptr,
+-                    arr);
++                    data->colors[c].texture_ptr ? data->colors[c].texture_ptr
++                        : (data->colors[c].attachment->allocation ? data->colors[c].attachment->allocation->descriptor : nullptr),
++                    arr, data->colors[c].view_mip_start, data->colors[c].view_array_start,
++                    data->colors[c].view_array_count);
+             }
+             if (data->depth.attachment)
+               flush_pending_clears(
+                   data->depth.attachment.texture(),
+-                  data->depth.attachment->allocation ? data->depth.attachment->allocation->descriptor : nullptr,
+-                  arr);
++                  data->depth.texture_ptr ? data->depth.texture_ptr
++                      : (data->depth.attachment->allocation ? data->depth.attachment->allocation->descriptor : nullptr),
++                  arr, data->depth.view_mip_start, data->depth.view_array_start, data->depth.view_array_count);
+             if (data->stencil.attachment)
+               flush_pending_clears(
+                   data->stencil.attachment.texture(),
+-                  data->stencil.attachment->allocation ? data->stencil.attachment->allocation->descriptor : nullptr,
+-                  arr);
++                  data->stencil.texture_ptr ? data->stencil.texture_ptr
++                      : (data->stencil.attachment->allocation ? data->stencil.attachment->allocation->descriptor : nullptr),
++                  arr, data->stencil.view_mip_start, data->stencil.view_array_start, data->stencil.view_array_count);
+           }
+         }
+ 
+@@ -1587,8 +1747,8 @@ struct MTL4UnifiedEngine {
+           absorb_sinkable_wbi(data);
+           break;
+         }
+-        if (data->rt_leave_barrier || cur_entry.inherit_rt_leave_barrier)
+-          flush_pending_clears();
++        if (const uint8_t lm = data->rt_leave_barrier | cur_entry.inherit_rt_leave_barrier)
++          flush_pending_clears(0, nullptr, 0, 0, 0, 0, lm);
+         if (data->cmd_head.next.get() == nullptr && data->cmd_head.type == WMTBlitCommandNop)
+           break;
+         uint32_t head_off = static_cast<uint32_t>(cmd_heads.size());
+@@ -1605,8 +1765,8 @@ struct MTL4UnifiedEngine {
+       }
+       case EncoderType::Compute: {
+         auto data = static_cast<ComputeEncoderData *>(current);
+-        if (data->rt_leave_barrier || cur_entry.inherit_rt_leave_barrier)
+-          flush_pending_clears();
++        if (const uint8_t lm = data->rt_leave_barrier | cur_entry.inherit_rt_leave_barrier)
++          flush_pending_clears(0, nullptr, 0, 0, 0, 0, lm);
+         if (!native_mtl4_as && data->is_as_helper && eidx < encoders.size() &&
+             encoders[eidx].enc->type == EncoderType::AccelerationStructure) {
+           run_as_bridge(data, eidx);
+@@ -1983,7 +2143,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   bool q_carry_had_barrier_ = true;
+   bool q_carry_merge_barrier_ = true;
+   bool q_carry_wave_barrier_ = true;
+-  bool q_carry_rt_leave_barrier_ = true;
++  uint8_t q_carry_rt_leave_barrier_ = kRtLeaveAll;
+   bool q_carry_comp_barrier_ = true;
+   bool q_carry_blit_barrier_ = true;
+   bool q_carry_comp_from_blit_barrier_ = true;
+@@ -2008,7 +2168,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     q_carry_had_barrier_ = true;
+     q_carry_merge_barrier_ = true;
+     q_carry_wave_barrier_ = true;
+-    q_carry_rt_leave_barrier_ = true;
++    q_carry_rt_leave_barrier_ = kRtLeaveAll;
+     q_carry_comp_barrier_ = true;
+     q_carry_blit_barrier_ = true;
+     q_carry_comp_from_blit_barrier_ = true;
+@@ -2619,7 +2779,8 @@ public:
+         if (cur->type != EncoderType::Null) {
+           bool inh_vb = false, inh_ib = false, inh_ind = false, inh_vt = false, inh_vb_s = false, inh_bar = false;
+           uint8_t inh_svb = 0, inh_sib = 0, inh_sind = 0, inh_svt = 0, inh_svbuf = 0;
+-          bool inh_mbar = false, inh_wbar = false, inh_rt_leave = false;
++          bool inh_mbar = false, inh_wbar = false;
++          uint8_t inh_rt_leave = 0;
+           bool inh_comp_bar = false, inh_blit_bar = false, inh_cfb = false, inh_bfc = false;
+           bool inh_as_bar = false;
+           if (cur->type == EncoderType::Render) {
+@@ -2717,7 +2878,7 @@ public:
+       }
+       q_carry_rt_leave_barrier_ = (saw_render || saw_compute || saw_blit)
+           ? pCommandList->tail_rt_leave_barrier
+-          : (q_carry_rt_leave_barrier_ || pCommandList->tail_rt_leave_barrier);
++          : static_cast<uint8_t>(q_carry_rt_leave_barrier_ | pCommandList->tail_rt_leave_barrier);
+       q_carry_comp_barrier_ =
+           saw_compute ? pCommandList->tail_compute_barrier : (q_carry_comp_barrier_ || pCommandList->tail_compute_barrier);
+       q_carry_blit_barrier_ =
+@@ -2766,6 +2927,7 @@ public:
+               info.depth.texture = data->attachment.texture();
+               info.depth.load_action = WMTLoadActionClear;
+               info.depth.store_action = WMTStoreActionStore;
++              info.depth.slice = data->slice_offset;
+               info.depth.depth_plane = data->depth_plane;
+             }
+             if (data->clear_dsv & 2) {
+@@ -2773,6 +2935,7 @@ public:
+               info.stencil.texture = data->attachment.texture();
+               info.stencil.load_action = WMTLoadActionClear;
+               info.stencil.store_action = WMTStoreActionStore;
++              info.stencil.slice = data->slice_offset;
+               info.stencil.depth_plane = data->depth_plane;
+             }
+             info.render_target_width = data->width;
+@@ -2782,6 +2945,7 @@ public:
+             info.colors[0].texture = data->attachment.texture();
+             info.colors[0].load_action = WMTLoadActionClear;
+             info.colors[0].store_action = WMTStoreActionStore;
++            info.colors[0].slice = data->slice_offset;
+             info.colors[0].depth_plane = data->depth_plane;
+           }
+           info.render_target_array_length = data->array_length;
+@@ -2862,6 +3026,7 @@ public:
+               info.depth.texture = c->attachment.texture();
+               info.depth.load_action = WMTLoadActionClear;
+               info.depth.store_action = WMTStoreActionStore;
++              info.depth.slice = c->slice_offset;
+               info.depth.depth_plane = c->depth_plane;
+               has_depth = true;
+             }
+@@ -2870,6 +3035,7 @@ public:
+               info.stencil.texture = c->attachment.texture();
+               info.stencil.load_action = WMTLoadActionClear;
+               info.stencil.store_action = WMTStoreActionStore;
++              info.stencil.slice = c->slice_offset;
+               info.stencil.depth_plane = c->depth_plane;
+               has_stencil = true;
+             }
+@@ -2878,6 +3044,7 @@ public:
+             info.colors[color_slots].texture = c->attachment.texture();
+             info.colors[color_slots].load_action = WMTLoadActionClear;
+             info.colors[color_slots].store_action = WMTStoreActionStore;
++            info.colors[color_slots].slice = c->slice_offset;
+             info.colors[color_slots].depth_plane = c->depth_plane;
+             color_slots++;
+           }
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 7b9137c..15cc066 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -59,7 +59,7 @@ public:
+   bool tail_had_barrier = false;
+   bool tail_merge_barrier = false;
+   bool tail_wave_barrier = false;
+-  bool tail_rt_leave_barrier = false;
++  uint8_t tail_rt_leave_barrier = 0;
+   bool tail_compute_barrier = false;
+   bool tail_blit_barrier = false;
+   bool tail_comp_from_blit_barrier = false;
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index a501465..7b8acb6 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -123,55 +123,31 @@ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_
+   const bool deny_srv = (Desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0;
+   const bool has_custom_swizzle = (Format.PixelFormat & WMTPixelFormatCustomSwizzle) != 0;
+   /*
+-   * LaunchMyGames: Metal requires MTLTextureUsagePixelFormatView whenever a shader-resource view
+-   * applies a non-identity swizzle (D3D12 Shader4ComponentMapping != default), which games
+-   * routinely use on 8-bit UNORM/SNORM color/video/UI render targets and UAVs (e.g. Cyberpunk 2077
+-   * hanging bar TVs turning solid magenta on macOS 27.2 when PixelFormatView was omitted).
+-   * Keep PixelFormatView on 8-bit UNORM/SNORM targets that allow SRVs (!deny_srv), while retaining
+-   * Apple Silicon lossless compression on all deny_srv targets, depth targets, HDR float/10-bit
+-   * targets, and non-atomic uint UAVs.
++   * LaunchMyGames: Apple Silicon hardware lossless framebuffer compression is disabled whenever
++   * MTLTextureUsagePixelFormatView is set. On macOS 15+/26+, Metal supports same-format custom
++   * swizzle views and UNORM <-> UNORM_sRGB views without PixelFormatView. Omit PixelFormatView
++   * on non-typeless RT/DSV/UAV targets (including 8-bit UNORM/SNORM), depth-only typeless DSVs,
++   * and R8G8B8A8_TYPELESS / B8G8R8A8_TYPELESS RT/UAV targets (used for sRGB RTV/SRV + linear UAV).
++   * If an unused typeless texture later requests an incompatible format cast (e.g. UINT/SINT),
++   * Texture::createView upgrades it to PixelFormatView on demand while preserving residency and
++   * placed-heap placement.
+    */
+-  const WMTPixelFormat base_mtl_fmt = ORIGINAL_FORMAT(InfoOut.pixel_format);
+-  const bool may_swizzle_8bit_srv =
+-      !deny_srv &&
+-      (base_mtl_fmt == WMTPixelFormatR8Unorm || base_mtl_fmt == WMTPixelFormatR8Snorm ||
+-       base_mtl_fmt == WMTPixelFormatRG8Unorm || base_mtl_fmt == WMTPixelFormatRG8Snorm ||
+-       base_mtl_fmt == WMTPixelFormatRGBA8Unorm || base_mtl_fmt == WMTPixelFormatRGBA8Unorm_sRGB ||
+-       base_mtl_fmt == WMTPixelFormatRGBA8Snorm || base_mtl_fmt == WMTPixelFormatBGRA8Unorm ||
+-       base_mtl_fmt == WMTPixelFormatBGRA8Unorm_sRGB);
++  const bool is_typeless_srgb_pair =
++      (Desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS || Desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS);
+   bool need_pfv = true;
+-  if (LaunchMyGamesD3D12LosslessTargetsEnabled() && !has_custom_swizzle && !may_swizzle_8bit_srv &&
++  if (LaunchMyGamesD3D12LosslessTargetsEnabled() && !has_custom_swizzle &&
+       (!is_stencil || (LaunchMyGamesD3D12LosslessDepthStencilEnabled() && !is_uav && deny_srv))) {
+     if (!is_uav) {
+-      if (!is_typeless && (is_rt || is_dsv)) {
+-        /*
+-         * LaunchMyGames: Non-typeless RT/DSV targets (without RelaxedFormatCasting) cannot change
+-         * pixel format in D3D12. Plain sampled textures (!is_rt && !is_dsv) keep PixelFormatView
+-         * so arbitrary Shader4ComponentMapping swizzles remain valid and they do not use RT
+-         * lossless compression anyway.
+-         */
++      if ((!is_typeless || is_typeless_srgb_pair) && (is_rt || is_dsv)) {
+         need_pfv = false;
+       } else if (is_dsv && !is_stencil && LaunchMyGamesLosslessDepthFormat(InfoOut.pixel_format)) {
+-        /*
+-         * LaunchMyGames: Depth-only typeless DSVs (R32_TYPELESS/R16_TYPELESS -> Depth32Float/Depth16Unorm)
+-         * keep the same Metal pixel format for both DSV and SRV. Depth+stencil without
+-         * DENY_SHADER_RESOURCE must keep PixelFormatView so X32_Stencil8 stencil SRVs succeed.
+-         */
+         need_pfv = false;
+       }
+     } else if (LaunchMyGamesD3D12LosslessUavEnabled() && !is_dsv) {
+-      if (!is_typeless &&
++      if ((!is_typeless || is_typeless_srgb_pair) &&
+           (InfoOut.type == WMTTextureType2D || InfoOut.type == WMTTextureType2DArray ||
+            InfoOut.type == WMTTextureType3D) &&
+           (!IsIntegerFormat(InfoOut.pixel_format) || LaunchMyGamesLosslessUavUintFormat(InfoOut.pixel_format))) {
+-        /*
+-         * LaunchMyGames: Non-typeless 2D/2DArray/3D float/norm and non-atomic unsigned-int UAV textures
+-         * (without RelaxedFormatCasting) never need incompatible format casts: Metal allows changing
+-         * textureType (e.g. 2DArray -> 2D/Cube) with the same pixel format without PixelFormatView.
+-         * R32Uint/R32Sint/RG32Uint (shader atomics) and *Sint (ClearUAVUint uint view cast) keep
+-         * PixelFormatView. Omitting PixelFormatView restores Apple Silicon hardware lossless
+-         * compression on HDR/SSR/AO/lighting/R8_UINT UAV targets and 2DArray probe/shadow targets.
+-         */
+         need_pfv = false;
+       }
+     }
+@@ -364,6 +340,16 @@ public:
+       texture->placed_size = this->placed_size;
+     } else {
+       texture->rename(texture->allocate(flags));
++      texture->setReallocateCallback(
++          [](void *ctx, WMT::Texture old_tex, WMT::Texture new_tex) {
++            auto *dev = static_cast<MTLD3D12Device *>(ctx);
++            if (old_tex)
++              dev->UnregisterResidency(old_tex);
++            if (new_tex)
++              dev->RegisterResidency(new_tex);
++          },
++          device_
++      );
+       device_->RegisterResidency(texture->current()->texture());
+       if (!(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED))
+         device_->ZeroInitTexture(texture.ptr(), desc_);
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index 626cfb7..bfe2cfc 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -150,25 +150,55 @@ Texture::createView(TextureViewDescriptor const &descriptor) {
+   }
+   const bool format_mismatch =
+       Forget_sRGB(ORIGINAL_FORMAT(descriptor.format)) != Forget_sRGB(ORIGINAL_FORMAT(info_.pixel_format));
+-  const bool swizzle_mismatch =
+-      (descriptor.format & WMTPixelFormatCustomSwizzle) != (info_.pixel_format & WMTPixelFormatCustomSwizzle);
+-  if (unlikely(!(info_.usage & WMTTextureUsagePixelFormatView) && (format_mismatch || swizzle_mismatch))) {
+-    const bool can_upgrade =
++  if (unlikely(!(info_.usage & WMTTextureUsagePixelFormatView) && format_mismatch)) {
++    const bool unused_for_upgrade =
+         current_ && current_->version_ == 0 &&
+         !launchmygames_gpu_used_.load(std::memory_order_acquire) &&
+         !launchmygames_has_initial_data_ && !bytes_per_image_ &&
+         !(current_->flags().test(TextureAllocationFlag::Shared) ||
+-          current_->flags().test(TextureAllocationFlag::AllocatedOnHeap) ||
+           current_->flags().test(TextureAllocationFlag::PlacementSparse));
+-    if (can_upgrade) {
+-      info_.usage = info_.usage | WMTTextureUsagePixelFormatView;
+-      current_ = allocate(current_->flags());
++    bool upgraded = false;
++    if (unused_for_upgrade) {
++      if (!current_->flags().test(TextureAllocationFlag::AllocatedOnHeap)) {
++        auto old_alloc = current_;
++        info_.usage = info_.usage | WMTTextureUsagePixelFormatView;
++        auto new_alloc = allocate(old_alloc->flags());
++        if (new_alloc && new_alloc->texture()) {
++          current_ = std::move(new_alloc);
++          if (reallocate_cb_)
++            reallocate_cb_(reallocate_ctx_, old_alloc->texture(), current_->texture());
++          upgraded = true;
++        } else {
++          info_.usage = static_cast<WMTTextureUsage>(info_.usage & ~WMTTextureUsagePixelFormatView);
++        }
++      } else if (placed_heap && placed_size) {
++        WMTTextureInfo pfv_info = info_;
++        pfv_info.usage = pfv_info.usage | WMTTextureUsagePixelFormatView;
++        if (current_->flags().test(TextureAllocationFlag::CpuInvisible))
++          pfv_info.options |= WMTResourceStorageModePrivate;
++        auto sa = device_.heapTextureSizeAndAlign(pfv_info);
++        if (sa.size <= placed_size && (sa.align <= 1 || (placed_offset % sa.align) == 0)) {
++          info_.usage = info_.usage | WMTTextureUsagePixelFormatView;
++          WMT::Heap heap_ref{};
++          heap_ref.handle = placed_heap;
++          auto new_alloc = allocate(current_->flags(), heap_ref, placed_offset);
++          if (new_alloc && new_alloc->texture()) {
++            current_ = std::move(new_alloc);
++            upgraded = true;
++          } else {
++            info_.usage = static_cast<WMTTextureUsage>(info_.usage & ~WMTTextureUsagePixelFormatView);
++          }
++        }
++      }
++    }
++    if (upgraded) {
+       if (!launchmygames_reported_view_) {
+         launchmygames_reported_view_ = true;
+         WARN(
+             "LAUNCHMYGAMES_DXMT_LOSSLESS_RT: auto-upgraded texture (", info_.width, "x", info_.height,
+             " fmt=0x", std::hex, (unsigned)info_.pixel_format, " -> view 0x", (unsigned)descriptor.format,
+-            std::dec, ") to PixelFormatView on demand"
++            std::dec, ", placed=", current_->flags().test(TextureAllocationFlag::AllocatedOnHeap) ? 1 : 0,
++            ") to PixelFormatView on demand"
+         );
+       }
+     } else if (!launchmygames_reported_view_) {
+@@ -177,7 +207,6 @@ Texture::createView(TextureViewDescriptor const &descriptor) {
+           "LAUNCHMYGAMES_DXMT_LOSSLESS_RT: view format 0x", std::hex, (unsigned)descriptor.format,
+           " of texture format 0x", (unsigned)info_.pixel_format,
+           " (usage=0x", (unsigned)info_.usage, std::dec,
+-          ", swizzle_mismatch=", swizzle_mismatch ? 1 : 0,
+           ", ", info_.width, "x", info_.height,
+           ") created without PixelFormatView"
+       );
+diff --git a/src/dxmt/dxmt_texture.hpp b/src/dxmt/dxmt_texture.hpp
+index aaf66e7..552cdfa 100644
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -302,6 +302,12 @@ public:
+   Rc<TextureAllocation> rename(Rc<TextureAllocation> &&newAllocation);
+   void markInitialData() { launchmygames_has_initial_data_ = true; }
+ 
++  using ReallocateCallback = void (*)(void *ctx, WMT::Texture old_tex, WMT::Texture new_tex);
++  void setReallocateCallback(ReallocateCallback cb, void *ctx) {
++    reallocate_cb_ = cb;
++    reallocate_ctx_ = ctx;
++  }
++
+   Texture(const WMTTextureInfo &info, WMT::Device device);
+ 
+   Texture(unsigned bytes_per_image, unsigned bytes_per_row, const WMTTextureInfo &info, WMT::Device device);
+@@ -320,6 +326,8 @@ private:
+   small_vector<TextureViewDescriptor, 4> viewDescriptors_;
+   dxmt::shared_mutex mutex_;
+   WMT::Device device_;
++  ReallocateCallback reallocate_cb_ = nullptr;
++  void *reallocate_ctx_ = nullptr;
+   bool launchmygames_reported_view_ = false; // under mutex_; see dxmt_launchmygames_lossless.hpp
+   bool launchmygames_has_initial_data_ = false;
+   std::atomic<bool> launchmygames_gpu_used_{false};
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 35f8179..545ebd9 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -4183,10 +4183,10 @@ _MTLDevice_newLibraryWithSource(void *obj) {
+       [[NSString alloc] initWithBytes:params->source.ptr length:params->length encoding:NSASCIIStringEncoding];
+   NSError *err = NULL;
+   MTLCompileOptions *options = nil;
+-  /* Converted DXIL asks for D3D float semantics (NaN/Inf preservation) with a leading marker.
+-   * On macOS 15+, MTLMathModeRelaxed preserves NaN/Inf while allowing FMA contraction, algebraic
+-   * optimizations, and fast hardware SFU math (MTLMathFloatingPointFunctionsFast).
+-   * DXMT_DXIL_MATH_MODE=safe|relaxed|fast overrides the default (relaxed). */
++  /* Converted DXIL asks for D3D float semantics with a leading marker.
++   * On macOS 15+, default to MTLMathModeFast for higher Apple Silicon AGX ALU/register efficiency
++   * (DXIL min/max/clamp already emit NaN-safe precise::fmin/precise::fmax and coherent UAV stores
++   * sanitize via integer bitmask). DXMT_DXIL_MATH_MODE=safe|relaxed|fast overrides the default. */
+   static const char precise_marker[] = "// dxmt:precise-math";
+   if (params->length >= sizeof(precise_marker) - 1 &&
+       !memcmp(params->source.ptr, precise_marker, sizeof(precise_marker) - 1)) {
+@@ -4196,11 +4196,11 @@ _MTLDevice_newLibraryWithSource(void *obj) {
+       if (mode && !strcmp(mode, "safe")) {
+         options.mathMode = MTLMathModeSafe;
+         options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+-      } else if (mode && !strcmp(mode, "fast")) {
+-        options.mathMode = MTLMathModeFast;
++      } else if (mode && !strcmp(mode, "relaxed")) {
++        options.mathMode = MTLMathModeRelaxed;
+         options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
+       } else {
+-        options.mathMode = MTLMathModeRelaxed;
++        options.mathMode = MTLMathModeFast;
+         options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
+       }
+     } else {

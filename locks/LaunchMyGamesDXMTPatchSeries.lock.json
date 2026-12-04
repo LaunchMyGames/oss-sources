@@ -21,6 +21,18 @@
         "order": 1,
         "path": "Support/EngineFork/patches/dxmt/0001-launchmygames-dxmt.patch",
         "sha256": "c47c45e25127f1ee7a4229052c440bdc6d0025fee3f3935cf59d8d6b714c684d"
+      },
+      {
+        "id": "launchmygames-dxmt-d3d12-perf-v1",
+        "order": 2,
+        "path": "Support/EngineFork/patches/dxmt/0002-launchmygames-dxmt-d3d12-perf.patch",
+        "sha256": "b5d4aaf658dc152c7e06c434fd29dcfc6d537422179908fbe392f944aaa0b982"
+      },
+      {
+        "id": "launchmygames-dxmt-nil-drawable-guard-v1",
+        "order": 3,
+        "path": "Support/EngineFork/patches/dxmt/0003-launchmygames-dxmt-nil-drawable-guard.patch",
+        "sha256": "52667a407b1b92288866bd8b657778bbd74b7b5897bed34d44ff0d727b956362"
       }
     ]
   },
